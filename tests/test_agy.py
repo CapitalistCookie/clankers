@@ -130,12 +130,13 @@ def test_new_ls_close_round_trip(host):
     while time.time() < deadline:
         d = _ls(host)
         rows = [s for s in d["sessions"] if s["name"] == "model4301"]
-        if rows and rows[0]["state"] == "waiting":
+        if rows and rows[0]["state"] == "done":
             break
         time.sleep(0.3)
     r = rows[0]
     assert (r["agent"], r["host"], r["slots"], r["state"], r["project"]) == \
-        ("agy", "gemini", [], "waiting", "model4301")              # agy has no accounts
+        ("agy", "gemini", [], "done", "model4301")                 # agy has no accounts; its turn finished
+    assert r["detail"] == "The build is green."
     assert r["session_ids"] == ["conv-1"] and r["model"] == "Gemini Test" and r["ctx"] == 12
     q = next(a for a in d["accounts"] if a["agent"] == "agy")   # the host's one login: its quota
     assert (q["id"], q["host"], q["email"], q["plan"], q["five_hour"], q["seven_day"], q["sessions"]) == \
@@ -500,3 +501,96 @@ def test_control_socket_path_stays_short(tmp_path, monkeypatch):
     else:                                   # none: no multiplexing, but ssh still runs
         assert "ControlMaster=auto" not in argv
     assert argv[-1] == "user@192.0.2.1"
+
+
+# ─── the dashboard's New Session form (lib/serve.py) ───────────────────────
+
+def test_web_new_session_starts_agy_on_its_host(host, monkeypatch):
+    # owner 2026-11-29: "make it so new session can start agy and cc"
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from test_session_accounts import _import_serve
+    os.makedirs(os.path.join(host.home, "projects", "music-bot"))
+    assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
+    serve = _import_serve()
+    for k in [k for k in os.environ if k.startswith(("TMUX", "CLANKER_SESSION"))]:
+        monkeypatch.delenv(k)                    # the live tmux is never reached (repo law 1)
+    for k in ("CLANKER_REGISTRY", "CLANKER_DATA", "CLANKER_SSH", "FAKE_SSH_HOME", "FAKE_SSH_TMUX",
+              "FAKE_AGY_STATE", "CLANKER_PROJECT_ROOTS", "TMUX_TMPDIR"):
+        monkeypatch.setenv(k, host.env[k])
+
+    async def main():
+        app = web.Application()
+        app.router.add_post("/api/session/new", serve.handle_session_new)
+        app.router.add_get("/api/projects", serve.handle_projects)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        post = lambda body: client.post("/api/session/new", json=body)
+        try:
+            d = await (await client.get("/api/projects")).json()
+            assert d["agy_hosts"] == ["gemini"] and [p["name"] for p in d["projects"]] == ["localproj"]
+            d = await (await client.get("/api/projects?agent=agy")).json()
+            assert [(p["name"], p["host"]) for p in d["projects"]] == [("model4301", "gemini"), ("music-bot", "gemini")]
+            assert "error" not in d
+            for body, status, want in [
+                ({"agent": "agy", "project": "music-bot", "account": "a3"}, 400, "agy has no accounts"),
+                ({"agent": "agy", "project": "music-bot", "shell": True}, 400, "choose cc"),
+                ({"agent": "agy"}, 400, "choose a project"),
+                ({"agent": "agy", "project": "localproj"}, 400, "on no Antigravity host"),
+                ({"agent": "agy", "project": "music-bot", "host": "elsewhere"}, 400, "on no Antigravity host"),
+                ({"agent": "agy", "project": "music-bot", "name": "-x"}, 400, "invalid session name"),
+                ({"agent": "gpt", "project": "music-bot"}, 400, "agent is cc or agy")]:
+                r = await post(body)
+                assert (r.status, want in (await r.json())["error"]) == (status, True), body
+            r = await post({"agent": "agy", "project": "music-bot", "host": "gemini"})
+            d = await r.json()
+            assert r.status == 200 and (d["session"], d["agent"], d["host"]) == ("music-bot", "agy", "gemini"), d
+            assert "agy runs in" in d["message"]
+            r = await post({"agent": "agy", "project": "music-bot", "name": "music-bot"})
+            assert r.status == 409 and "already exists" in (await r.json())["error"]
+            r = await post({"agent": "agy", "project": "music-bot", "name": "review"})
+            assert r.status == 200 and (await r.json())["session"] == "review"
+        finally:
+            await client.close()
+
+    asyncio.run(main())
+    paths = host.remote_tmux("list-sessions", "-F", "#{session_name} #{session_path} #{@clanker_slot}").stdout.split("\n")
+    want = os.path.join(host.home, "projects", "music-bot")
+    assert sorted(p for p in paths if p) == [f"music-bot {want} agy", f"review {want} agy"]
+    for n in ("music-bot", "review"):
+        assert host.clanker("close", n, "-y").returncode == 0
+
+
+def test_agy_at_rest_is_done_or_waiting_by_its_last_answer(tmp_path):
+    # owner 2026-11-30: "add done state": an idle agy whose last answer asks something is
+    # waiting (the question under the row in ls), else done; `ls need` / `ls done` filter
+    h = Host(tmp_path)
+    try:
+        assert h.clanker("sync", "--host", "gemini", "--apply").returncode == 0
+        h.env["FAKE_AGY_REPLY"] = "I found two ways to fix it.\nShould I take the smaller one?\n- (A) patch\n- (B) rewrite"
+        assert h.clanker("new", "agy", "model4301", "-d").returncode == 0
+        deadline, row = time.time() + 10, None
+        while time.time() < deadline:
+            row = next((s for s in _ls(h)["sessions"] if s["name"] == "model4301"), None)
+            if row and row["state"] != "unknown":
+                break
+            time.sleep(0.3)
+        assert (row["state"], row["detail"]) == ("waiting", "Should I take the smaller one?"), row
+        p = h.clanker("ls")
+        assert "    ↳ Should I take the smaller one?" in p.stdout and "1 need you (1 waiting)" in p.stdout, p.stdout
+        assert [s["name"] for s in json.loads(h.clanker("ls", "need", "--json").stdout)["sessions"]] == ["model4301"]
+        assert json.loads(h.clanker("ls", "done", "--json").stdout)["sessions"] == []
+        p = h.clanker("ls", "nonsense")
+        assert p.returncode == 2 and "is not a slot" in p.stderr
+        assert h.clanker("close", "model4301", "-y").returncode == 0      # at rest: /exit, as for done
+    finally:
+        h.stop()
+
+
+def test_turns_read_on_the_host_parse():
+    out = (f"{agy._MARK}\n{agy._TMARK}\n" + json.dumps({"pane": "%1", "text": "done.", "found": True}) + "\n"
+           + json.dumps({"pane": "%2", "text": None, "found": True}) + "\n"
+           + json.dumps({"pane": "%3", "text": None, "found": False}) + "\nnot json\n")
+    assert agy._parse_turns(out) == {"%1": "done.", "%2": None, "%3": False}
+    assert agy._parse(out) == ([], [])                    # the turns section is not state lines

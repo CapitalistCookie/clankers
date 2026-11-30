@@ -544,7 +544,8 @@ th[data-col]:hover { color: var(--accent-cream); }
   letter-spacing: 0.1em; padding: 3px 8px; flex-shrink: 0; margin-left: 12px;
 }
 .session-badge.working { color: var(--accent-amber); border: 1px solid var(--accent-amber); }
-.session-badge.waiting { color: var(--bg-void); background: var(--accent-olive); }
+.session-badge.waiting { color: var(--accent-cream); background: var(--accent-terracotta); }
+.session-badge.done { color: var(--accent-olive); border: 1px solid var(--accent-olive); }
 .session-badge.idle { color: var(--text-muted); border: 1px solid var(--border); }
 /* Attention chips (items 2+4): substate / context / rate-bucket, derived from
    the status payload. Same mono/border language as the sysmon chips. */
@@ -912,7 +913,8 @@ body.overlay-open .fab-btop { display: none; }
   letter-spacing: 0.1em; padding: 2px 6px; margin-left: auto;
 }
 .tile-badge.working { color: var(--accent-amber); border: 1px solid var(--accent-amber); }
-.tile-badge.waiting { color: var(--bg-void); background: var(--accent-olive); }
+.tile-badge.waiting { color: var(--accent-cream); background: var(--accent-terracotta); }
+.tile-badge.done { color: var(--accent-olive); border: 1px solid var(--accent-olive); }
 .tile-badge.idle { color: var(--text-muted); border: 1px solid var(--border); }
 .tile-connect {
   font-family: var(--font-mono); font-size: 8px; padding: 2px 8px;
@@ -968,7 +970,8 @@ body.overlay-open .fab-btop { display: none; }
 .picker-name { font-family: var(--font-mono); font-size: 13px; color: var(--text-primary); flex: 1; }
 .picker-badge { font-family: var(--font-mono); font-size: 8px; text-transform: uppercase; letter-spacing: 0.1em; padding: 2px 6px; }
 .picker-badge.working { color: var(--accent-amber); }
-.picker-badge.waiting { color: var(--accent-olive); }
+.picker-badge.waiting { color: var(--accent-terracotta); }
+.picker-badge.done { color: var(--accent-olive); }
 .picker-badge.idle { color: var(--text-muted); }
 .picker-actions { display: flex; gap: 8px; margin-top: 16px; justify-content: flex-end; }
 .picker-actions button { font-family: var(--font-mono); font-size: 11px; padding: 8px 16px; border: none; cursor: pointer; text-transform: uppercase; letter-spacing: 0.05em; }

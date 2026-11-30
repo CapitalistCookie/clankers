@@ -68,6 +68,44 @@ _FMT = SEP.join(["#{session_name}", "#{pane_id}", "#{pane_pid}", "#{pane_current
                   "#{@clanker_slot}", "#{session_path}"])
 _MARK = "@@clanker-agy-state@@"
 _PMARK = "@@clanker-agy-projects@@"
+_TMARK = "@@clanker-agy-turns@@"
+# For each pane whose agy is idle: the text of its last answer (the newest
+# PLANNER_RESPONSE with content in the conversation's transcript), so `ls` and the
+# dashboard can tell done from asks-you (lib/turns.py). Run on the host with its
+# python3 (agy's statusline needs it already); nothing is installed. agy 1.5.20 names
+# ~/.gemini/antigravity/brain/... in the payload but writes ~/.gemini/antigravity-cli/
+# brain/<conversation>/...: both are tried. One JSON line per pane: {pane, text}.
+_TURN_PY = r"""
+import glob, json, os
+H = os.path.expanduser("~")
+for f in glob.glob(H + "/.cache/agy-state/*.json"):
+    try:
+        d = json.load(open(f))
+        s = d.get("state") or {}
+        if s.get("agent_state") != "idle":
+            continue
+        cid = str(s.get("conversation_id") or "")
+        c = [H + "/.gemini/antigravity-cli/brain/" + cid + "/.system_generated/logs/transcript.jsonl",
+             str(s.get("transcript_path") or "")] if cid and "/" not in cid else []
+        p = next((x for x in c if x and os.path.isfile(x)), None)
+        text = None
+        if p:
+            with open(p, "rb") as fh:
+                fh.seek(max(0, os.path.getsize(p) - 262144))
+                lines = fh.read().splitlines()
+            for ln in reversed(lines):
+                try:
+                    e = json.loads(ln)
+                except ValueError:
+                    continue
+                if e.get("source") == "MODEL" and e.get("type") == "PLANNER_RESPONSE" and e.get("content"):
+                    text = str(e["content"])[-4000:]
+                    break
+        # no conversation yet (a fresh agy at its prompt): found, no text = "no turn yet"
+        print(json.dumps({"pane": d.get("pane"), "text": text, "found": bool(p) or not cid}))
+    except Exception:
+        pass
+"""
 
 
 def _root_word(root):
@@ -89,6 +127,7 @@ def _list_script(h=None):
     if root:
         s += (f"; echo {_PMARK}; for d in {_root_word(root)}/*/; do "
               "[ -d \"$d\" ] && printf '%s\\n' \"${d%/}\"; done")
+    s += f"; echo {_TMARK}; python3 -c {remote.q(_TURN_PY)} 2>/dev/null"
     return s
 
 
@@ -106,7 +145,7 @@ def host_users(h):
 def _parse(out):
     panes, states = [], []
     head, _, tail = out.partition(_MARK)
-    tail = tail.partition(_PMARK)[0]
+    tail = tail.partition(_PMARK)[0].partition(_TMARK)[0]
     for ln in head.splitlines():
         p = ln.split(SEP)
         if len(p) < 7:
@@ -135,11 +174,24 @@ def _parse(out):
 def _parse_projects(out):
     """{name: path} of the project directories the list script printed."""
     found = {}
-    for ln in out.partition(_PMARK)[2].splitlines():
+    for ln in out.partition(_PMARK)[2].partition(_TMARK)[0].splitlines():
         ln = ln.strip()
         if ln.startswith("/") and SEP not in ln:
             found[os.path.basename(ln)] = ln
     return found
+
+
+def _parse_turns(out):
+    """{pane: last answer text or None} of the idle panes the turns section printed."""
+    got = {}
+    for ln in out.partition(_TMARK)[2].splitlines():
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("pane"):
+            got[d["pane"]] = d.get("text") if d.get("found") else False
+    return got
 
 
 def read_host(h, user=None):
@@ -149,9 +201,10 @@ def read_host(h, user=None):
     try:
         p = remote.run(h, _list_script(h), user=user)
     except remote.RemoteError as e:
-        return {"panes": [], "states": [], "projects": {}, "user": user, "error": str(e)}
+        return {"panes": [], "states": [], "projects": {}, "turns": {}, "user": user, "error": str(e)}
     panes, states = _parse(p.stdout)
-    return {"panes": panes, "states": states, "projects": _parse_projects(p.stdout), "user": user, "error": None}
+    return {"panes": panes, "states": states, "projects": _parse_projects(p.stdout),
+            "turns": _parse_turns(p.stdout), "user": user, "error": None}
 
 
 def projects(h, rd=None):
@@ -231,7 +284,7 @@ def rows(now=None, reads=None):
                 "name": p["session"], "panes": 0, "claude": 0, "agy": 0, "slots": [], "states": [],
                 "since_s": None, "attached": False, "dir": p["path"], "session_ids": [],
                 "agent": "agy", "host": h["name"], "user": r["user"], "remote": True,
-                "project": None, "model": None, "ctx": None, "email": None, "commands": []})
+                "project": None, "model": None, "ctx": None, "email": None, "commands": [], "details": {}})
             row["panes"] += 1
             row["attached"] = row["attached"] or p["attached"]
             row["commands"].append(p["command"])
@@ -242,6 +295,15 @@ def rows(now=None, reads=None):
             if not is_agy:
                 continue
             row["agy"] += 1
+            if state == "waiting":
+                # at rest: done, or what it asks (its last answer; lib/turns.py). No
+                # transcript found → waiting, the reason unknown
+                text = (r.get("turns") or {}).get(p["pane_id"], False)
+                if text is not False:
+                    import turns
+                    state, detail = turns.agy_turn(text)
+                    if detail:
+                        row["details"].setdefault(state, detail)
             row["states"].append(state)
             payload = (st or {}).get("state") or {}
             at = (st or {}).get("at")
@@ -263,6 +325,7 @@ def rows(now=None, reads=None):
                 continue                    # the host's other tmux sessions are not clanker's
             from fleet import RANK          # "slots" stays [] for agy: it has no accounts
             row["state"] = min(row["states"], key=lambda x: RANK.get(x, 9)) if row["states"] else "shell"
+            row["detail"] = row.pop("details").get(row["state"], "")
             row["stuck"] = row["state"] == "working" and (row["since_s"] or 0) > STUCK_S
             del row["states"]
             out.append(row)
@@ -534,6 +597,7 @@ def inspect(name, reads=None):
 
 def describe(row):
     what = {"working": "WORKING", "decision": "needs your decision", "waiting": "waiting for you",
+            "done": "done (its turn finished)",
             "starting": "starting", "unknown": "state unknown (no statusline payload)"}
     lines = [f"close '{row['name']}' on {row['host']}:"]
     if row["agy"]:
@@ -587,7 +651,7 @@ def close(name, *, yes=False, force=False, confirm=None, exit_wait=EXIT_WAIT, pr
     # exits when nothing runs (docs). The second way is also the fallback of the first.
     twice = f"tmux send-keys -t {t} C-c; sleep 0.3; tmux send-keys -t {t} C-c; "
     first = (f"tmux send-keys -t {t} C-c; sleep 0.5; tmux send-keys -t {t} -l /exit; tmux send-keys -t {t} Enter; "
-             if row["state"] == "waiting" else twice)
+             if row["state"] in ("waiting", "done") else twice)
     exit_script = (
         f"c=$(tmux display-message -p -t {t} '#{{pane_current_command}}' 2>/dev/null); "
         f"case \"$c\" in {cmds}) {first}{wait}"

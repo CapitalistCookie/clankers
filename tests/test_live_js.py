@@ -389,3 +389,31 @@ def test_a_pane_less_session_is_listed_but_opens_no_terminal():
     check('the pane session behind it still opens', opened === 'realpane');
     """)
     assert out["total"] == 7
+
+
+def test_done_and_asks_you_on_the_cards_and_the_badge():
+    """Owner 2026-11-30: "add 'done' state". A finished turn is `done` (sorted last, a
+    calm badge with its age); a question is `waiting` + substate question (sorted first,
+    an "asks you" chip, the question as the preview). The top badge counts only the
+    sessions that need you, never the done ones."""
+    out = _run_js("""
+    sandbox.renderLiveSessions([
+      { session: 'fin', command: 'claude', state: 'done', substate: '', since_s: 7300,
+        preview: 'All 12 tests pass.', target: 'fin:1.1' },
+      { session: 'busy', command: 'claude', state: 'working', substate: '', since_s: 30,
+        preview: 'Bash(make)', target: 'busy:1.1' },
+      { session: 'ask', command: 'claude', state: 'waiting', substate: 'question', since_s: 90,
+        preview: 'Want the short one?', target: 'ask:1.1' },
+    ]);
+    const html = el('live-sessions').innerHTML;
+    const at = (n) => html.indexOf("openTerminal('" + n + "')");
+    check('needs-you first, done last', at('ask') < at('busy') && at('busy') < at('fin'));
+    check('the done badge with its age', html.includes('session-badge done') && html.includes('>done 2h<'));
+    check('the question chip', html.includes('asks you'));
+    sandbox.updateNotifications([
+      { session: 'fin', command: 'claude', state: 'done', target: 'fin:1.1' },
+      { session: 'ask', command: 'claude', state: 'waiting', target: 'ask:1.1' },
+    ]);
+    check('the badge counts what needs you', el('notif-badge').textContent === '1 needs you');
+    """)
+    assert out["total"] == 4      # (the preview text goes through escapeHtml, which this fake DOM blanks)

@@ -234,9 +234,13 @@ def inspect(name, sl=None):
             # a transcript exists only once Claude got a message: nothing to resume before
             talked = bool(s and s.get("real") and rec.get("sessionId")
                           and conversation_files(s["real"], rec["sessionId"], cwd))
+            state, detail = fleet.STATE.get(rec.get("status"), "starting"), ""
+            if rec.get("status") == "idle":              # at rest: done, or why not (lib/turns.py)
+                import turns
+                state, detail = turns.claude_rest(rec)
             out["claude"].append({
                 "pane": p["pane_id"], "rec": rec, "slot": s["id"] if s else "?",
-                "state": fleet.STATE.get(rec.get("status"), "starting"),
+                "state": state, "detail": detail,
                 "since_s": max(0, now - changed) if changed else None,
                 "sid": rec.get("sessionId"), "cwd": cwd, "talked": talked,
                 "draft": prompt_box_text(name, pane=p["pane_id"])})
@@ -253,8 +257,11 @@ def describe(name, info):
     lines = [f"close '{name}':"]
     for c in info["claude"]:
         what = {"working": "WORKING", "decision": "waiting for your decision",
-                "waiting": "waiting for you"}.get(c["state"], c["state"])
+                "waiting": "waiting for you", "done": "done (its turn finished)",
+                "limit": "stopped at a usage limit", "error": "stopped on an API error"}.get(c["state"], c["state"])
         lines.append(f"  Claude on {c['slot']}, {what} ({fleet.ago(c['since_s'])}), {c['cwd']}")
+        if c.get("detail") and c["state"] != "done":
+            lines.append(f"    ↳ {c['detail'][:160]}")
         if c["draft"]:
             lines.append(f"  unsent text in its prompt box: {c['draft'][:120]}")
     for o in info["others"]:

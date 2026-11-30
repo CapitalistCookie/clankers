@@ -16,7 +16,7 @@ were not reliable either: it placed CT checks at "08:0x UTC" in a file written a
 | Other auth | `"modelProvider": "gemini"` in settings.json + `GEMINI_API_KEY`; or ADC with `AGY_ADC_AUTH=true`. No plan quota | install |
 | Several accounts on one box | **Not documented**: no config-dir, HOME or profile option; "Signing in on one local surface shares your credentials across your local environment" | install |
 | Settings | `~/.gemini/antigravity-cli/settings.json`; agy rewrites it at startup (0600, default-valued keys dropped, unknown keys kept) | cli/using, settings |
-| Transcripts | Docs disagree (prose: `~/.gemini/antigravity-cli/brain/…`; examples: `~/.gemini/antigravity/brain/…`). **Live payload on agy 1.5.13: `transcript_path` = `~/.gemini/antigravity/brain/<conversation>/.system_generated/logs/transcript.jsonl`.** Line schema not documented; not read by clanker yet | hooks, cli/statusline, CT 132 |
+| Transcripts | Docs disagree (prose: `~/.gemini/antigravity-cli/brain/…`; examples: `~/.gemini/antigravity/brain/…`). **Live payload on agy 1.5.13: `transcript_path` = `~/.gemini/antigravity/brain/<conversation>/.system_generated/logs/transcript.jsonl`.** **agy 1.5.20 (2026-11-30) writes `~/.gemini/antigravity-cli/brain/<conversation>/…/transcript.jsonl` while the payload still names `antigravity/brain`.** One JSON object per step: `source` (MODEL, SYSTEM …), `type` (PLANNER_RESPONSE, CHECKPOINT, GENERIC …), `content`, `status`; the last answer is the newest MODEL PLANNER_RESPONSE with content — clanker reads it for done/waiting (lib/turns.py) | hooks, cli/statusline, CT 132 |
 | Resume | `agy -c` (`--continue`), `agy --conversation <id>`; TUI `/resume`, `/fork`, `/rewind`; history scoped to the cwd | cli/commands/resume, cli/conversations |
 | Quota | `/usage` (`/quota`) is an interactive panel. The only machine-readable quota is the `statusLine`/`title` stdin JSON: `quota` = bucket id → `remaining_fraction` (or `remaining_amount`), `reset_time`, `reset_in_seconds`, `disabled`. A model group has a weekly and a five-hour limit. **Before sign-in the payload has no `quota`, `email`, `plan_tier` or `model`** (CT 132) | cli/commands/usage, cli/statusline |
 | statusLine | `{"statusLine": {"type": "command", "command": …}}`; run with `sh -c` on every agent-state change, at most every 300 ms, stopped after 5 s, disabled after 30 failures in a row; stdout is the line. Payload: `agent_state` ∈ idle · working · tool_use · reviewing · authenticating · initializing · error; `tool_confirmation_pending`, `pending_input_count` (queued inputs, not "needs you"), `conversation_id`, `cwd`, `model{id,display_name,effort}`, `context_window{…}`, `terminal_width`, `cost`, `email`, `plan_tier` | cli/statusline |
@@ -109,7 +109,13 @@ unknown word → working (never at rest); agy running without a payload → unkn
 `user@gemini` · cwd · branch · plan · email (a `·slot` only for sessions started before 2026-11-29, which hold `CLANKER_SLOT=g1`). Width from the payload's `terminal_width`.
 
 **Web UI** (`lib/serve.py`, `lib/web/live.js`): `/api/status` reads the hosts in an executor thread while it reads the
-local panes; every card carries an agent chip (`cc`, or `agy` with the host in its tooltip); agy cards (decision/ctx/5h/7d chips; no account chip: `account.single`); the account strip shows `agy@gemini`
+local panes; every card carries an agent chip (`cc`, or `agy` with the host in its tooltip); agy cards (decision/ctx/5h/7d chips; no account chip: `account.single`); the account strip shows `agy@gemini`.
+**New Session** (2026-11-29, owner: "make it so new session can start agy and cc"): an Agent picker (cc | agy,
+agy offered when the registry has a host). agy: the projects come from `GET /api/projects?agent=agy` (the hosts'
+projects, one ssh read each); no account row, no bare shell; `POST /api/session/new {agent: "agy", project,
+name?, host?}` runs `agy.start` on the host that has the project (an account, a shell, a taken name or a project
+on no host is refused); the page opens it over ssh at once (PTY on a phone too: the page marks the sessions it
+started, before the status list has them)
 with its meters, "not signed in" and the email. Opening a card attaches over ssh (`RemotePtyBridge`: `ssh -t … tmux
 -u attach` in a PTY, nothing created on either tmux); on a phone too (the reader and capture view read this box's tmux
 and Claude transcripts, so agy has the PTY only); no account-switch button on agy cards.

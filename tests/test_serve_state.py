@@ -30,6 +30,7 @@ from serve import (  # noqa: E402
     handle_healthz,
     _craft_notification,
     _last_activity_line,
+    rest_state,
 )
 if _OLD_DATA is None:
     os.environ.pop("CLANKER_DATA", None)
@@ -220,3 +221,129 @@ def test_last_activity_uses_the_2_1_marker_and_skips_statusline_chrome():
     tail = STATUSLINE_TAIL.replace("● done", "the fix is committed")
     assert _last_activity_line(tail) == "the fix is committed"
     assert _craft_notification("s", tail)[3] == "the fix is committed"
+
+
+def test_last_activity_skips_the_agent_panel_and_clankers_statusline():
+    # the 2026-11-30 walk: working cards read "● main" (the agent panel's main-thread
+    # row), "↓ 4 more", or clanker's own statusline rows instead of what Claude does
+    tail = "\n".join([
+        "● Bash(make test)",
+        "  ⎿  12 passed",
+        "● main",
+        "  ◯ opus-high   Waiting on golden renders        6h 16m · ↓ 242.2k tokens",
+        "  ↓ 4 more",
+        "[▣ CTX ■□□□□ 12%] · [⧗ 5H ■■□□□ 40%] · [▦ 7D ■□□□□ 20%]",
+        "[IN 3] · [OUT 9] · [CACHE 0] · Opus 5.5 · HIGH",
+        "▤ GPU busy 0.2GiB · user@box·a1 · ~/projects/x · ⎇ main",
+        "user@box·a1 · ~/projects/x · ⎇ main · Max",
+    ])
+    assert _last_activity_line(tail) == "● Bash(make test)"
+
+
+
+def test_rest_state_trusts_the_registry_about_dialogs_and_reads_the_last_turn(tmp_path):
+    # owner 2026-11-30: "add 'done' state"; the walk then showed a finished session as
+    # "⚠ decision" because its last message held a numbered list
+    import json
+    numbered = "Two ways:\n 1. patch it\n 2. rewrite it\nI did the patch; all tests pass."
+    sdir = tmp_path / "cfg" / "sessions"
+    sdir.mkdir(parents=True)
+    rec = {"status": "idle", "sessionId": "abc-1", "cwd": "/p/x", "sessions_dir": str(sdir)}
+    tr = tmp_path / "cfg" / "projects" / "-p-x" / "abc-1.jsonl"
+    tr.parent.mkdir(parents=True)
+
+    def last(text):
+        tr.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}) + "\n")
+        os.utime(tr, ns=(len(text), len(text)))
+
+    last(numbered)
+    assert classify_rest_state(numbered)[0] == "decision"              # the pane alone would say so
+    assert rest_state(numbered, rec) == ("done", "", "I did the patch; all tests pass.")
+    last("Which one do you want?")
+    assert rest_state("", rec) == ("waiting", "question", "Which one do you want?")
+    assert rest_state(PERMISSION_DIALOG, dict(rec, status="waiting", waitingFor="permission: Bash")) == \
+        ("waiting", "decision", "permission: Bash")                    # Claude says a dialog holds it
+    assert rest_state(PERMISSION_DIALOG, None)[:2] == ("waiting", "decision")   # no record: the tail decides
+    # 2026-11-30: the transcript decides limits; limit words in the closing prose are not a limit
+    last("Shared limits: lessons now draw on a1's 5-hour and weekly limits, which resets at 00:00Z.")
+    assert classify_rest_state("● Shared limits: lessons use a1's weekly limits; resets at 00:00Z")[0] == "limit"
+    assert rest_state("● Shared limits: lessons use a1's weekly limits; resets at 00:00Z", rec)[0] == "done"
+    tr.write_text(json.dumps({"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "message": {
+        "content": [{"type": "text", "text": "You've hit your weekly limit · resets 12am (UTC)"}]}}) + "\n")
+    os.utime(tr, ns=(1, 1))
+    assert rest_state("", rec) == ("waiting", "limit", "You've hit your weekly limit · resets 12am (UTC)")
+    gone = dict(rec, sessionId="no-such-transcript")                    # unreadable: the banner on screen decides
+    assert rest_state("Usage limit reached · resets 3pm", gone)[:2] == ("waiting", "limit")
+
+
+def test_ping_uses_the_record_and_transcript(tmp_path):
+    # 2026-11-30 pings: "learnharness: usage limit hit" for a finished report that mentioned limits, and
+    # "decision needed" bodies that were one wrapped screen line ("it again as part of this deploy?")
+    import json
+    sdir = tmp_path / "cfg" / "sessions"
+    sdir.mkdir(parents=True)
+    rec = {"status": "idle", "sessionId": "abc-2", "cwd": "/p/y", "sessions_dir": str(sdir)}
+    tr = tmp_path / "cfg" / "projects" / "-p-y" / "abc-2.jsonl"
+    tr.parent.mkdir(parents=True)
+    n = [0]
+
+    def entry(content, **kw):
+        n[0] += 1
+        tr.write_text(json.dumps({"type": "assistant", "message": {"content": content}, **kw}) + "\n")
+        os.utime(tr, ns=(n[0], n[0]))
+
+    report = "Done.\n- Shared limits: lessons now draw on a1's 5-hour and weekly limits."
+    entry([{"type": "text", "text": report}])
+    t, p, _, body = _craft_notification("learnharness", "● " + report, rec=rec)
+    assert t == "learnharness finished — your turn" and "Shared limits" in body
+    entry([{"type": "text", "text": "Both commits are local.\nShould I pass the items to their sessions?"}])
+    t, p, _, body = _craft_notification("learnharness", "", rec=rec)
+    assert (t, p, body) == ("learnharness: asks you", "default", "Should I pass the items to their sessions?")
+    q = "CT 129 (voice) has been stopped since Nov 17. Should I restart it again as part of this deploy?"
+    entry([{"type": "tool_use", "name": "AskUserQuestion", "input": {"questions": [{"question": q}, {"question": "x?"}]}}])
+    t, p, _, body = _craft_notification("learnharness", "it again as part of this deploy?\n 1. Yes\n 2. No",
+                                        rec=dict(rec, status="waiting", waitingFor="question"))
+    assert (t, p, body) == ("learnharness: decision needed", "max", q + " (+1 more)")
+    entry([{"type": "tool_use", "name": "Bash", "input": {"command": "sudo systemctl restart ntfy",
+                                                          "description": "Restart ntfy"}}])
+    t, _, _, body = _craft_notification("x", PERMISSION_DIALOG, rec=dict(rec, status="waiting", waitingFor="permission"))
+    assert body == "Bash: Restart ntfy"
+    entry([{"type": "text", "text": "You've hit your weekly limit · resets 12am (UTC)"}],
+          isApiErrorMessage=True, error="rate_limit")
+    t, _, _, body = _craft_notification("x", "", rec=rec)
+    assert t == "x: usage limit hit" and "resets 12am" in body
+
+
+def test_gate_send_delivers_retries_and_never_sends_a_muted_ping(monkeypatch):
+    # owner 2026-11-30: "do the pings but make them bullet proof"
+    import asyncio
+    import serve
+    from pings import PingGate
+    monkeypatch.setenv("CLANKER_NTFY_MUTE", "your turn|fanned out")
+    posted, answer = [], {"ok": False}
+
+    async def fake_post(http, title, priority, tags, body, now, muted_until):
+        posted.append(title)
+        return answer["ok"], muted_until
+
+    monkeypatch.setattr(serve, "_post_ntfy", fake_post)
+    gate, last = PingGate(retry_after_s=30), {}
+    ask = ("comms: asks you", "default", "question", "Want me to update that line?")
+    run = lambda members, now, ping=None: asyncio.run(serve._gate_send(gate, None, members, now, 0.0, last, ping))
+    run({"comms": ("comms finished — your turn", "high", "robot", "x")}, 0)
+    assert posted == []                                          # muted: never sent, never retried
+    run({"comms": ask}, 0)                                       # the network fails …
+    assert posted == ["comms: asks you"] and last == {}
+    answer["ok"] = True
+    for ping, members in gate.due(30):                           # … and the retry delivers it
+        run(members, 30, ping)
+    assert posted == ["comms: asks you"] * 2 and last == {"comms": 30}
+    run({"comms": ask}, 40)
+    assert len(posted) == 2                                      # the same question: once
+
+
+def test_session_ping_falls_back_to_the_screen_when_the_record_breaks(monkeypatch):
+    import serve
+    monkeypatch.setattr(serve, "rest_state", lambda tail, rec: 1 / 0)
+    t, _p, _tags, _body = serve._session_ping("s", PERMISSION_DIALOG, {"status": "idle"})
+    assert t == "s: decision needed"

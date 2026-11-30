@@ -326,6 +326,39 @@ def test_cc_is_open_with_the_agent_word_and_new_with_a_name(box):
     assert r.returncode == 2 and "two agents" in r.stderr
 
 
+def test_ls_says_done_or_what_it_asks(box):
+    # owner 2026-11-30: "add 'done' state … it only says … waiting which is inaccurate":
+    # an idle Claude is done, or waiting with what it asks (lib/turns.py, its transcript)
+    import glob
+    assert box.run("open", "bootproj", "a3", "-d", cwd=box.tmp).returncode == 0
+
+    def row():
+        r = box.run("ls", "--json")
+        assert r.returncode == 0, r.stderr
+        return next(s for s in json.loads(r.stdout)["sessions"] if s["name"] == "bootproj")
+
+    assert (row()["state"], row()["detail"]) == ("waiting", "no turn yet")    # a new session
+    [tr] = glob.glob(os.path.join(box.a3_real, "projects", "*", "*.jsonl"))
+
+    def turn(text):
+        with open(tr, "a") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}) + "\n")
+            f.write(json.dumps({"type": "system", "subtype": "turn_duration"}) + "\n")
+
+    turn("Built it.\nAll 12 tests pass.")
+    assert (row()["state"], row()["detail"]) == ("done", "All 12 tests pass.")
+    r = box.run("ls")
+    assert "1 done" in r.stdout and "    ↳" not in r.stdout and "done = finished its turn" in r.stdout, r.stdout
+    turn("Two ways to do it. Want the short one?")
+    assert (row()["state"], row()["detail"]) == ("waiting", "Want the short one?")
+    r = box.run("ls")
+    assert "1 need you (1 waiting)" in r.stdout and "    ↳ Want the short one?" in r.stdout, r.stdout
+    assert [s["name"] for s in json.loads(box.run("ls", "need", "--json").stdout)["sessions"]] == ["bootproj"]
+    assert json.loads(box.run("ls", "done", "--json").stdout)["sessions"] == []
+    r = box.run("close", "bootproj", "-n")                                    # close names it too
+    assert "waiting for you" in r.stdout and "↳ Want the short one?" in r.stdout, r.stdout
+
+
 def test_open_restarts_claude_in_a_kept_shell(box):
     """After a reboot a kept session is a plain shell: open starts Claude again."""
     import signal

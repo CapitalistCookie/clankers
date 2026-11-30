@@ -4,13 +4,19 @@
 # ~/.gemini/antigravity-cli/settings.json once with a payload shaped like the docs'
 # (antigravity.google/docs/cli/statusline), then reads lines until "/exit"; two Ctrl-C
 # end it too (the docs: "When nothing is running, press it twice to exit the CLI").
-# FAKE_AGY_STATE sets agent_state (default idle). Each launch's arguments go to ~/agy-argv.log.
+# FAKE_AGY_STATE sets agent_state (default idle); FAKE_AGY_REPLY its last answer in the transcript.
+# Each launch's arguments go to ~/agy-argv.log.
 if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
 if [ -z "$FAKE_AGY_INNER" ]; then
   export FAKE_AGY_INNER=1
   exec -a agy /bin/bash "$0" "$@"
 fi
 printf '%s\n' "$*" >> "$HOME/agy-argv.log"          # the tests read how agy was launched
+# the conversation's transcript, as agy 1.5.20 writes it: its last answer is the newest
+# PLANNER_RESPONSE (FAKE_AGY_REPLY, default a finished report; lib/turns.py reads it)
+tdir="$HOME/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs"
+mkdir -p "$tdir"
+python3 -c 'import json,os,sys; print(json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": os.environ.get("FAKE_AGY_REPLY", "Built and tested.\nThe build is green.")}))' >> "$tdir/transcript.jsonl"
 settings="$HOME/.gemini/antigravity-cli/settings.json"
 cmd=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["statusLine"]["command"])' "$settings" 2>/dev/null)
 cmd="${cmd/#\~/$HOME}"

@@ -991,6 +991,8 @@ _CHROME_RX = re.compile(
     r"|\bctx:\d+%"                # the statusline chips: "Fable 5.1 | ctx:90%/1M | …"
     r"|^\S+@\S+:[~/]"             # "user@host:~/path" prompt echo under the input box
     r"|shift\+tab|for agents|esc to interrupt"
+    r"|^[●⏺◯]\s+main\s*$|^↓ \d+ more"     # the agent panel: the main thread's row, "↓ 4 more"
+    r"|^\[(▣|⧗|▦|IN |OUT |CACHE )|^▤ |^\S+@\S+·\S+ · "   # clanker's statusline rows
     r"|^[─│╭╰╮╯═\s]+$")
 
 
@@ -1007,7 +1009,7 @@ def _last_activity_line(tail):
     lines = (tail or "").split("\n")
     for line in reversed(lines):
         s = line.strip()
-        if s.startswith(_ACTION_MARKERS):
+        if s.startswith(_ACTION_MARKERS) and not _is_chrome(s):
             return s[:140]
     for line in reversed(lines):
         s = line.strip()
@@ -1016,13 +1018,66 @@ def _last_activity_line(tail):
     return ""
 
 
-def _craft_notification(sid, tail, waiting_for=None):
+def rest_state(tail, rec):
+    """(state, substate, detail) of a Claude pane at rest, for the dashboard card.
+
+    Claude's registry record is authoritative about dialogs: status "waiting" means one
+    holds the session (decision); status "idle" means none does, so a "decision" read
+    from the pane tail is a numbered list in its last message, not a menu (the
+    2026-11-30 walk: a finished session showed "⚠ decision"). Without a record (the
+    startup trust prompt) the tail decides. Otherwise the last turn decides
+    (lib/turns.py; owner 2026-11-30): done, or waiting with what it asks (substate
+    question), or limit/error — those from the transcript, the screen's banner only
+    when the transcript cannot be read."""
+    sub, _ = classify_rest_state(tail)
+    status = (rec or {}).get("status")
+    if status == "waiting":
+        return "waiting", "decision", (rec.get("waitingFor") or "")
+    if rec is None or status != "idle":
+        return "waiting", sub, ""
+    import turns
+    why, detail = turns.claude_rest(rec)
+    # Limits and API errors come from the transcript (an isApiErrorMessage entry, e.g. error "rate_limit"). The pane's
+    # limit/error regex also matches prose: on 2026-11-30 four finished sessions whose last message said "weekly
+    # limits" or "resets at" pinged "usage limit hit". The tail decides only when the transcript cannot be read.
+    if why in ("limit", "error"):
+        return "waiting", why, detail
+    if (why, detail) == ("waiting", "") and sub in ("limit", "error"):   # claude_rest's "transcript unreadable"
+        return "waiting", sub, ""
+    if why == "done":
+        return "done", "", detail
+    return "waiting", "question" if detail.endswith("?") else "waiting", detail
+
+
+def _craft_notification(sid, tail, waiting_for=None, rec=None):
     """Build (title, priority, tags, body) for a stable at-rest session's ping,
     by rest-substate — a blocking dialog outranks a finished turn outranks a
     limit banner (nothing to do until reset). `waiting_for` is Claude's own
     reason when its registry record says status 'waiting' (a permission /
     question / elicitation dialog holds the session): authoritative, so it
-    upgrades a plain-looking tail to a decision ping."""
+    upgrades a plain-looking tail to a decision ping.
+
+    With the session's registry record `rec` (2026-11-30, owner: "usage limits reached when they haven't"), the
+    same rest_state as the dashboard decides from Claude's record and transcript, not from 15 screen lines:
+    a dialog is "decision needed" with the dialog's own text (the AskUserQuestion question, or the tool waiting for
+    permission); a last message that asks something is "asks you" with the whole question; a limit or API error
+    only when the transcript records one; anything else is "finished — your turn" (muted by CLANKER_NTFY_MUTE)."""
+    if rec is not None:
+        state, rsub, rdetail = rest_state(tail, rec)
+        if rsub == "decision":
+            import turns
+            ask = turns.pending_dialog(rec)
+            return (f"{sid}: decision needed", "max", "warning",
+                    ask or (f"waiting for: {rdetail}" if rdetail else "Claude is waiting on an approval/choice dialog"))
+        if rsub == "question":
+            return (f"{sid}: asks you", "default", "question", rdetail)
+        if rsub == "limit":
+            return (f"{sid}: usage limit hit", "default", "hourglass_flowing_sand",
+                    rdetail or "Usage-limit banner showing")
+        if rsub == "error":
+            return (f"{sid}: erroring", "high", "rotating_light", rdetail or "Error banner showing")
+        return (f"{sid} finished — your turn", "high", "robot",
+                rdetail or _last_activity_line(tail) or "Claude Code is waiting for input")
     sub, detail = classify_rest_state(tail)
     if waiting_for and sub == "waiting":
         sub, detail = "decision", f"waiting for: {waiting_for}"
@@ -1242,7 +1297,7 @@ class RemotePtyBridge(PtyBridge):
 # Read in an executor thread (ssh: ~20 ms on a kept connection, at most a few
 # seconds for a host that is down, then remembered down for 30 s) while the local
 # panes are read; a fault there never costs the local fleet its status.
-AGY_WEB_STATE = {"decision": ("waiting", "decision"), "waiting": ("waiting", ""),
+AGY_WEB_STATE = {"decision": ("waiting", "decision"), "waiting": ("waiting", ""), "done": ("done", ""),
                  "working": ("working", ""), "starting": ("working", ""), "unknown": ("working", "")}
 
 
@@ -1266,12 +1321,15 @@ def agy_status():
         if not r.get("agy"):
             continue                             # agy exited: a shell on the host, not a session card
         state, sub = AGY_WEB_STATE.get(r["state"], ("working", ""))
+        if r["state"] == "waiting" and (r.get("detail") or "").endswith("?"):
+            sub = "question"
         u = by_host.get(r["host"]) or {}
         pct = lambda v: round(v * 100) if isinstance(v, (int, float)) else None
         out.append({
             "session": r["name"], "target": r["name"], "title": "", "command": "agy",
             "agent": "agy", "host": r["host"], "state": state, "substate": sub, "registered": True,
-            "agents": 0, "preview": " · ".join(x for x in (r.get("model"), r["dir"]) if x),
+            "agents": 0, "detail": r.get("detail") or "",
+            "preview": r.get("detail") or " · ".join(x for x in (r.get("model"), r["dir"]) if x),
             "model": r.get("model"),
             "ctx": round(r["ctx"]) if isinstance(r.get("ctx"), (int, float)) else None,
             "b5h": pct(u.get("five_hour")), "b7d": pct(u.get("seven_day")), "size": "",
@@ -1406,19 +1464,16 @@ async def handle_status(request):
         preview = capture_pane_tail(p["target"], lines=12)
         substate = ""
         agents = 0
+        detail = ""
         if state == "waiting":
-            substate, _ = classify_rest_state(preview)
-            if substate == "waiting" and rec and rec.get("status") == "waiting":
-                substate = "decision"   # Claude itself says a dialog holds it
+            state, substate, detail = rest_state(preview, rec)
         elif state == "working":
             wsub, agents, _ = classify_working_state(preview)
             substate = "" if wsub == "working" else wsub
-        preview_line = ""
-        for line in reversed(preview.split("\n")):
-            s = line.strip()
-            if s and "─" not in s and "❯" not in s and "═" not in s:
-                preview_line = s[:120]
-                break
+        # what it is doing: Claude's newest action line (● Bash(…), ● Update(…)), never the
+        # chrome under the prompt box (the 2026-11-30 walk: every working card read
+        # "⏵⏵ bypass permissions on (shift+tab to cycle)")
+        preview_line = _last_activity_line(_SGR_RE.sub("", preview))[:120]
         # Statusline chips (items 2+4): the pane bottom carries Claude Code's
         # statusline — "<model> | ctx:NN%/1M | <branch> | … | 5h:NN% ↻ | 7d:NN% …".
         # Parse it off the preview we already captured (no extra capture-pane).
@@ -1440,6 +1495,7 @@ async def handle_status(request):
             if m:
                 b7d = int(m.group(1))
             break
+        changed = ((rec or {}).get("statusUpdatedAt") or 0) / 1000
         sessions.append({
             "session": p["session"],
             "target": p["target"],
@@ -1447,11 +1503,13 @@ async def handle_status(request):
             "command": p["command"],
             "state": state,
             "substate": substate,
+            "detail": detail,                     # the question, the summary line or the error
+            "since_s": round(max(0, time.time() - changed)) if changed else None,
             # False = claude pane with no live registry record: no REPL is
             # running there (startup/trust dialog, `claude agents`, a -p run).
             "registered": rec is not None,
             "agents": agents,
-            "preview": preview_line,
+            "preview": detail or preview_line,
             "model": model,
             "ctx": ctx,
             "b5h": b5h,
@@ -1701,6 +1759,11 @@ async def handle_session_new(request):
         data = await request.json()
     except Exception:
         data = {}
+    agent = (data.get("agent") or "cc").strip().lower()
+    if agent == "agy":
+        return await _session_new_agy(request, data)
+    if agent != "cc":
+        return web.json_response({"error": "agent is cc or agy"}, status=400)
     name = (data.get("name") or "").strip()
     bare_shell = bool(data.get("shell"))
     account = (data.get("account") or "").strip() or None
@@ -1752,6 +1815,61 @@ async def handle_session_new(request):
     return web.json_response(result)
 
 
+_AGY_WORD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+async def _session_new_agy(request, data):
+    """POST /api/session/new {agent: "agy", project, name?, host?} — agy in a new tmux
+    session on the Antigravity host that has the project (lib/agy.py start, as
+    `clanker new agy <project> [name]`). agy has no accounts (owner 2026-11-29) and a
+    plain shell on a remote host is not a session, so both are refused. The terminal
+    then attaches over ssh (RemotePtyBridge)."""
+    name = (data.get("name") or "").strip()
+    project = (data.get("project") or "").strip()
+    host = (data.get("host") or "").strip()
+    if data.get("shell"):
+        return web.json_response({"error": "a bare shell runs on this box: choose cc for it"}, status=400)
+    if (data.get("account") or "").strip():
+        return web.json_response({"error": "agy has no accounts (it runs on its host's own login)"}, status=400)
+    if not project:
+        return web.json_response({"error": "choose a project"}, status=400)
+    # a sanity check only: the project must also be one the host has (below)
+    if not _AGY_WORD_RE.match(project) or (host and not _AGY_WORD_RE.match(host)):
+        return web.json_response({"error": "invalid project or host"}, status=400)
+    if name and (name.startswith("web-") or not _SESSION_NAME_RE.match(name)):
+        return web.json_response({"error": "invalid session name"}, status=400)
+
+    def _create():
+        import agy
+        reads = agy.read_all()
+        down = [f"{r['host']['name']} unreachable: {r['error']}" for r in reads if r["error"]]
+        cands = [r for r in reads if not r["error"] and project in agy.projects(r["host"], r)
+                 and (not host or r["host"]["name"] == host)]
+        if not cands:
+            return {"error": f"project '{project}' is on no Antigravity host" + (f" ({'; '.join(down)})" if down else "")}
+        if len(cands) > 1:
+            return {"error": f"'{project}' is on several hosts ({', '.join(r['host']['name'] for r in cands)}): choose one"}
+        if name and name in set(agy.session_names(reads)) | agy.local_names():
+            return {"error": f"session '{name}' already exists"}
+        h = cands[0]["host"]
+        try:
+            sess, msg = agy.start(h["name"], project, [name] if name else [])
+        except Exception as e:
+            log.exception("new agy session %s raised", name or project)
+            return {"error": f"internal error: {type(e).__name__}: {e}"}
+        if not sess:
+            return {"error": msg}
+        return {"ok": True, "session": sess, "agent": "agy", "host": h["name"], "message": msg}
+
+    result = await asyncio.to_thread(_create)
+    _status_cache.set(None)
+    if result.get("error"):
+        return web.json_response(result, status=409 if "exists" in result["error"] else 400)
+    log.info("New agy session %s (project %s, host %s) created by %s", result["session"], project,
+             result["host"], request.get("user", "?"))
+    return web.json_response(result)
+
+
 _ACCOUNT_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _SWITCH_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
@@ -1771,14 +1889,31 @@ async def handle_accounts(request):
 
 
 async def handle_projects(request):
-    """GET /api/projects — the registered projects for the new-session picker."""
+    """GET /api/projects — the registered projects for the new-session picker, and
+    `agy_hosts` (the Antigravity hosts in the registry: the picker offers agy only
+    when there is one). `?agent=agy`: the projects on those hosts instead (one ssh
+    read each, lib/agy.py), each with its host."""
+    agy_only = request.query.get("agent") == "agy"
+
     def _get():
+        import agy
         import session_flow
         try:
+            hosts = sorted(agy.hosts())
+            if agy_only:
+                reads = agy.read_all()
+                ps = [{"name": n, "path": p, "host": r["host"]["name"]} for r in reads if not r["error"]
+                      for n, p in agy.projects(r["host"], r).items()]
+                errs = [f"{r['host']['name']} unreachable: {r['error']}" for r in reads if r["error"]]
+                out = {"projects": sorted(ps, key=lambda x: (x["name"].lower(), x["host"])), "agy_hosts": hosts}
+                if errs or not hosts:
+                    out["error"] = "; ".join(errs) or "no Antigravity host configured"
+                return out
             return {"projects": [{"name": n, "path": p} for n, p in sorted(session_flow.projects().items(),
-                                                                           key=lambda x: x[0].lower())]}
+                                                                           key=lambda x: x[0].lower())],
+                    "agy_hosts": hosts}
         except Exception as e:
-            return {"projects": [], "error": f"{type(e).__name__}: {e}"}
+            return {"projects": [], "agy_hosts": [], "error": f"{type(e).__name__}: {e}"}
     return web.json_response(await asyncio.to_thread(_get))
 
 
@@ -2405,6 +2540,14 @@ NOTIFY_COOLDOWN_SECS = int(os.environ.get("CLANKER_NTFY_COOLDOWN", "0"))
 async def _post_ntfy(http, title, priority, tags, body, now, muted_until):
     """POST one ntfy message. Returns (delivered, muted_until) — 'delivered'
     only on a 200 (evidence, never assumption); a 429 arms the 30-min mute."""
+    # Opt-in mute (2026-11-18, operator: "I still keep getting spammed"): titles matching the CLANKER_NTFY_MUTE regex are
+    # logged, not published. Empty/unset = every ping goes out, as before.
+    mute = os.environ.get("CLANKER_NTFY_MUTE", "")
+    if mute:
+        import re
+        if re.search(mute, title):
+            log.info("Muted (CLANKER_NTFY_MUTE): %s", title)
+            return False, muted_until
     headers = {"Title": title, "Priority": priority, "Tags": tags}
     from alerts import ntfy_token
     token = ntfy_token()                 # env, or CLANKER_NTFY_TOKEN_CMD (a secret store)
@@ -2425,6 +2568,60 @@ async def _post_ntfy(http, title, priority, tags, body, now, muted_until):
     except Exception as e:
         log.warning("ntfy failed: %s", e)
     return False, muted_until
+
+
+# A settled session's last message can reach its transcript a moment after Claude's
+# registry says idle: until NOTIFY_FLUSH_SECS into the wait, a turn that reads as not
+# written yet (no reply, no turn, unreadable) holds the ping a loop (2026-11-30).
+NOTIFY_FLUSH_SECS = 45
+
+
+def _turn_unwritten(rec):
+    try:
+        import turns
+        why, detail = turns.claude_rest(rec)
+    except Exception:
+        return False
+    return why == "waiting" and detail in ("", "no turn yet", "your message has no reply yet")
+
+
+def _session_ping(sid, tail, rec):
+    """(title, priority, tags, body) of a settled session. With a record the record and
+    the transcript decide (rest_state, as on the dashboard); if that fails for any
+    reason, the screen alone decides: a ping is never lost to a classifier fault."""
+    try:
+        return _craft_notification(
+            sid, tail, waiting_for=((rec or {}).get("waitingFor")
+                                    if (rec or {}).get("status") == "waiting" else None), rec=rec)
+    except Exception as e:
+        log.warning("ping for %s: classifying from its record failed (%s) — from the screen", sid, e)
+        return _craft_notification(sid, tail)
+
+
+async def _gate_send(gate, http, members, now, muted_until, last_ping, ping=None):
+    """Offer a due ping to the gate (lib/pings.py) and deliver it: a muted or duplicate
+    one is dropped, a burst is held for one aggregate, a failure or a quota mute is
+    retried. members = {sid: its ping}; `ping` is the aggregate when there are several.
+    Returns muted_until."""
+    single = len(members) == 1
+    sid0, own = next(iter(members.items()))
+    ping = ping or own
+    if single and ping is own:
+        verdict = gate.offer(sid0, ping, now)
+        if verdict != "send":
+            log.info("ping %s: %s (%s)", verdict, ping[0], sid0)
+            return muted_until
+    if now < muted_until:
+        gate.undelivered(members, now, not_before=muted_until)
+        return muted_until
+    delivered, muted_until = await _post_ntfy(http, ping[0], ping[1], ping[2], ping[3], now, muted_until)
+    if delivered:
+        gate.delivered(members, now)
+        for sid in members:
+            last_ping[sid] = now
+    elif not gate.undelivered(members, now, not_before=muted_until):
+        log.warning("ping given up after %d tries: %s", gate.retries, ping[0])
+    return muted_until
 
 
 async def monitor_sessions(app):
@@ -2463,6 +2660,9 @@ async def monitor_sessions(app):
     parked_check = {}      # sid -> ts of last parked check (throttle: 1/30s per pane)
     parked_pending = {}    # sid -> ts first seen parked, awaiting the aggregate ping
     announced = False
+    from pings import PingGate
+    gate = PingGate()      # mute / duplicate / burst / retry for the at-rest pings (lib/pings.py)
+    monitor_err_at = [0.0]
 
     async with ClientSession() as http:
         while True:
@@ -2506,6 +2706,7 @@ async def monitor_sessions(app):
                         now, muted_until)
                 for sid in gone:
                     agents_pinged.discard(sid)
+                    gate.forget(sid)
 
                 for p in panes:
                     sid = p["session"]
@@ -2544,6 +2745,7 @@ async def monitor_sessions(app):
                         # wait can notify again.
                         waiting_since.pop(sid, None)
                         notified.discard(sid)
+                        gate.settle(sid)
                         # Fan-out visibility: first sight of subagent activity in
                         # this working episode -> one informational ping saying
                         # what fanned out (exhaustive-states request, 2026-07-19).
@@ -2576,6 +2778,10 @@ async def monitor_sessions(app):
 
                     if sid in notified or now - waiting_since[sid] < NOTIFY_STABLE_SECS:
                         continue
+                    rec = registry_record(p, registry)
+                    if (rec is not None and rec.get("status") == "idle"
+                            and now - waiting_since[sid] < NOTIFY_FLUSH_SECS and _turn_unwritten(rec)):
+                        continue          # its last message may not be on disk yet: look again next loop
                     notified.add(sid)
                     # a stable wait closes the working episode: next fan-out pings again
                     agents_pinged.discard(sid)
@@ -2586,22 +2792,17 @@ async def monitor_sessions(app):
                     # per-IP quota can't absorb a ping for every work→wait cycle.
                     if now - last_ping.get(sid, 0.0) < NOTIFY_COOLDOWN_SECS:
                         continue
-                    if now < muted_until:
-                        continue
                     # 15 lines so a permission dialog / limit banner / error
                     # banner above the prompt is visible to the classifier —
                     # the ping now says WHAT the session is waiting on.
                     tail = capture_pane_tail(p["target"], lines=15)
-                    rec = registry_record(p, registry) or {}
-                    title, priority, tags, body = _craft_notification(
-                        sid, tail,
-                        waiting_for=(rec.get("waitingFor")
-                                     if rec.get("status") == "waiting" else None))
-                    delivered, muted_until = await _post_ntfy(
-                        http, title, priority, tags, body, now, muted_until)
-                    if delivered:
-                        last_ping[sid] = now
+                    ping = _session_ping(sid, tail, rec)
+                    muted_until = await _gate_send(gate, http, {sid: ping}, now, muted_until, last_ping)
 
+                if NTFY_TOPIC:
+                    for ping, members in gate.due(now):
+                        muted_until = await _gate_send(gate, http, members, now, muted_until, last_ping,
+                                                       ping=ping)
                 if (parked_pending and NTFY_TOPIC and now >= muted_until
                         and now - min(parked_pending.values()) >= PARKED_AGGREGATE_SECS):
                     names = sorted(parked_pending)
@@ -2614,7 +2815,10 @@ async def monitor_sessions(app):
                         f"clanker tmux accept-trust  ({', '.join(names[:8])}"
                         f"{', …' if len(names) > 8 else ''})", now, muted_until)
             except Exception as e:
-                log.debug("Monitor error: %s", e)
+                # never silent (2026-11-30): at most one full traceback a minute
+                if time.time() - monitor_err_at[0] >= 60:
+                    monitor_err_at[0] = time.time()
+                    log.warning("notifier loop failed (it runs again in 5 s): %s", e, exc_info=True)
 
 
 async def session_reaper(app):
@@ -2844,19 +3048,27 @@ def _live_features_html():
 <div class="newsess-overlay" id="newsess-overlay">
   <div class="newsess-box">
     <h3>New Session</h3>
+    <div id="newsess-agent-row">
+      <label class="row" for="newsess-agent">Agent</label>
+      <select id="newsess-agent" onchange="syncNewSessionAgent()">
+        <option value="cc">cc — Claude Code on this box</option>
+        <option value="agy">agy — Antigravity CLI on its host</option>
+      </select>
+    </div>
     <div id="newsess-project-row">
       <label class="row" for="newsess-project">Project</label>
       <select id="newsess-project"><option value="">— choose a project —</option></select>
     </div>
     <label class="row" for="newsess-name">Name (optional)</label>
     <input type="text" id="newsess-name" placeholder="the project's name" autocomplete="off" autocapitalize="off" spellcheck="false">
-    <label class="chk"><input type="checkbox" id="newsess-shell" onchange="syncNewSessionShell()"> Bare shell (no Claude)</label>
+    <label class="chk" id="newsess-shell-row"><input type="checkbox" id="newsess-shell" onchange="syncNewSessionShell()"> Bare shell (no Claude)</label>
     <div id="newsess-account-row">
       <label class="row" for="newsess-account">Account</label>
       <select id="newsess-account"><option value="">— choose an account —</option></select>
       <div class="hint" id="newsess-account-note"></div>
     </div>
-    <div class="hint">Launches <code>claude --dangerously-skip-permissions</code> with <code>CLAUDE_CODE_DISABLE_SANDBOX=1</code> on the account you choose, in the project's directory. Kept across reboots until <code>clanker close</code>.</div>
+    <div class="hint" id="newsess-hint-cc">Launches <code>claude --dangerously-skip-permissions</code> with <code>CLAUDE_CODE_DISABLE_SANDBOX=1</code> on the account you choose, in the project's directory. Kept across reboots until <code>clanker close</code>.</div>
+    <div class="hint" id="newsess-hint-agy" style="display:none">Launches <code>agy --dangerously-skip-permissions</code> (tool permission and artifact review: always proceed) on the project's host, in its directory there. No account: agy runs on the host's own login. Ends with <code>clanker close</code>.</div>
     <div class="newsess-actions">
       <button class="cancel" onclick="closeNewSession()">Cancel</button>
       <button class="go" id="newsess-go" onclick="createNewSession()">Create &amp; Open</button>

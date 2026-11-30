@@ -1278,7 +1278,17 @@ def cmd_ls(args):
     import accounts
     import fleet
     slot, rest = _words(args)
-    agent, _rest = _take_agent(rest)
+    agent, rest = _take_agent(rest)
+    # a state word filters the sessions: done, waiting, working, decision …, or
+    # "need" for every one that needs you (decision, waiting, error, limit)
+    states = {w.lower() for w in rest if w.lower() in fleet.RANK or w.lower() == "need"}
+    other = [w for w in rest if w.lower() not in fleet.RANK and w.lower() != "need"]
+    if other:
+        _err(f"clanker ls: '{other[0]}' is not a slot (a3), an agent (cc, agy) or a state "
+             f"({', '.join(sorted(fleet.RANK))}, need)")
+        return 2
+    if "need" in states:
+        states |= set(fleet.NEEDS_YOU)
     paint = fleet.painter(sys.stdout) if not args.json else None
 
     def once():
@@ -1291,6 +1301,8 @@ def cmd_ls(args):
         if agent:
             rs = [r for r in rs if r.get("agent") == agent]
             us = [u for u in us if (u.get("agent") or "cc") == agent]
+        if states:
+            rs = [r for r in rs if r["state"] in states]
         if args.json:
             return fleet.as_json(rs, us, down)
         parts = [p for p in (fleet.render_usage(us, now, paint), fleet.render_rows(rs, now, args.all, paint),
@@ -1801,7 +1813,7 @@ def cmd_complete(args):
         out = ["ls", "create", "adopt", "remove", "path"] if not rest else \
             (_project_names() if rest[0] in ("remove", "path") and len(rest) == 1 else [])
     elif verb in ("ls", "list"):
-        out = slots + ["-a", "--json", "-w"]
+        out = slots + ["agy", "cc", "need", "done", "waiting", "working", "decision", "-a", "--json", "-w"]
     elif verb == "tmux":
         out = ["list", "add", "remove", "accept-trust"] if not rest else (slots if rest[0] == "add" and len(rest) >= 2 else [])
     elif verb == "help":
@@ -2135,12 +2147,16 @@ other programs in the session.''')
   clanker                            the same as clanker ls
   clanker ls a3                      one account and its sessions
   clanker ls agy                     only the agy sessions and agy's quota (cc: only Claude Code)
+  clanker ls need                    only the sessions that need you (decision, waiting, error, limit)
+  clanker ls done                    only the ones that finished their turn (also: waiting, working …)
   clanker ls -a                      also the plain shells
   clanker ls -w                      redraw every 2 s until Ctrl-C
   clanker ls --json | jq '.sessions[] | select(.state == "decision") | .name'
 
 Colour on a terminal only; NO_COLOR=1 turns it off.''')
-    p.add_argument('words', nargs='*', metavar='[slot|agy|cc]', help='only this account (a3), or one agent (agy, cc)')
+    p.add_argument('words', nargs='*', metavar='[slot|agy|cc|state]',
+                   help='only this account (a3), one agent (agy, cc), or a state (done, waiting, working, decision, '
+                        'error, limit; need = every one that needs you)')
     p.add_argument('-a', '--all', action='store_true', help='also list plain shell sessions')
     p.add_argument('--json', action='store_true', help='machine-readable')
     p.add_argument('-w', '--watch', nargs='?', type=float, const=2.0, default=None, metavar='SECONDS',

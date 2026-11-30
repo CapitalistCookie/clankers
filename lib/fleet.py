@@ -22,8 +22,13 @@ import time
 import accounts
 import claude_registry
 
+# Claude's registry status → state. "idle" (at its prompt) is decided by the last turn
+# (lib/turns.py): done, waiting (it asks you something), limit or error.
 STATE = {"busy": "working", "shell": "working", "idle": "waiting", "waiting": "decision"}
-RANK = {"decision": 0, "waiting": 1, "starting": 2, "working": 3, "unknown": 4, "shell": 5}
+# Most urgent first: what needs you, then what runs, then what is finished.
+RANK = {"decision": 0, "waiting": 1, "error": 2, "limit": 3, "starting": 4, "working": 5,
+        "unknown": 6, "done": 7, "shell": 8}
+NEEDS_YOU = ("decision", "waiting", "error", "limit")
 STUCK_S = 12 * 3600       # "working" this long without a status change: probably stuck
 SHELLS = ("bash", "zsh", "sh", "dash", "fish")
 
@@ -85,7 +90,7 @@ def rows(sl=None, now=None):
     out, where, seen = {}, {}, {}
     for p in panes():
         r = out.setdefault(p["session"], {"name": p["session"], "panes": 0, "claude": 0, "slots": [],
-                                          "states": [], "since_s": None, "attached": False,
+                                          "states": [], "details": {}, "since_s": None, "attached": False,
                                           "dir": _short(p["path"]), "session_ids": [],
                                           "agent": None, "host": None})
         where.setdefault(p["session"], p["path"])
@@ -111,7 +116,14 @@ def rows(sl=None, now=None):
         sid = s["id"] if s else "?"
         if sid not in r["slots"]:
             r["slots"].append(sid)
-        r["states"].append(STATE.get(rec.get("status"), "starting" if not rec.get("status") else "working"))
+        st = STATE.get(rec.get("status"), "starting" if not rec.get("status") else "working")
+        detail = (rec.get("waitingFor") or "") if st == "decision" else ""
+        if rec.get("status") == "idle":
+            import turns
+            st, detail = turns.claude_rest(rec)
+        r["states"].append(st)
+        if detail:
+            r["details"].setdefault(st, detail)
         changed = (rec.get("statusUpdatedAt") or rec.get("updatedAt") or 0) / 1000
         if changed:
             age = max(0, now - changed)
@@ -123,6 +135,7 @@ def rows(sl=None, now=None):
     res = []
     for r in out.values():
         r["state"] = min(r["states"], key=lambda x: RANK.get(x, 9)) if r["states"] else "shell"
+        r["detail"] = r.pop("details").get(r["state"], "")
         r["stuck"] = r["state"] == "working" and (r["since_s"] or 0) > STUCK_S
         r["agent"] = "cc" if r["claude"] else None
         w = where.get(r["name"])
@@ -178,6 +191,7 @@ def usage(sl, fleet_rows=()):
 # Colour roles → palette accents (gruvbox-material: the box's palette.json, global
 # rule 21 — never a retyped hex). Without the file: the terminal's own 16 colours.
 ROLE = {"decision": "orange", "waiting": "yellow", "working": "green", "starting": "blue",
+        "error": "red", "limit": "orange", "done": "blue",
         "stuck": "red", "unknown": "grey", "shell": "grey", "dim": "grey",
         "ok": "green", "warn": "yellow", "hot": "red"}
 ANSI16 = {"red": "31", "orange": "33", "yellow": "33", "green": "32", "blue": "34", "grey": "90"}
@@ -326,6 +340,11 @@ def render_rows(rs, now, show_shells=False, paint=None):
         lines.append(f"{name[:30]:30} {agent[:5]:5} {','.join(r['slots']) or '-':5} {paint(f'{state:9}', role)} "
                      f"{ago(r['since_s']) if n else '':6} "
                      f"{where[:70] if r.get('project') else paint(where[:70], 'dim')}")
+        if r["state"] in NEEDS_YOU and r.get("detail"):
+            # what it asks or why it stopped, under the row (the question, the dialog, the error)
+            lines.append(paint(f"{'':4}↳ {r['detail'][:width() - 8]}", "dim"))
+    if shown:
+        lines.insert(0, summary(shown, paint))
     hidden = len(rs) - len(shown)
     foot = []
     if hidden:
@@ -343,7 +362,37 @@ def render_rows(rs, now, show_shells=False, paint=None):
         foot.append(f"working? = no status change for over {STUCK_S // 3600} h (stuck or forgotten)")
     if any(r["attached"] for r in shown):
         foot.append("* = a terminal is attached")
+    if any(r["state"] in ("done", "waiting") for r in shown):
+        foot.append("done = finished its turn, asks nothing · waiting = asks you something (↳), was "
+                    "interrupted, or has not started · decision = a dialog holds it")
     return "\n".join(lines + ([""] + foot if foot else []))
+
+
+def width():
+    """The terminal's width (80 when unknown, e.g. in a pipe)."""
+    try:
+        import shutil
+        return max(40, shutil.get_terminal_size((100, 24)).columns)
+    except (OSError, ValueError):
+        return 100
+
+
+def summary(shown, paint=None):
+    """One line on top of the sessions: how many need you, run, are done."""
+    paint = paint or _plain
+    n = {}
+    for r in shown:
+        if r["claude"] or r.get("agy"):
+            n[r["state"]] = n.get(r["state"], 0) + 1
+    need = sum(n.get(k, 0) for k in NEEDS_YOU)
+    parts = []
+    if need:
+        what = ", ".join(f"{n[k]} {k}" for k in NEEDS_YOU if n.get(k))
+        parts.append(paint(f"{need} need you", "waiting") + f" ({what})")
+    for k in ("starting", "working", "unknown", "done"):
+        if n.get(k):
+            parts.append(paint(f"{n[k]} {k}", k))
+    return " · ".join(parts) if parts else "no agent sessions"
 
 
 def render_down(down, paint=None):

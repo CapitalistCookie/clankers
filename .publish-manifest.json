@@ -96,6 +96,7 @@
   "lib/orch/router.py",
   "lib/orch/spawn.py",
   "lib/orch/store.py",
+  "lib/pings.py",
   "lib/plugins.py",
   "lib/pricing.py",
   "lib/projects.py",
@@ -116,6 +117,7 @@
   "lib/synccmd.py",
   "lib/sysmon_sampler.py",
   "lib/tmux_manager.py",
+  "lib/turns.py",
   "lib/vendor/LICENSES.md",
   "lib/vendor/addon-fit.min.js",
   "lib/vendor/addon-web-links.min.js",
@@ -188,6 +190,7 @@
   "tests/test_orch_nudge.py",
   "tests/test_orch_router.py",
   "tests/test_orch_spawn.py",
+  "tests/test_pings.py",
   "tests/test_pricing.py",
   "tests/test_projects.py",
   "tests/test_propose.py",
@@ -207,10 +210,11 @@
   "tests/test_tmux_manager.py",
   "tests/test_tmux_server_guard.py",
   "tests/test_tunnel_check.py",
+  "tests/test_turns.py",
   "tests/test_webauth.py",
   "tests/test_wrap.py",
   "tools/archive-transcripts.sh",
   "tools/hooktax.sh"
  ],
- "source_commit": "d2ee50b"
+ "source_commit": "f094d36"
 }

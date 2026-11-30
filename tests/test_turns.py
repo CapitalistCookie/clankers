@@ -1,0 +1,98 @@
+"""Why a session at rest is at rest (lib/turns.py): done, waiting (it asks you), limit,
+error — owner 2026-11-30: "add 'done' state … it only says … waiting which is inaccurate".
+The shapes below are Claude Code transcript lines as they are on disk (2026-11-30)."""
+import json
+import os
+import sys
+
+import pytest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "lib"))
+import turns  # noqa: E402
+
+
+def say(text, **extra):
+    return dict({"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn",
+                                                   "content": [{"type": "text", "text": text}]}}, **extra)
+
+
+def user(text):
+    return {"type": "user", "message": {"role": "user", "content": text}}
+
+
+THINK = {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "…"}]}}
+TOOL = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {}}]}}
+RESULT = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}
+SYS = [{"type": "system", "subtype": "stop_hook_summary"}, {"type": "system", "subtype": "turn_duration"}]
+
+
+@pytest.mark.parametrize("text,want", [
+    ("All green. Want me to restart and push?", "All green. Want me to restart and push?"[11:]),
+    ("Done.\nWant me to update that line?\n- **Other projects:** none touched.", "Want me to update that line?"),
+    ("Should I go ahead?**", "Should I go ahead?"),
+    ("Pushed `569cea3`. Tests: 916 passed.", None),
+    ("Ran `test -f x?` and it passed.", None),                         # inline code
+    ("Report:\n```\nok?\n```\nAll good.", None),                       # fenced code
+    ("See https://example.com/a?b=1 for it.", None),                   # a URL
+    ("Q: why?\n1\n2\n3\n4\n5", None),                                  # far above the closing lines
+    ("", None),
+])
+def test_asks_finds_the_question_in_the_closing_lines(text, want):
+    assert turns.asks(text) == want
+
+
+@pytest.mark.parametrize("entries,want", [
+    ([user("go"), THINK, say("Built it. All 12 tests pass.")] + SYS, ("done", "Built it. All 12 tests pass.")),
+    ([user("go"), say("Two options. Which one do you want?"), THINK] + SYS, ("waiting", "Which one do you want?")),
+    ([user("go"), TOOL, RESULT, say("Finished: deployed and green.")], ("done", "Finished: deployed and green.")),
+    ([user("go"), say("Started."), TOOL, RESULT], ("done", "Started.")),          # a result: the turn goes on
+    ([user("go"), say("Usage limit reached ∙ resets 3pm", isApiErrorMessage=True, error="rate_limit")],
+     ("limit", "Usage limit reached ∙ resets 3pm")),
+    ([user("go"), say("API Error: 529 Overloaded", isApiErrorMessage=True, error="overloaded_error")],
+     ("error", "API Error: 529 Overloaded")),
+    ([user("go"), say("half"), user("[Request interrupted by user]")],
+     ("waiting", "interrupted: the turn was stopped before it finished")),
+    ([say("Done."), user("now do the other thing")], ("waiting", "your message has no reply yet")),
+    ([{"type": "user", "pid": 1}], ("waiting", "no turn yet")),                   # a new session
+    ([], ("waiting", "no turn yet")),
+])
+def test_claude_turn(entries, want):
+    assert turns.claude_turn(entries) == want
+
+
+def _rec(tmp_path, cwd="/home/u/projects/x", sid="0b6f-11aa"):
+    sdir = tmp_path / "cfg" / "sessions"
+    sdir.mkdir(parents=True)
+    return {"sessionId": sid, "cwd": cwd, "sessions_dir": str(sdir)}
+
+
+def _write(path, entries):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+
+
+def test_claude_rest_reads_the_records_transcript_and_caches_it(tmp_path):
+    rec = _rec(tmp_path)
+    assert turns.claude_rest(rec) == ("waiting", "")                  # no transcript: reason unknown
+    p = tmp_path / "cfg" / "projects" / "-home-u-projects-x" / "0b6f-11aa.jsonl"
+    _write(p, [user("go"), say("All done.")])
+    assert turns.transcript_path(rec) == str(p)
+    assert turns.claude_rest(rec) == ("done", "All done.")
+    _write(p, [user("go"), say("All done. Shall I push?")])
+    os.utime(p, ns=(1, 2))                                             # a new size/mtime: read again
+    assert turns.claude_rest(rec) == ("waiting", "Shall I push?")
+
+
+def test_transcript_found_when_the_cwd_moved(tmp_path):
+    rec = _rec(tmp_path, cwd="/elsewhere/now")
+    p = tmp_path / "cfg" / "projects" / "-home-u-projects-x" / "0b6f-11aa.jsonl"
+    _write(p, [say("ok.")])
+    assert turns.transcript_path(rec) == str(p)
+    assert turns.transcript_path(dict(rec, sessionId="../../etc/passwd")) is None
+
+
+def test_agy_turn():
+    assert turns.agy_turn("Shipped it.\nAll checks pass.") == ("done", "All checks pass.")
+    assert turns.agy_turn("Which port should it use?") == ("waiting", "Which port should it use?")
+    assert turns.agy_turn(None) == ("waiting", "no turn yet")
