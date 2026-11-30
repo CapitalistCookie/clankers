@@ -206,10 +206,11 @@
   "tests/test_synccmd.py",
   "tests/test_tmux_manager.py",
   "tests/test_tmux_server_guard.py",
+  "tests/test_tunnel_check.py",
   "tests/test_webauth.py",
   "tests/test_wrap.py",
   "tools/archive-transcripts.sh",
   "tools/hooktax.sh"
  ],
- "source_commit": "569cea3"
+ "source_commit": "d2ee50b"
 }

@@ -266,6 +266,35 @@ def _dismiss_alert(alert_id):
     return False
 
 
+def _check_tunnel_units(results, units=("clanker-tunnel", "cloudflared")):
+    # Only an ENABLED unit that is not active is an outage (2026-11-30): `is-active` says "inactive" for a unit
+    # that does not exist too, so a disabled 'cloudflared' (replaced by 'clanker-tunnel') raised a critical
+    # 'cloudflared-down' every 15 minutes for 20 days while the tunnel was up.
+    for unit in units:
+        try:
+            # key=value lines: systemctl prints the properties in its own order, not the order asked
+            props = dict(l.split("=", 1) for l in subprocess.run(
+                ["systemctl", "show", unit, "-p", "LoadState", "-p", "UnitFileState",
+                 "-p", "ActiveState"],
+                capture_output=True, text=True
+            ).stdout.splitlines() if "=" in l)
+            load, filestate, out = (props.get("LoadState", ""), props.get("UnitFileState", ""),
+                                    props.get("ActiveState", ""))
+            if out == "active":
+                _dismiss_alert(f"{unit}-down")
+                results[unit] = {"status": "ok"}
+            elif load != "loaded" or filestate not in ("enabled", "enabled-runtime", "static"):
+                # not installed, or switched off on purpose: absence is not an outage
+                _dismiss_alert(f"{unit}-down")
+                results[unit] = {"status": "absent"}
+            else:
+                _create_alert(f"{unit}-down", "critical", "tunnel-check",
+                              f"{unit} tunnel is not running (systemctl: {out})")
+                results[unit] = {"status": "critical"}
+        except Exception:
+            results[unit] = {"status": "unknown"}
+
+
 def _run_health_checks():
     """Run all health checks and create/dismiss alerts as needed."""
     results = {}
@@ -319,24 +348,7 @@ def _run_health_checks():
     # 4. Tunnels — check each unit that exists on this host, by name. The old
     # check watched only 'cloudflared' while the dashboard rides
     # 'clanker-tunnel'; both being up let it pass for the wrong reason.
-    for unit in ("clanker-tunnel", "cloudflared"):
-        try:
-            out = subprocess.run(
-                ["systemctl", "is-active", unit],
-                capture_output=True, text=True
-            ).stdout.strip()
-            if out == "active":
-                _dismiss_alert(f"{unit}-down")
-                results[unit] = {"status": "ok"}
-            elif out in ("inactive", "failed", "activating", "deactivating"):
-                _create_alert(f"{unit}-down", "critical", "tunnel-check",
-                              f"{unit} tunnel is not running (systemctl: {out})")
-                results[unit] = {"status": "critical"}
-            else:
-                # unit not installed on this host — absence is not an outage
-                results[unit] = {"status": "absent"}
-        except Exception:
-            results[unit] = {"status": "unknown"}
+    _check_tunnel_units(results)
 
     # 5. Stale lock files
     lock_file = os.path.expanduser("~/.claude/scheduled_tasks.lock")
