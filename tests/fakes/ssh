@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Fake `ssh` for the remote-host tests (tests/test_agy.py): the "remote" command runs
+HERE, with bash, as if on the host: HOME = $FAKE_SSH_HOME, LANG=C (as on CT 132, where
+tmux then prints a tab in -F output as "_"), TMUX unset and TMUX_TMPDIR =
+$FAKE_SSH_TMUX (a private tmux server, never the live one). stdin passes through.
+
+- Options (-o X, -t, -T, …) are skipped; the first other word is user@host, the rest
+  is the remote command line (joined with spaces, as ssh does).
+- FAKE_SSH_DOWN=1: "No route to host", exit 255, like an unreachable host.
+- Every call is logged to $FAKE_SSH_HOME/../ssh-calls.log (target and command).
+"""
+import os
+import sys
+
+args = sys.argv[1:]
+i = 0
+while i < len(args) and args[i].startswith("-"):
+    i += 2 if args[i] in ("-o", "-i", "-p", "-l", "-F", "-S", "-J") else 1
+target, cmd = (args[i] if i < len(args) else ""), " ".join(args[i + 1:])
+home = os.environ["FAKE_SSH_HOME"]
+with open(os.path.join(os.path.dirname(home), "ssh-calls.log"), "a") as f:
+    f.write(f"{target}\t{cmd[:200]}\n")
+if os.environ.get("FAKE_SSH_DOWN") == "1":
+    print(f"ssh: connect to host {target.split('@')[-1]} port 22: No route to host", file=sys.stderr)
+    sys.exit(255)
+env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "LC_"))}
+env.update(HOME=home, LANG="C", TMUX_TMPDIR=os.environ["FAKE_SSH_TMUX"], USER=target.split("@")[0] or "user",
+           SHELL="/bin/bash")
+os.chdir(home)
+os.execve("/bin/bash", ["bash", "-c", cmd], env)

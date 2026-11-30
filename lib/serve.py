@@ -1190,6 +1190,109 @@ class PtyBridge:
             )
 
 
+class RemotePtyBridge(PtyBridge):
+    """An Antigravity session on a remote host (lib/agy.py): `ssh -t … tmux -u
+    attach-session -t =<name>` in a PTY. Nothing is created on this box's tmux and
+    nothing is left on the host: the attach ends with the ssh process. A resize of
+    the PTY reaches the remote tmux through ssh's window-change."""
+
+    def __init__(self, target_session, host, user, cols=120, rows=40):
+        super().__init__(target_session, cols, rows)
+        self.host, self.user = host, user
+        self.web_session = f"remote-{uuid.uuid4().hex[:8]}"   # never a local tmux session
+
+    def start(self):
+        import agy
+        argv = agy.attach_argv(self.host, self.target, self.user)
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        self.proc = subprocess.Popen(argv, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                                     preexec_fn=os.setsid, env=env)
+        os.close(slave_fd)
+        self.master_fd = master_fd
+        fcntl.fcntl(master_fd, fcntl.F_SETFL, fcntl.fcntl(master_fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+        _active_bridges.add(self.web_session)
+
+    def read(self):
+        data = super().read()
+        if not data and self.proc and self.proc.poll() is not None:
+            raise OSError(f"ssh ended (rc {self.proc.returncode})")
+        return data
+
+    def close(self):
+        _active_bridges.discard(self.web_session)
+        if self.master_fd is not None:
+            try:
+                os.close(self.master_fd)
+            except OSError:
+                pass
+            self.master_fd = None
+        if self.proc:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+            except Exception:
+                pass
+            self.proc = None
+
+
+# ─── Antigravity (agy) sessions on remote hosts (lib/agy.py) ───
+# Read in an executor thread (ssh: ~20 ms on a kept connection, at most a few
+# seconds for a host that is down, then remembered down for 30 s) while the local
+# panes are read; a fault there never costs the local fleet its status.
+AGY_WEB_STATE = {"decision": ("waiting", "decision"), "waiting": ("waiting", ""),
+                 "working": ("working", ""), "starting": ("working", ""), "unknown": ("working", "")}
+
+
+def agy_status():
+    """(sessions, account_usage entries, unreachable) for /api/status."""
+    import agy
+    try:
+        if not agy.hosts():
+            return [], [], []
+        reads = agy.read_all()
+        rows, down = agy.rows(reads=reads)
+        usage = agy.usage(reads, rows)
+    except Exception as e:                       # a malformed hosts: entry, a parse fault
+        log.warning("agy status failed: %s", e)
+        return [], [], [{"host": "?", "error": f"{type(e).__name__}: {e}"}]
+    by_host = {u["host"]: u for u in usage}     # agy has no accounts: one login per host
+    keep = ("id", "status", "plan", "usable", "why", "warnings", "five_hour", "seven_day", "resets_at",
+            "figure_at", "figure_source", "stale", "home", "sessions", "agent", "host", "email", "quota")
+    out = []
+    for r in rows:
+        if not r.get("agy"):
+            continue                             # agy exited: a shell on the host, not a session card
+        state, sub = AGY_WEB_STATE.get(r["state"], ("working", ""))
+        u = by_host.get(r["host"]) or {}
+        pct = lambda v: round(v * 100) if isinstance(v, (int, float)) else None
+        out.append({
+            "session": r["name"], "target": r["name"], "title": "", "command": "agy",
+            "agent": "agy", "host": r["host"], "state": state, "substate": sub, "registered": True,
+            "agents": 0, "preview": " · ".join(x for x in (r.get("model"), r["dir"]) if x),
+            "model": r.get("model"),
+            "ctx": round(r["ctx"]) if isinstance(r.get("ctx"), (int, float)) else None,
+            "b5h": pct(u.get("five_hour")), "b7d": pct(u.get("seven_day")), "size": "",
+            # single: no account chip, no move between accounts (the card's agy chip says it)
+            "account": {"slot": "agy", "plan": u.get("plan"), "five_hour": u.get("five_hour"),
+                        "seven_day": u.get("seven_day"), "single": True, "agent": "agy"},
+            "lease": None, "managed": False, "project": r.get("project"),
+            "since_s": r.get("since_s"), "stuck": r.get("stuck")})
+    return out, [{k: u.get(k) for k in keep} for u in usage], down
+
+
+def agy_session_target(name):
+    """(host, user) of the agy session `name`, or None."""
+    import agy
+    try:
+        return agy.session_names().get(name) if agy.hosts() else None
+    except Exception as e:
+        log.warning("agy lookup failed: %s", e)
+        return None
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Routes
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1284,6 +1387,8 @@ async def handle_status(request):
         resp.enable_compression()
         return resp
 
+    # the remote hosts are read in a thread while the local panes are read below
+    agy_future = asyncio.get_running_loop().run_in_executor(None, agy_status)
     panes = list_panes()
     sl, ls = _slots_and_leases()
     registry = claude_registry.read_all(sl)
@@ -1360,8 +1465,16 @@ async def handle_status(request):
     sessions.extend(paneless_sessions(registry, matched_pids,
                                       annotate=lambda r: account_fields(r, sl, ls)))
 
+    try:
+        agy_sessions, agy_usage, agy_down = await asyncio.wait_for(agy_future, timeout=20)
+    except Exception as e:
+        log.warning("agy status: %s", e)
+        agy_sessions, agy_usage, agy_down = [], [], [{"host": "?", "error": str(e) or type(e).__name__}]
+    usage_rows = account_usage(sl, sessions) + agy_usage
+    sessions.extend(agy_sessions)
     result = {"sessions": sessions, "ntfy_configured": bool(NTFY_TOPIC),
-              "accounts": accounts.enabled(), "account_usage": account_usage(sl, sessions)}
+              "accounts": accounts.enabled(), "account_usage": usage_rows,
+              "unreachable": agy_down}
     _status_cache.set(result)
     resp = web.json_response(result)
     resp.enable_compression()
@@ -2177,9 +2290,14 @@ async def handle_terminal(request):
 
     session_name = request.match_info["session"]
 
-    # Validate session exists and isn't a web-* session
+    # Validate session exists and isn't a web-* session; an Antigravity session on a
+    # remote host (lib/agy.py) is attached over ssh instead
     valid_sessions = {p["session"] for p in list_panes()}
-    if session_name not in valid_sessions or session_name.startswith("web-"):
+    remote_target = None
+    if session_name not in valid_sessions and _SESSION_NAME_RE.match(session_name) \
+            and not session_name.startswith("web-"):
+        remote_target = await asyncio.get_running_loop().run_in_executor(None, agy_session_target, session_name)
+    if (session_name not in valid_sessions and not remote_target) or session_name.startswith("web-"):
         await ws.close(message=b"Invalid session")
         return ws
 
@@ -2188,8 +2306,9 @@ async def handle_terminal(request):
         await ws.close(message=b"Too many active terminals")
         return ws
 
-    log.info("Terminal opened: %s", session_name)
-    bridge = PtyBridge(session_name, cols=120, rows=40)
+    log.info("Terminal opened: %s%s", session_name, f" (on {remote_target[0]})" if remote_target else "")
+    bridge = (RemotePtyBridge(session_name, remote_target[0], remote_target[1], cols=120, rows=40)
+              if remote_target else PtyBridge(session_name, cols=120, rows=40))
     try:
         bridge.start()
     except Exception as e:

@@ -1,0 +1,26 @@
+#!/bin/bash
+# Fake Antigravity CLI for tests/test_agy.py. It re-executes itself with argv[0] = "agy"
+# (tmux names a pane by its process's argv[0]), runs the statusLine command of
+# ~/.gemini/antigravity-cli/settings.json once with a payload shaped like the docs'
+# (antigravity.google/docs/cli/statusline), then reads lines until "/exit"; two Ctrl-C
+# end it too (the docs: "When nothing is running, press it twice to exit the CLI").
+# FAKE_AGY_STATE sets agent_state (default idle). Each launch's arguments go to ~/agy-argv.log.
+if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
+if [ -z "$FAKE_AGY_INNER" ]; then
+  export FAKE_AGY_INNER=1
+  exec -a agy /bin/bash "$0" "$@"
+fi
+printf '%s\n' "$*" >> "$HOME/agy-argv.log"          # the tests read how agy was launched
+settings="$HOME/.gemini/antigravity-cli/settings.json"
+cmd=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["statusLine"]["command"])' "$settings" 2>/dev/null)
+cmd="${cmd/#\~/$HOME}"
+if [ -n "$cmd" ]; then
+  printf '{"agent_state":"%s","conversation_id":"conv-1","session_id":"conv-1","cwd":"%s","workspace":{"current_dir":"%s"},"quota":{"gemini-weekly":{"remaining_fraction":0.75,"reset_time":"2030-01-01T00:00:00Z","reset_in_seconds":100},"gemini-5h":{"remaining_fraction":0.4,"reset_time":"2030-01-01T00:00:00Z","reset_in_seconds":50}},"email":"g1@example.com","plan_tier":"Pro","model":{"id":"Gemini Test (Medium)","display_name":"Gemini Test","effort":"medium"},"context_window":{"used_percentage":12},"terminal_width":200}' \
+    "${FAKE_AGY_STATE:-idle}" "$PWD" "$PWD" | sh -c "$cmd" > /dev/null 2>&1
+fi
+n=0
+trap 'n=$((n+1)); [ $n -ge 2 ] && exit 0' INT
+while true; do
+  read -r line || sleep 0.2
+  [ "$line" = "/exit" ] && exit 0
+done

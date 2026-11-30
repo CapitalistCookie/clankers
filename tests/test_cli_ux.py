@@ -128,7 +128,9 @@ def test_bare_clanker_is_ls_with_every_accounts_usage(box):
     import re
     assert "85%" in a3 and re.search(r"\s1\s+live\b", a3), a3          # 1 session on a3, live figure
     rows = [ln for ln in out.splitlines() if ln.startswith(("l1", "l3", "sh1"))]
-    assert [ln.split()[:2] for ln in rows] == [["l1", "a1"], ["l3", "a3"]]   # shells hidden by default
+    # SESSION AGENT ACCT …: the agent column (claude / agy@<host>, lib/agy.py) stands before the slot
+    assert [ln.split()[:3] for ln in rows] == [["l1", "cc", "a1"], ["l3", "cc", "a3"]]   # shells hidden
+    assert "AGENT" in out
     assert "plain shell session(s) — clanker ls -a" in out
     assert "sh1" in box.run("ls", "-a").stdout
     only = box.run("ls", "a3").stdout
@@ -302,6 +304,26 @@ def test_open_a_project_starts_its_session_then_attaches(box):
     assert r.returncode == 0 and "already exists" in r.stderr and box.records(box.a3_real) == [rec]
     r = box.run("work", "bootproj", "--no-attach")                       # the old verb and flag still work
     assert r.returncode == 0 and box.records(box.a3_real) == [rec]
+
+
+def test_cc_is_open_with_the_agent_word_and_new_with_a_name(box):
+    # owner 2026-11-29: `clanker cc|agy <project> <slot>` — cc goes to the project's
+    # Claude session (clanker open), a name after the project is clanker new
+    r = box.run("cc", "bootproj", "-d")
+    assert r.returncode == 2 and "choose an account" in r.stderr       # Claude never starts on a guess
+    r = box.run("cc", "bootproj", "a3", "-d", cwd=box.tmp)
+    assert r.returncode == 0, r.stdout + r.stderr
+    rec = box.records(box.a3_real)[0]
+    assert rec["cwd"] == box.proj and rec["tmux"].startswith("bootproj:")
+    r = box.run("cc", "-d", cwd=box.proj)                               # no word: the project you are in
+    assert r.returncode == 0 and "already exists" in r.stderr and box.records(box.a3_real) == [rec]
+    r = box.run("cc", "bootproj", "a3", "review", "-d", cwd=box.tmp)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sorted(x["tmux"].split(":")[0] for x in box.records(box.a3_real)) == ["bootproj", "review"]
+    r = box.run("cc", "bootproj", "review", "-d", cwd=box.tmp)          # exists: opened, not a third
+    assert r.returncode == 0 and "exists" in r.stderr and len(box.records(box.a3_real)) == 2
+    r = box.run("cc", "bootproj", "agy", "-d")
+    assert r.returncode == 2 and "two agents" in r.stderr
 
 
 def test_open_restarts_claude_in_a_kept_shell(box):

@@ -559,6 +559,9 @@ th[data-col]:hover { color: var(--accent-cream); }
 .s-chip.green { color: var(--accent-olive); border-color: var(--accent-olive); }
 .s-chip.dim { color: var(--text-muted); border-color: var(--border); opacity: 0.7; }
 .s-chip.acct { color: var(--text-primary); border-color: var(--text-secondary); }
+/* the agent a session runs, when it is not Claude: Antigravity on a remote host (lib/agy.py) */
+.s-chip.agent-agy { color: var(--accent-blue); border-color: var(--accent-blue); }
+.s-chip.agent-cc { color: var(--text-secondary); border-color: var(--border); }
 
 /* account slots: terminal header label, switch picker, new-session select */
 .terminal-account { font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary);
@@ -995,6 +998,8 @@ body.overlay-open .fab-btop { display: none; }
   border: 1px solid var(--border); font-family: var(--font-mono); font-size: 11px; color: var(--text-secondary); }
 .acct-row.off { opacity: 0.6; }
 .acct-id { color: var(--text-primary); min-width: 2.5em; }
+.acct-host { color: var(--accent-blue); }
+.acct-row.agy { border-style: dashed; }
 .acct-plan { color: var(--text-muted); min-width: 2.5em; }
 .acct-meter { display: inline-flex; align-items: center; gap: 6px; }
 .acct-lbl { color: var(--text-muted); }

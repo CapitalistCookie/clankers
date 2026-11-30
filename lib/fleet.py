@@ -6,6 +6,10 @@ since the last status change. A record is tied to its pane by PANE ID (the
 dashboard's web-* bridge renames the session in records). Usage of every account
 comes from claude-acct, whose newest figure includes the ones live sessions'
 statuslines publish (scripts/statusline.py harvest_limits).
+
+Antigravity (agy) sessions on remote hosts (lib/agy.py) join the same rows with
+agent "agy" and their host; each host's quota (its one login) joins the usage table. collect()
+reads both, the remote hosts in a thread while the local fleet is read.
 """
 import difflib
 import json
@@ -82,7 +86,8 @@ def rows(sl=None, now=None):
     for p in panes():
         r = out.setdefault(p["session"], {"name": p["session"], "panes": 0, "claude": 0, "slots": [],
                                           "states": [], "since_s": None, "attached": False,
-                                          "dir": _short(p["path"]), "session_ids": []})
+                                          "dir": _short(p["path"]), "session_ids": [],
+                                          "agent": None, "host": None})
         where.setdefault(p["session"], p["path"])
         r["panes"] += 1
         r["attached"] = r["attached"] or p["attached"]
@@ -119,6 +124,7 @@ def rows(sl=None, now=None):
     for r in out.values():
         r["state"] = min(r["states"], key=lambda x: RANK.get(x, 9)) if r["states"] else "shell"
         r["stuck"] = r["state"] == "working" and (r["since_s"] or 0) > STUCK_S
+        r["agent"] = "cc" if r["claude"] else None
         w = where.get(r["name"])
         if w not in seen:                         # many sessions share a dir (~): one lookup each
             seen[w] = session_flow.project_of(w, projs)[0] if projs else None
@@ -127,6 +133,29 @@ def rows(sl=None, now=None):
         res.append(r)
     res.sort(key=lambda r: (RANK.get(r["state"], 9), r["name"].lower()))
     return res
+
+
+def collect(sl=None, now=None):
+    """(rows, usage, down): every session row, local and remote, most urgent first;
+    every account worth showing, Claude's then Antigravity's; the remote hosts that
+    did not answer [{host, user, error}]. The remote hosts are read in a thread while
+    the local fleet is read, so a slow host costs its own time only."""
+    import agy
+    from concurrent.futures import ThreadPoolExecutor
+    if sl is None:
+        sl, _err = accounts.slots_or_home()
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(agy.read_all)
+        rs = rows(sl, now)
+        try:
+            reads = fut.result()
+        except Exception as e:            # never lose the local fleet to a remote fault
+            reads, down0 = [], [{"host": "?", "user": None, "error": f"{type(e).__name__}: {e}"}]
+        else:
+            down0 = []
+    ars, down = agy.rows(now=now, reads=reads)
+    allrows = sorted(rs + ars, key=lambda r: (RANK.get(r["state"], 9), r["name"].lower()))
+    return allrows, usage(sl, rs) + agy.usage(reads, ars), down0 + down
 
 
 def usage(sl, fleet_rows=()):
@@ -238,7 +267,7 @@ def pct(v):
 
 def _source(s, now):
     src = (s.get("figure_source") or "").replace("mirror:", "")
-    src = {"clanker-statusline": "live", "probe": "probe"}.get(src, src)
+    src = {"clanker-statusline": "live", "probe": "probe", "agy-statusline": "agy"}.get(src, src)
     at = s.get("figure_at")
     age = ""
     if at:
@@ -248,7 +277,11 @@ def _source(s, now):
             age = "just now" if a == "now" else a + " ago"
         except ValueError:
             age = ""
-    return " ".join(x for x in (src, age) if x) + (" (stale)" if s.get("stale") else "")
+    out = " ".join(x for x in (src, age) if x) + (" (stale)" if s.get("stale") else "")
+    if s.get("agent") == "agy":
+        first = (s.get("warnings") or ["no figure yet"])[0].split(":")[0]
+        out = " ".join(x for x in (out or first, s.get("email")) if x)
+    return out
 
 
 def render_usage(us, now, paint=None):
@@ -264,7 +297,10 @@ def render_usage(us, now, paint=None):
         r = s.get("resets_at") or {}
         five = paint(f"{pct(s.get('five_hour')):>4}", _load(s.get("five_hour")))
         seven = paint(f"{pct(s.get('seven_day')):>4}", _load(s.get("seven_day")))
-        lines.append(f"{s['id'] + ('*' if s['home'] else ''):8} {(s.get('plan') or '-'):5} "
+        if s.get("agent") == "agy":                                  # one row per host: its one login
+            lines.append(paint(f"Antigravity on {s['host']} — quota from agy's statusline, used = 1 - remaining", "dim"))
+        plan = re.sub(r"^Google AI ", "", s.get("plan") or "-")     # agy's plan_tier: "Google AI Pro" → Pro
+        lines.append(f"{s['id'] + ('*' if s['home'] else ''):8} {plan[:5]:5} "
                      f"{five}  {until(r.get('five_hour'), now):8} {seven}  {until(r.get('seven_day'), now):8} "
                      f"{s['sessions']:>4}  {paint(_source(s, now), 'dim')}")
     if off:
@@ -276,15 +312,19 @@ def render_usage(us, now, paint=None):
 
 def render_rows(rs, now, show_shells=False, paint=None):
     paint = paint or _plain
-    shown = [r for r in rs if r["claude"] or show_shells]
-    lines = [f"{'SESSION':30} {'ACCT':5} {'STATE':9} {'SINCE':6} PROJECT"]
+    shown = [r for r in rs if r["claude"] or r.get("agy") or show_shells]
+    lines = [f"{'SESSION':30} {'AGENT':5} {'ACCT':5} {'STATE':9} {'SINCE':6} PROJECT"]
     for r in shown:
-        name = r["name"] + (f" ({r['claude']})" if r["claude"] > 1 else "") + (" *" if r["attached"] else "")
+        n = r["claude"] or r.get("agy") or 0
+        name = r["name"] + (f" ({n})" if n > 1 else "") + (" *" if r["attached"] else "")
+        agent = (r.get("agent") or "") if n else ""
         state = r["state"] + ("?" if r["stuck"] else "")
         where = r.get("project") or f"— {r['dir']}"
+        if r.get("host"):
+            where += f"  (on {r['host']})"
         role = "stuck" if r["stuck"] else r["state"]
-        lines.append(f"{name[:30]:30} {','.join(r['slots']) or '-':5} {paint(f'{state:9}', role)} "
-                     f"{ago(r['since_s']) if r['claude'] else '':6} "
+        lines.append(f"{name[:30]:30} {agent[:5]:5} {','.join(r['slots']) or '-':5} {paint(f'{state:9}', role)} "
+                     f"{ago(r['since_s']) if n else '':6} "
                      f"{where[:70] if r.get('project') else paint(where[:70], 'dim')}")
     hidden = len(rs) - len(shown)
     foot = []
@@ -293,8 +333,12 @@ def render_rows(rs, now, show_shells=False, paint=None):
     loose = sum(1 for r in shown if r["claude"] and not r.get("project"))
     if loose:
         foot.append(f"— = outside every project ({loose} Claude session(s)); new sessions always start in one")
-    if any(r["state"] == "unknown" for r in shown):
+    if any(r.get("agy") for r in shown):
+        foot.append("AGENT: cc = Claude Code on this box · agy = Antigravity CLI on its host, no account (clanker cc <project> a3 · clanker agy <project>)")
+    if any(r["state"] == "unknown" and not r.get("agy") for r in shown):
         foot.append("unknown = Claude runs but wrote no registry record (an old Claude Code?)")
+    if any(r["state"] == "unknown" and r.get("agy") for r in shown):
+        foot.append("unknown = agy runs but its statusline wrote no state (clanker sync --host <host> --apply)")
     if any(r["stuck"] for r in shown):
         foot.append(f"working? = no status change for over {STUCK_S // 3600} h (stuck or forgotten)")
     if any(r["attached"] for r in shown):
@@ -302,10 +346,16 @@ def render_rows(rs, now, show_shells=False, paint=None):
     return "\n".join(lines + ([""] + foot if foot else []))
 
 
-def as_json(rs, us):
+def render_down(down, paint=None):
+    paint = paint or _plain
+    return "\n".join(paint(f"{d['host']}: unreachable — {d['error']}", "warn") for d in down)
+
+
+def as_json(rs, us, down=()):
     keep = ("id", "status", "plan", "usable", "why", "warnings", "five_hour", "seven_day", "resets_at",
-            "figure_at", "figure_source", "stale", "sessions", "home")
-    return json.dumps({"accounts": [{k: s.get(k) for k in keep} for s in us], "sessions": rs}, indent=1)
+            "figure_at", "figure_source", "stale", "sessions", "home", "agent", "host", "email", "quota")
+    return json.dumps({"accounts": [{k: s.get(k) for k in keep} for s in us], "sessions": rs,
+                       "unreachable": list(down)}, indent=1)
 
 
 # ─── names ─────────────────────────────────────────────────────────────────

@@ -34,6 +34,7 @@ by hand. It stops and tells you to use `--force`.
 | `gpu-vm-guard.py` | dispatcher gate 2 | Deny or advice for commands to the GPU host. Inert when `GPU_HOST` is empty, except for `gpu-train`. |
 | `pre-commit-verification.sh` | dispatcher gate 3 | Advice before a commit, only in a repo that the clanker registry lists with the archetype `research`. |
 | `ssh-tunnel-port-guard.py` | dispatcher gate 4 | Deny for a local forward to a port that is in use. |
+| `tmux-server-guard.py` | dispatcher gate 5 | Deny for a command that would kill the box's tmux server or all its sessions: `tmux kill-server` / `kill-session -a` without a private `-S`/`-L` socket (TMUX_TMPDIR does not count: $TMUX wins), `pkill`/`killall`/`kill $(pgrep …)` of tmux, `systemctl stop` of a tmux unit. Incident 2026-11-20. `--check '<command>'` prints the verdict. Tests: `tests/test_tmux_server_guard.py` in the repo root. |
 | `context-gauge.sh` | PostToolUse `*`, timeout 10 s | The fast wrapper of the context gauge. It needs `context-gauge.py` in the same directory. |
 | `iron-law-check.sh` | Stop, `asyncRewake`, timeout 30 s | Blocks a success claim that has no evidence token. It has a `--selftest`. |
 | `last-assistant-msg.py` | none (dependency) | `iron-law-check.sh` uses it to read the last assistant message. |
@@ -65,8 +66,9 @@ must not import the repo's `lib` modules. A test in `tests/test_synccmd.py` enfo
 | 2 | `gpu-vm-guard.py` | 15 | Yes |
 | 3 | `pre-commit-verification.sh` | 5 | Yes |
 | 4 | `ssh-tunnel-port-guard.py` | 10 | Yes |
+| 5 | `tmux-server-guard.py` | 10 | Yes |
 
-CAUTION: Install the dispatcher together with its two Python gates. The dispatcher starts a
+CAUTION: Install the dispatcher together with its three Python gates. The dispatcher starts a
 Python gate with `python3 <path>`. If the file is missing, `python3` exits with code 2, and the
 dispatcher blocks the command. If a Bash gate is missing, `bash` exits with code 127, and the
 dispatcher skips that gate.

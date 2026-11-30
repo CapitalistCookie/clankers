@@ -34,6 +34,10 @@ CLAUDE_STUB = """# {name}
 ## Live site
 
 - Live site — From the first milestone that serves a UI, the harness keeps a hot-reloading dev serve of the product alive on the tailnet, a stable, tagged origin the owner can open and watch (restarted by the supervisor, asserted by the smoke), next to the served-build smoke and the walk; the lead reports its origin (`DEV_ORIGIN`) in STATE.md. Day-0 shape: the dev serve (the framework's HMR server) runs under the supervisor (systemd user unit, or the driver) and is restarted on exit; it binds one tagged, stable loopback port, published at its own tailnet name (`tsname add <project>-dev <port>` → `https://<project>-dev.tail596b0c.ts.net`, global rule 28); `DEV_ORIGIN=<origin>` is written in STATE.md; the smoke asserts the origin answers 200 and prints `DEV: not-yet-built(<row>)` and passes only before the row that builds it lands. (Global rule 22.)
+
+## Scope
+
+- Build to the requirement — when executing a spec, package or brief, build what it requires and stop there; anything beyond it (deeper guards, extra ledgers, wider test suites, more checks) is a proposal to the operator with its cost, never a default. Agents are collaborators who make mistakes, not adversaries: a guard stops accidents and must never block legitimate work. Label each layer "required by <ref>" or "extra" before building it, report the harness:product line count when harness work ends, and probe any platform assumption the plan rests on as soon as it is testable. (Global rule 31.)
 """
 
 STATUS_STUB = """# STATUS — {name} (seeded by `clanker adopt`; refine each session)

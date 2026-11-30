@@ -17,7 +17,8 @@
 #
 # 2026-09-24 rewire: the dispatcher now carries only the 4 GENERIC gates —
 # check-compute, gpu-vm-guard, pre-commit-verification, ssh-tunnel-port-guard
-# (budgets 5+15+5+10 = 35 s; settings timeout 60 s). Project-specific gates moved
+# (budgets 5+15+5+10 = 35 s; settings timeout 60 s). 2026-11-20: gate 5,
+# tmux-server-guard (budget 10 s; 45 s in all). Project-specific gates moved
 # to their repos' .claude/settings.json: check-git-target / deploy-gate /
 # backfill-safety -> eigenstate; the pwb commit + suite-green gates -> polymarket.
 # Retired: databento-native-completeness-guard (0 fires in 60 days) and the
@@ -227,6 +228,13 @@ fi
 re_ld='-[LD][[:space:]]*[^[:space:]]'
 if [[ "$CMD" == *ssh* && "$CMD" =~ $re_ld ]]; then
     run_gate ssh-tunnel-port-guard 10 python3 "$H/ssh-tunnel-port-guard.py"
+fi
+
+# 5. tmux-server-guard (deny) — gate needs "tmux" in cmd (tmux kill-server, kill-session -a,
+#    pkill/killall/kill of tmux, systemctl of a tmux unit). Incident 2026-11-20: a
+#    `TMUX_TMPDIR=… tmux kill-server` inside the live tmux killed every session on the box.
+if [[ "$CMD" == *tmux* ]]; then
+    run_gate tmux-server-guard 10 python3 "$H/tmux-server-guard.py"
 fi
 
 # ── merged advisory emit ────────────────────────────────────────────────────────
