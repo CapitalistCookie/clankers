@@ -664,13 +664,21 @@ def _agy_place(rest, reads, verb):
         got = _resolve_name(rest[:1], sorted(projs), what="project",
                             hint=f"projects on {h['name']}: {', '.join(sorted(projs)) or 'none'}")
         return (rd, got, rest[1:], 0) if got else (None, None, None, 1)
+    import fleet
+    name, how, sugg = fleet.resolve(rest[:1], sorted(projs)) if rest else (None, "", [])
+    near = name or (sugg[0] if len(sugg) == 1 else None)       # `model` → model4301
+    if near and _interactive() and _yes(f"no project '{rest[0]}' on {h['name']} — did you mean {near}?", True):
+        return rd, near, rest[1:], 0
     if here in projs:
         return rd, here, list(rest), 0
-    if not rest and _interactive() and projs:
-        got = _pick(sorted(projs), f"which project on {h['name']}?")
-        return (rd, got, [], 0) if got else (None, None, None, 1)
+    if _interactive() and projs and (not rest or verb == "new agy"):
+        # `clanker new agy pentest` outside a host project: pick it; the words name the session
+        got = _pick(sorted(projs), f"which project on {h['name']}?"
+                    + (f" (the session: {' '.join(rest)})" if rest else ""))
+        return (rd, got, list(rest) if verb == "new agy" else [], 0) if got else (None, None, None, 1)
     usage = f"clanker {verb} <project>" + (" [name]" if verb == "new agy" else "")
-    _err(f"name the project: {usage} — projects on {h['name']}: " + (", ".join(sorted(projs)) or "none"))
+    tip = f" — did you mean {near}?" if near else ""
+    _err(f"name the project: {usage}{tip} — projects on {h['name']}: " + (", ".join(sorted(projs)) or "none"))
     return None, None, None, 2
 
 
@@ -721,6 +729,11 @@ def cmd_agy(args):
         return 2
     if _no_agy_account(slot, rest):
         return 2
+    # the agent first, then the verb (the operator typed `clanker agy new model4301 pentest`)
+    if rest and rest[0].lower() == "new":
+        return _new_agy(args, rest[1:])
+    if rest and rest[0].lower() == "open":
+        rest = rest[1:]
     if not agy.hosts():
         _err("no Antigravity host configured (registry: hosts: <name>: agent: agy)")
         return 2
@@ -774,6 +787,11 @@ def cmd_cc(args):
     if agent == "agy":
         _err("two agents named: cc and agy — name one")
         return 2
+    if rest and rest[0].lower() == "new":                # `clanker cc new <project> a3 [name]`
+        args.words = rest[1:] + ([slot] if slot else [])
+        return cmd_new(args)
+    if rest and rest[0].lower() == "open":
+        rest = rest[1:]
     projs = sf.projects()
     low = {n.lower(): n for n in projs}
     if not rest:
@@ -1017,6 +1035,12 @@ def cmd_open(args):
     import session_flow as sf
     from newsession import read_last, pane_info, spawn, SHELLS, _session_exists, _pane_command
     slot, rest = _words(args)
+    agent, rest = _take_agent(rest)
+    if agent == "agy":                                   # the operator typed `clanker open agy`
+        args.words = rest + ([slot] if slot else [])
+        return cmd_agy(args)
+    if agent == "cc":
+        args.agent = "cc"
     projs = sf.projects()
     sessions = fleet.session_names()
     if rest == ["-"]:
@@ -2107,6 +2131,8 @@ The same form as clanker agy <project> (agy has no account). `clanker open` and 
   clanker agy model4301 review       the session "review" of model4301 there, started if missing
   clanker agy model4301-2            a session by its own name
   clanker agy                        the project you are in, when the host has it (else a picker)
+  clanker agy new model4301 pentest  another session (= clanker new agy model4301 pentest)
+  clanker open agy pentest           the same as clanker agy pentest
 
 The host's projects are the directories in its projects_root (default ~/projects) plus
 its `projects:` map (registry hosts:). A project that is only here gets the command

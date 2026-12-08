@@ -2058,6 +2058,8 @@ def _sysmon_sample_gpus():
             capture_output=True, text=True, timeout=10,
         )
         if p.returncode != 0:
+            last = [ln for ln in (p.stderr or "").strip().splitlines() if ln.strip()][-1:]
+            _gpu_fail(last[0] if last else f"nvidia-smi exited {p.returncode}")
             return []
         gpus = []
         for row in p.stdout.strip().splitlines():
@@ -2073,9 +2075,65 @@ def _sysmon_sample_gpus():
                          "mem_used": _num(parts[2]) or 0, "mem_total": _num(parts[3]) or 0,
                          "temp": _num(parts[4]), "power": _num(parts[5]),
                          "plimit": _num(parts[6])})
+        if not gpus:
+            _gpu_fail("nvidia-smi listed no GPU")
+        else:
+            _gpu_state["error"] = None
         return gpus
-    except subprocess.SubprocessError:
+    except subprocess.SubprocessError as e:
+        _gpu_fail(f"no answer ({type(e).__name__})")
         return []
+
+
+# The GPU card (2026-12-01, owner: "why isn't gpu usage showing on the clanker webui?"):
+# with nobody watching, the warmer samples every 120 s but a sample lives 45 s, so a
+# monitor opened in the other ~75 s had no GPU card until the warmer next woke (walk:
+# 52 s). An open monitor now refreshes the GPU itself (at once, then every
+# GPU_LIVE_EVERY s), and a failure reaches the page as gpu_error instead of nothing.
+GPU_LIVE_EVERY = 3.0
+_gpu_state = {"at": 0.0, "error": None, "busy": False, "logged": 0.0}
+_bg_tasks = set()
+
+
+def _gpu_fail(why):
+    host = SYSMON_GPU_SSH.split("@")[-1] or "?"
+    _gpu_state["error"] = f"GPU host {host}: {why}"[:200]
+    if time.time() - _gpu_state["logged"] >= 600:            # at most one line per 10 min
+        _gpu_state["logged"] = time.time()
+        log.warning("sysmon: %s", _gpu_state["error"])
+
+
+async def _gpu_refresh(max_age):
+    """Sample the GPU host when the last sample is older than max_age seconds; one
+    sample at a time across every monitor and the warmer."""
+    if not SYSMON_GPU_SSH or _gpu_state["busy"] or time.time() - _gpu_state["at"] < max_age:
+        return
+    _gpu_state["busy"] = True
+    try:
+        gpus = await asyncio.to_thread(_sysmon_sample_gpus)
+        _gpu_state["at"] = time.time()
+        if gpus:
+            _gpu_cache.set(gpus)
+    finally:
+        _gpu_state["busy"] = False
+
+
+def _gpu_refresh_soon(max_age):
+    """_gpu_refresh in the background (a frame never waits for ssh)."""
+    t = asyncio.ensure_future(_gpu_refresh(max_age))
+    _bg_tasks.add(t)
+    t.add_done_callback(_bg_tasks.discard)
+
+
+def _gpu_fields():
+    """The GPU part of a monitor frame: gpus, else gpu_error, else nothing yet."""
+    out = {"gpu_configured": bool(SYSMON_GPU_SSH)}
+    gpus = _gpu_cache.get()
+    if gpus:
+        out["gpus"] = gpus
+    elif _gpu_state["error"]:
+        out["gpus"], out["gpu_error"] = [], _gpu_state["error"]
+    return out
 
 
 async def sysmon_warmer(app):
@@ -2087,11 +2145,8 @@ async def sysmon_warmer(app):
     while True:
         try:
             data = await asyncio.to_thread(_sysmon_sample_host)
-            gpus = await asyncio.to_thread(_sysmon_sample_gpus)
-            if gpus:
-                _gpu_cache.set(gpus)
+            await _gpu_refresh(0)
             if isinstance(data, dict) and not data.get("error"):
-                data["gpus"] = _gpu_cache.get() or []
                 _sysmon_cache.set(data)
         except Exception as e:
             log.debug("sysmon warmer error: %s", e)
@@ -2103,16 +2158,17 @@ async def handle_sysmon(request):
     cache; a cold miss (just after boot) samples inline."""
     global _sysmon_last_touch
     _sysmon_last_touch = time.time()   # S7: a look re-arms the fast warm cadence
+    if _gpu_cache.get() is None:
+        await _gpu_refresh(GPU_LIVE_EVERY)              # cold: sample now, not at the warmer's next wake
     cached = _sysmon_cache.get()
     if cached is not None:
-        return web.json_response(cached)
+        return web.json_response(dict(cached, **_gpu_fields()))
     data = await asyncio.to_thread(_sysmon_sample_host)
     if not isinstance(data, dict) or data.get("error"):
         return web.json_response(
             data if isinstance(data, dict) else {"error": "no data"}, status=502)
-    data["gpus"] = _gpu_cache.get() or []
     _sysmon_cache.set(data)
-    return web.json_response(data)
+    return web.json_response(dict(data, **_gpu_fields()))
 
 
 MAX_SYSMON_STREAMS = 4   # concurrent real-time monitor streams (each = one SSH loop)
@@ -2149,22 +2205,24 @@ async def handle_ws_sysmon(request):
         proc.stdin.write(SYSMON_SCRIPT.encode())
         await proc.stdin.drain()
         proc.stdin.close()
+        _gpu_refresh_soon(0)                            # the GPU card from the first frames on
         while not ws.closed:
             line = await proc.stdout.readline()
             if not line:
                 break  # ssh/sampler exited (host unreachable, etc.)
             line = line.strip()
             if line:
-                # attach the latest GPU snapshot to each streamed host frame
+                # attach the latest GPU snapshot (or why there is none) to each frame,
+                # and keep it fresh while someone watches
+                _gpu_refresh_soon(GPU_LIVE_EVERY)
                 out = line.decode("utf-8", "replace")
-                gpus = _gpu_cache.get()
-                if gpus:
-                    try:
-                        frame = json.loads(out)
-                        frame["gpus"] = gpus
+                try:
+                    frame = json.loads(out)
+                    if isinstance(frame, dict) and not frame.get("error"):
+                        frame.update(_gpu_fields())
                         out = json.dumps(frame)
-                    except (json.JSONDecodeError, TypeError):
-                        pass
+                except (json.JSONDecodeError, TypeError):
+                    pass
                 await ws.send_str(out)
                 sent += 1
         if sent == 0 and not ws.closed:

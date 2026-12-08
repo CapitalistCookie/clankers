@@ -4,8 +4,11 @@
 
 Post-containerization reality (see memory/gpu-usage.md):
 - GPU is on CT 200 (host from GPU_HOST in ~/.claude/harness.env), shared with Frigate via MPS.
-- This CT (112) has no direct GPU access — training runs remotely via
-  the `gpu-train` wrapper which SSHes to CT 200.
+- This CT (112) also has direct GPU access: /dev/nvidia* is bound in, and
+  nvidia-smi, CUDA and Vulkan all work locally. Verified 2026-11-10 05:58Z: cuInit rc 0 with
+  1 device, and headless Chromium rendered on it through ANGLE Vulkan. Local use skips
+  gpu-train's MPS share cap, so keep it light (rendering, tests) and still send training
+  through the `gpu-train` wrapper, which SSHes to CT 200.
 - MPS enforces per-client share via CUDA_MPS_ACTIVE_THREAD_PERCENTAGE;
   do NOT stop Frigate to make room — use smaller GPU_SHARE instead.
 

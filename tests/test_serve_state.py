@@ -347,3 +347,42 @@ def test_session_ping_falls_back_to_the_screen_when_the_record_breaks(monkeypatc
     monkeypatch.setattr(serve, "rest_state", lambda tail, rec: 1 / 0)
     t, _p, _tags, _body = serve._session_ping("s", PERMISSION_DIALOG, {"status": "idle"})
     assert t == "s: decision needed"
+
+
+def test_the_gpu_card_has_figures_or_says_why(monkeypatch):
+    # 2026-12-01, owner: "why isn't gpu usage showing on the clanker webui?" — a monitor
+    # opened while the warmer slept (120 s) had no GPU card for up to two minutes, and a
+    # GPU host that did not answer showed nothing at all
+    import asyncio
+    import serve
+    gpu = [{"name": "RTX", "util": 50.0, "mem_used": 1024.0, "mem_total": 8192.0,
+            "temp": 70.0, "power": 100.0, "plimit": 215.0}]
+    calls = []
+
+    def sample(ok):
+        def f():
+            calls.append(ok)
+            if ok:
+                serve._gpu_state["error"] = None
+                return gpu
+            serve._gpu_fail("ssh: connect to host gpu port 22: Connection timed out")
+            return []
+        return f
+
+    monkeypatch.setattr(serve, "SYSMON_GPU_SSH", "root@gpu")
+    monkeypatch.setattr(serve, "_gpu_state", {"at": 0.0, "error": None, "busy": False, "logged": 0.0})
+    monkeypatch.setattr(serve, "_gpu_cache", serve.Cache(ttl=45))
+    assert serve._gpu_fields() == {"gpu_configured": True}                 # nothing yet: "reading…"
+    monkeypatch.setattr(serve, "_sysmon_sample_gpus", sample(False))
+    asyncio.run(serve._gpu_refresh(0))
+    f = serve._gpu_fields()
+    assert f["gpus"] == [] and f["gpu_error"] == "GPU host gpu: ssh: connect to host gpu port 22: Connection timed out"
+    monkeypatch.setattr(serve, "_sysmon_sample_gpus", sample(True))
+    asyncio.run(serve._gpu_refresh(serve.GPU_LIVE_EVERY))                # a failed try counts: not again so soon
+    assert calls == [False]
+    serve._gpu_state["at"] = 0.0
+    asyncio.run(serve._gpu_refresh(serve.GPU_LIVE_EVERY))
+    assert serve._gpu_fields() == {"gpu_configured": True, "gpus": gpu}  # recovered: figures, no error
+    assert calls == [False, True]
+    monkeypatch.setattr(serve, "SYSMON_GPU_SSH", "")
+    assert serve._gpu_fields()["gpu_configured"] is False

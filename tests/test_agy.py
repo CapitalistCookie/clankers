@@ -594,3 +594,22 @@ def test_turns_read_on_the_host_parse():
            + json.dumps({"pane": "%3", "text": None, "found": False}) + "\nnot json\n")
     assert agy._parse_turns(out) == {"%1": "done.", "%2": None, "%3": False}
     assert agy._parse(out) == ([], [])                    # the turns section is not state lines
+
+
+def test_the_forms_the_operator_typed(host):
+    # 2026-12-08, from the operator's shell history: `clanker open agy`, `clanker agy new
+    # model4301 pentest`, `clanker new agy model pentest` failed; only
+    # `clanker new agy model4301 pentest` worked
+    assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
+    p = host.clanker("agy", "new", "model4301", "pentest", "-d", "--json")       # the agent, then the verb
+    assert p.returncode == 0, p.stderr
+    assert (json.loads(p.stdout)["session"], json.loads(p.stdout)["project"]) == ("pentest", "model4301")
+    p = host.clanker("open", "agy", "pentest", "-d", "--json")                   # open with the agent word
+    assert p.returncode == 0 and json.loads(p.stdout)["session"] == "pentest", p.stderr
+    p = host.clanker("agy", "open", "pentest", "-d", "--json")
+    assert p.returncode == 0 and json.loads(p.stdout)["action"] == "attached", p.stderr
+    p = host.clanker("new", "agy", "model", "pentest", "-d")                     # a script: exact names,
+    assert p.returncode == 2 and "did you mean model4301?" in p.stderr, p.stderr  # but it is named
+    sessions = host.remote_tmux("list-sessions", "-F", "#{session_name}").stdout.split()
+    assert sessions == ["pentest"]
+    assert host.clanker("close", "pentest", "-y").returncode == 0

@@ -324,6 +324,9 @@ def test_cc_is_open_with_the_agent_word_and_new_with_a_name(box):
     assert r.returncode == 0 and "exists" in r.stderr and len(box.records(box.a3_real)) == 2
     r = box.run("cc", "bootproj", "agy", "-d")
     assert r.returncode == 2 and "two agents" in r.stderr
+    r = box.run("cc", "new", "bootproj", "a3", "late", "-d", cwd=box.tmp)      # the agent, then the verb
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "late" in [x["tmux"].split(":")[0] for x in box.records(box.a3_real)]
 
 
 def test_ls_says_done_or_what_it_asks(box):

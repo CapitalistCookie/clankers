@@ -81,6 +81,9 @@ WINDOWS = {
                              # (gauge said 2% left at 197k used while the real window had ~80% free)
     "default": 200_000,
 }
+# Model-id fragments that still have a 200k window (Haiku 4.5 and older).
+LEGACY_200K = ("claude-3", "haiku-4-5", "sonnet-4-5", "opus-4-5", "opus-4-1",
+               "opus-4-2025", "sonnet-4-2025", "haiku-3")
 TAIL_BYTES = 262_144  # read only the last 256 KiB to find the latest usage (fast on huge transcripts)
 SETTINGS = os.path.expanduser("~/.claude/settings.json")
 _configured_window = None
@@ -94,7 +97,13 @@ def window_for(model: str) -> int:
         return WINDOWS["opus-4-8"]
     if "fable" in m:
         return WINDOWS["fable"]
-    return WINDOWS["default"]
+    # Legacy 200k models only (2026-10-09: claude-opus-5-5 fell through to the
+    # 200k default and told the model "~25% left, hand off" at 150k used of a 1M
+    # window). Every current model (Opus 4.6+/5/5.5, Sonnet 4.6+/5/5.5, Haiku
+    # 5.5, Fable) is 1M, so unknown/new ids and bare aliases resolve to 1M.
+    if any(k in m for k in LEGACY_200K):
+        return WINDOWS["default"]
+    return WINDOWS["1m"]
 
 
 def configured_window() -> int:
