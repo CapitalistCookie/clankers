@@ -21,6 +21,7 @@
   "docs/MOBILE-READER.md",
   "docs/PLATFORM_INDEPENDENCE.md",
   "docs/SESSION-ACCOUNTS.md",
+  "docs/UNIFIED-SESSIONS.md",
   "docs/audit-2026-07-22-harness-governance.md",
   "docs/audit-2026-09-03-harness-governance.md",
   "hooks/context-gauge.py",
@@ -216,5 +217,5 @@
   "tools/archive-transcripts.sh",
   "tools/hooktax.sh"
  ],
- "source_commit": "9446c41"
+ "source_commit": "ade6208"
 }
