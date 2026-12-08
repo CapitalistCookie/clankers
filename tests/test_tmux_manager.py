@@ -255,7 +255,7 @@ def test_work_registers_boot_entry_end_to_end(tmp_path):
     boot = tmp_path / ".tmux-startup.sh"
     assert r.returncode == 0, r.stdout + r.stderr
     assert boot.exists(), "work did not write the boot map"
-    assert f'"bootproj:{proj}"' in boot.read_text()
+    assert f'"bootproj-cc:{proj}"' in boot.read_text()          # the project's session: <project>-cc
 
     boot.unlink()
     r = subprocess.run([os.path.join(repo, "bin", "clanker"), "work", "bootproj",

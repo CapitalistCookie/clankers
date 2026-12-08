@@ -38,6 +38,10 @@ DEFAULT_AGY = "$HOME/.local/bin/agy"     # the installer's default (antigravity.
 # clanker knows its sessions on a host by this tmux session option (any value; sessions
 # started before 2026-11-29 hold the old slot word "g1"). The name stays for them.
 TAG_OPTION, TAG = "@clanker_slot", "agy"
+# The project a session works for, when that is not the directory it started in (an
+# in-place rename re-homes a session: model4301-2, whose agy runs in music-bot,
+# became music-bot-agy on 2026-12-08). Without it: the session's start directory.
+PROJECT_OPTION = "@clanker_project"
 EXIT_WAIT = 20.0                         # s: how long close waits for agy to exit
 START_WAIT = 10.0                        # s: how long start waits to see agy running
 STUCK_S = 12 * 3600
@@ -65,7 +69,7 @@ STATE = {"idle": "waiting", "working": "working", "tool_use": "working", "review
 SEP = "|:|"
 _FMT = SEP.join(["#{session_name}", "#{pane_id}", "#{pane_pid}", "#{pane_current_command}",
                   "#{session_attached}", "#{pane_current_path}", "#{session_created}",
-                  "#{@clanker_slot}", "#{session_path}"])
+                  "#{@clanker_slot}", "#{session_path}", "#{@clanker_project}"])
 _MARK = "@@clanker-agy-state@@"
 _PMARK = "@@clanker-agy-projects@@"
 _TMARK = "@@clanker-agy-turns@@"
@@ -156,7 +160,8 @@ def _parse(out):
             created = 0
         panes.append({"session": p[0], "pane_id": p[1], "pane_pid": int(p[2]) if p[2].isdigit() else None,
                       "command": p[3], "attached": p[4] not in ("", "0"), "path": p[5], "created": created,
-                      "tag": p[7] if len(p) > 7 else "", "start": p[8] if len(p) > 8 else ""})
+                      "tag": p[7] if len(p) > 7 else "", "start": p[8] if len(p) > 8 else "",
+                      "project": p[9] if len(p) > 9 else ""})
     for ln in tail.splitlines():
         mt, _, body = ln.partition("\t")
         if not body.strip():
@@ -290,7 +295,7 @@ def rows(now=None, reads=None):
             row["commands"].append(p["command"])
             # the project is where clanker started the session (its session_path), not
             # where a pane went later (a person may cd to another project in a window)
-            row["project"] = row["project"] or _project(projs, p.get("start") or p["path"])
+            row["project"] = row["project"] or p.get("project") or _project(projs, p.get("start") or p["path"])
             row["tag"] = row.get("tag") or p.get("tag")
             if not is_agy:
                 continue
@@ -430,15 +435,16 @@ def project_sessions(rs, host_name, project):
 
 
 def new_name(project, label, taken):
-    """The new session's name: the words given, else the project's; -2, -3 … while
-    `taken` (every session here and on the hosts, and every local project) has it."""
-    base = _slug(" ".join(label) if label else project)
-    if base not in taken:
-        return base
-    i = 2
-    while f"{base}-{i}" in taken:
-        i += 1
-    return f"{base}-{i}"
+    """The new session's name, which ends in -agy (operator 2026-12-08): the words
+    given (pentest → pentest-agy), else the project's (music-bot-agy); -2-agy, -3-agy
+    … while `taken` (every session here and on the hosts) has it. ValueError when the
+    words end in -cc."""
+    import session_flow as sf
+    if label:
+        _name, err = sf.with_agent(" ".join(label), "agy")
+        if err:
+            raise ValueError(err)
+    return sf.unique_name(" ".join(label) if label else project, "agy", taken)
 
 
 # ─── start, attach, close ──────────────────────────────────────────────────
@@ -502,7 +508,10 @@ def start(host_name, project, label=(), prompt=None, resume=None):
     taken = {p["session"] for p in rd["panes"]} | local_names()
     for other in read_all():                       # every agy host and user: one namespace
         taken |= {p["session"] for p in other["panes"]}
-    name = new_name(project, list(label), taken)
+    try:
+        name = new_name(project, list(label), taken)
+    except ValueError as e:
+        return None, str(e)
     # agy first, then the user's login shell: when agy exits the session stays, as a
     # Claude session's shell does (close ends it). `set -m`: agy gets its own process
     # group, the terminal's foreground one, so tmux names the pane `agy` (without it
@@ -529,6 +538,36 @@ def start(host_name, project, label=(), prompt=None, resume=None):
         return name, f"started '{name}' on {h['name']}: agy runs in {cwd}{resume_note(resume)}"
     return name, (f"started '{name}' on {h['name']} in {cwd}, but agy is not running yet "
                   f"(the pane runs {cmd or 'nothing'}) — look: clanker open {name}")
+
+
+def rename(name, new, project=None):
+    """Rename remote session `name` to `new` IN PLACE (operator 2026-12-08: agy and
+    every pane keep running; an attached terminal follows). Tags it as clanker's
+    agy session and, with `project`, records the project it works for. old → new is
+    recorded (session_flow.record_rename), so the old name still resolves. Returns
+    (ok, message)."""
+    import session_flow
+    row = inspect(name)
+    if row is None:
+        return False, f"no Antigravity session named '{name}'"
+    h = remote.hosts()[row["host"]]
+    t = remote.q("=" + new + ":")
+    script = (f"tmux has-session -t {remote.q('=' + new)} 2>/dev/null && {{ echo taken; exit 3; }}; "
+              f"tmux rename-session -t {remote.q('=' + name)} {remote.q(new)} && "
+              f"tmux set-option -t {t} {TAG_OPTION} {TAG}")
+    if project:
+        script += f" && tmux set-option -t {t} {PROJECT_OPTION} {remote.q(project)}"
+    try:
+        p = remote.run(h, script, user=row["user"], retry_down=True)
+    except remote.RemoteError as e:
+        return False, str(e)
+    if p.returncode == 3:
+        return False, f"cannot rename '{name}': '{new}' exists on {h['name']}"
+    if p.returncode != 0:
+        return False, f"tmux on {h['name']} refused to rename '{name}': {(p.stderr or p.stdout).strip()[:300]}"
+    session_flow.record_rename(name, new, host=h["name"])
+    _audit("session-renamed", new, {"agent": "agy", "host": h["name"], "was": name, "project": project})
+    return True, f"renamed '{name}' → '{new}' on {h['name']} (agy keeps running)"
 
 
 def relaunch(name, resume=None):

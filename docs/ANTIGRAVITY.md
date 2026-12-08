@@ -1,5 +1,9 @@
 # Antigravity CLI (`agy`) sessions on CT 132 — facts, rulings, as built
 
+Status 2026-12-08: one grammar for both agents (`clanker open|new [cc|agy] …`; `clanker agy …` is its shorthand)
+and every agy session's name ends in `-agy` (`model4301-agy`, `pentest-agy`) — `docs/UNIFIED-SESSIONS.md`. The
+names in §3–4 below are the names before that day.
+
 Status 2026-11-29: agy has no accounts (one login per host); `clanker cc <project> a3` / `clanker agy <project>`;
 project discovery on the host (sections 2 and 3). Section 4 is the walk of 2026-11-20, as it was then.
 Status 2026-11-20: built, tested and walked against CT 132 (`gemini`, 192.168.1.132, agy 1.5.13). Request from the

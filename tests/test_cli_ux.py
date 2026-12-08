@@ -54,14 +54,14 @@ def test_take_slot_anywhere_one_at_most():
 
 
 def test_new_with_the_account_as_a_word(box):
-    r = box.run("new", "a3", "foo", "bar")
+    r = box.run("new", "a3", "bootproj", "foo", "bar")
     assert r.returncode == 0, r.stdout + r.stderr
     recs = box.records(box.a3_real)
-    assert len(recs) == 1 and recs[0]["tmux"].startswith("foo-bar:")
-    assert box.run("new", "a9", "x").returncode == 1               # slot-shaped typo: never a session a9
-    r = box.run("new", "a1", "a3", "x")
+    assert len(recs) == 1 and recs[0]["tmux"].startswith("foo-bar-cc:")
+    assert box.run("new", "a9", "bootproj", "x").returncode == 1               # slot-shaped typo: never a session a9
+    r = box.run("new", "a1", "bootproj", "a3", "x")
     assert r.returncode == 2 and "two accounts" in r.stderr
-    r = box.run("new", "x")                                         # no account, no terminal
+    r = box.run("new", "bootproj", "x")                                         # no account, no terminal
     assert r.returncode == 2 and "clanker new <slot> [project] [name]" in r.stderr
 
 
@@ -97,9 +97,9 @@ def test_resolve_only_suggests_when_unsure(words, suggested):
 
 
 def test_open_forgives_case_and_suggests_on_typos(box):
-    assert box.run("new", "a1", "Sw").returncode == 0
+    assert box.run("new", "a1", "bootproj", "Sw").returncode == 0
     r = box.run("open", "sw")
-    assert r.returncode == 0 and "→ Sw" in r.stderr, r.stdout + r.stderr
+    assert r.returncode == 0 and "→ Sw-cc" in r.stderr, r.stdout + r.stderr
     r = box.run("open", "swx")
     assert r.returncode == 1 and "did you mean: Sw" in r.stderr
 
@@ -107,18 +107,18 @@ def test_open_forgives_case_and_suggests_on_typos(box):
 def test_a_script_never_moves_a_terminal(box):
     """2026-10-29 walk: `clanker open` from a Claude tool call inside tmux switched the
     owner's client. Without a terminal it only says what to run."""
-    assert box.run("new", "a1", "sx").returncode == 0
-    r = box.run("open", "sx", env={"TMUX": "/tmp/tmux-test/default,1,0"})
-    assert r.returncode == 0 and "run:  tmux switch-client -t sx" in r.stderr
-    assert r.stdout == "sx\n"                       # stdout: the result only (clig.dev)
+    assert box.run("new", "a1", "bootproj", "sx").returncode == 0
+    r = box.run("open", "sx", env={"TMUX": "/tmp/tmux-test/default,1,0"})       # the name without -cc
+    assert r.returncode == 0 and "run:  tmux switch-client -t sx-cc" in r.stderr
+    assert r.stdout == "sx-cc\n"                    # stdout: the result only (clig.dev)
     assert not [c for c in box.tmux_calls() if c.startswith(("switch-client", "attach"))]
 
 
 # ─── ls ────────────────────────────────────────────────────────────────────
 
 def test_bare_clanker_is_ls_with_every_accounts_usage(box):
-    assert box.run("new", "a3", "l3").returncode == 0
-    assert box.run("new", "a1", "l1").returncode == 0
+    assert box.run("new", "a3", "bootproj", "l3").returncode == 0
+    assert box.run("new", "a1", "bootproj", "l1").returncode == 0
     assert box.run("new", "--shell", "sh1").returncode == 0
     r = box.run()
     assert r.returncode == 0, r.stderr
@@ -129,14 +129,14 @@ def test_bare_clanker_is_ls_with_every_accounts_usage(box):
     assert "85%" in a3 and re.search(r"\s1\s+live\b", a3), a3          # 1 session on a3, live figure
     rows = [ln for ln in out.splitlines() if ln.startswith(("l1", "l3", "sh1"))]
     # SESSION AGENT ACCT …: the agent column (claude / agy@<host>, lib/agy.py) stands before the slot
-    assert [ln.split()[:3] for ln in rows] == [["l1", "cc", "a1"], ["l3", "cc", "a3"]]   # shells hidden
+    assert [ln.split()[:3] for ln in rows] == [["l1-cc", "cc", "a1"], ["l3-cc", "cc", "a3"]]   # shells hidden
     assert "AGENT" in out
     assert "plain shell session(s) — clanker ls -a" in out
     assert "sh1" in box.run("ls", "-a").stdout
     only = box.run("ls", "a3").stdout
-    assert "l3" in only and "l1 " not in only
+    assert "l3-cc" in only and "l1-cc" not in only
     d = json.loads(box.run("ls", "--json").stdout)
-    assert {s["name"] for s in d["sessions"]} >= {"l1", "l3"}
+    assert {s["name"] for s in d["sessions"]} >= {"l1-cc", "l3-cc"}
     assert {a["id"] for a in d["accounts"]} == {"a1", "a2", "a3"}
 
 
@@ -153,7 +153,8 @@ def test_every_verb_is_in_the_help_or_hidden():
 
 def test_help_and_unknown_verbs(box):
     r = box.run("help")
-    assert r.returncode == 0 and "Sessions" in r.stdout and "ls [slot]" in r.stdout
+    assert r.returncode == 0 and "Sessions" in r.stdout and "ls [cc|agy] [a3]" in r.stdout
+    assert "open [cc|agy] <project|session> [name] [a3]" in r.stdout and "cc|agy [open|new]" in r.stdout
     assert "temporal" not in r.stdout and "temporal" in box.run("help", "all").stdout
     r = box.run("openclanker")
     assert r.returncode == 2 and "clanker open clanker" in r.stderr
@@ -162,13 +163,13 @@ def test_help_and_unknown_verbs(box):
 
 
 def test_completion_candidates(box):
-    assert box.run("new", "a1", "c1").returncode == 0
+    assert box.run("new", "a1", "bootproj", "c1").returncode == 0
     words = lambda *w: box.run("_complete", *w).stdout.split()
     assert {"ls", "new", "open", "close"} <= set(words()) and "work" not in words()
     assert set(words("new")) == {"a1", "a3", "bootproj"}            # usable slots only, projects
     assert set(words("new", "a3", "bootproj")) == set()              # after the project: a free name
-    assert "c1" in words("open") and "a3" in words("open")
-    assert "a3" not in words("open", "c1", "a1")                     # one account per command
+    assert "c1-cc" in words("open") and "a3" in words("open")
+    assert "a3" not in words("open", "c1-cc", "a1")                  # one account per command
     assert "bootproj" in words("work")
     script = box.run("completion").stdout
     assert "complete -o default -F _clanker_complete clanker" in script
@@ -204,7 +205,7 @@ def test_harvest_publishes_only_real_api_responses(tmp_path, monkeypatch):
 def test_dashboard_status_carries_every_accounts_usage(box, monkeypatch):
     from test_session_accounts import _import_serve, _use_box_env
     serve = _import_serve()
-    assert box.run("new", "a3", "u3").returncode == 0
+    assert box.run("new", "a3", "bootproj", "u3").returncode == 0
     _use_box_env(box, monkeypatch)
     sl, ls = serve._slots_and_leases()
     sessions = [{"session": "u3", "account": {"slot": "a3"}}, {"session": "u3", "account": {"slot": "a3"}}]
@@ -252,30 +253,40 @@ def _boot(box):
 
 
 def test_new_outside_every_project_starts_nothing(box):
-    """Owner, 2026-10-29: "no session should be projectless"."""
+    """Owner, 2026-10-29: "no session should be projectless". A word that names no
+    project: a script never creates one (operator 2026-12-08, D4) — exit 2 and the
+    commands to run."""
     r = box.run("new", "a3", "foo", cwd=box.tmp)
-    assert r.returncode == 1 and "no project 'foo'" in r.stderr and "clanker create foo" in r.stderr
+    assert r.returncode == 2 and "no project 'foo'" in r.stderr and "clanker project create foo" in r.stderr
+    assert "a script never creates a project" in r.stderr
     r = box.run("new", "a3", "bootprj", cwd=box.tmp)                  # a typo of a project
-    assert r.returncode == 1 and "did you mean: bootproj" in r.stderr
+    assert r.returncode == 2 and "did you mean: bootproj" in r.stderr
     r = box.run("new", "a3", cwd=box.tmp)
     assert r.returncode == 2 and "not inside a project" in r.stderr
+    r = box.run("new", "a3", "review")                                # inside a project: which one is meant?
+    assert r.returncode == 2 and "clanker new cc bootproj review" in r.stderr
     assert box.records(box.a3_real) == [] and box.leases() == []
     r = box.run("new", "--shell", "sh0", cwd=box.tmp)                  # a plain shell may be anywhere
     assert r.returncode == 0, r.stderr
 
 
 def test_new_names_and_places_sessions_in_their_project(box):
+    """Every session's name ends in its agent (operator 2026-12-08)."""
     sub = os.path.join(box.proj, "deep", "er")
     os.makedirs(sub)
     assert box.run("new", "a3", "bootproj", "-d", cwd=box.tmp).returncode == 0      # named from outside
     assert box.run("new", "a3", "-d", cwd=sub).returncode == 0                       # the project you are in
-    assert box.run("new", "a3", "review", "-d", cwd=sub).returncode == 0             # a name of your own
+    assert box.run("new", "a3", "bootproj", "review", "-d", cwd=sub).returncode == 0  # a name of your own
     recs = box.records(box.a3_real)
-    assert sorted(r["tmux"].split(":")[0] for r in recs) == ["bootproj", "bootproj-2", "review"]
+    assert sorted(r["tmux"].split(":")[0] for r in recs) == ["bootproj-2-cc", "bootproj-cc", "review-cc"]
     assert {r["cwd"] for r in recs} == {box.proj}                                    # the project root
-    assert {"bootproj", "bootproj-2", "review"} <= set(_boot(box))                   # kept across reboots
-    r = box.run("new", "a3", "review", "-d")
+    assert {"bootproj-cc", "bootproj-2-cc", "review-cc"} <= set(_boot(box))          # kept across reboots
+    r = box.run("new", "a3", "bootproj", "review", "-d")
     assert r.returncode == 0 and "exists — opening it" in r.stderr
+    r = box.run("new", "a3", "bootproj", "review-cc", "-d")                          # the full name too
+    assert r.returncode == 0 and "exists — opening it" in r.stderr
+    r = box.run("new", "a3", "bootproj", "review-agy", "-d")
+    assert r.returncode == 2 and "review-cc" in r.stderr                             # the other agent's name
     assert len(box.records(box.a3_real)) == 3
 
 
@@ -286,10 +297,10 @@ def test_new_in_a_git_worktree_stays_in_the_worktree(box):
     git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x")
     wt = os.path.join(box.tmp, "wt-feature")
     git("worktree", "add", "-q", "-b", "feature", wt)
-    r = box.run("new", "a3", "feat", "-d", cwd=wt)
+    r = box.run("new", "a3", "bootproj", "feat", "-d", cwd=wt)
     assert r.returncode == 0, r.stdout + r.stderr
     rec = box.records(box.a3_real)[0]
-    assert rec["cwd"] == os.path.realpath(wt) and _boot(box)["feat"] == os.path.realpath(wt)
+    assert rec["cwd"] == os.path.realpath(wt) and _boot(box)["feat-cc"] == os.path.realpath(wt)
 
 
 def test_open_a_project_starts_its_session_then_attaches(box):
@@ -298,8 +309,8 @@ def test_open_a_project_starts_its_session_then_attaches(box):
     r = box.run("open", "bootproj", "a3", "-d", cwd=box.tmp)
     assert r.returncode == 0, r.stdout + r.stderr
     rec = box.records(box.a3_real)[0]
-    assert rec["cwd"] == box.proj and rec["tmux"].startswith("bootproj:")
-    assert _boot(box)["bootproj"] == box.proj
+    assert rec["cwd"] == box.proj and rec["tmux"].startswith("bootproj-cc:")    # its agent in its name
+    assert _boot(box)["bootproj-cc"] == box.proj
     r = box.run("open", "bootproj", "-d")
     assert r.returncode == 0 and "already exists" in r.stderr and box.records(box.a3_real) == [rec]
     r = box.run("work", "bootproj", "--no-attach")                       # the old verb and flag still work
@@ -314,19 +325,21 @@ def test_cc_is_open_with_the_agent_word_and_new_with_a_name(box):
     r = box.run("cc", "bootproj", "a3", "-d", cwd=box.tmp)
     assert r.returncode == 0, r.stdout + r.stderr
     rec = box.records(box.a3_real)[0]
-    assert rec["cwd"] == box.proj and rec["tmux"].startswith("bootproj:")
+    assert rec["cwd"] == box.proj and rec["tmux"].startswith("bootproj-cc:")
     r = box.run("cc", "-d", cwd=box.proj)                               # no word: the project you are in
     assert r.returncode == 0 and "already exists" in r.stderr and box.records(box.a3_real) == [rec]
     r = box.run("cc", "bootproj", "a3", "review", "-d", cwd=box.tmp)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert sorted(x["tmux"].split(":")[0] for x in box.records(box.a3_real)) == ["bootproj", "review"]
+    assert sorted(x["tmux"].split(":")[0] for x in box.records(box.a3_real)) == ["bootproj-cc", "review-cc"]
     r = box.run("cc", "bootproj", "review", "-d", cwd=box.tmp)          # exists: opened, not a third
     assert r.returncode == 0 and "exists" in r.stderr and len(box.records(box.a3_real)) == 2
     r = box.run("cc", "bootproj", "agy", "-d")
     assert r.returncode == 2 and "two agents" in r.stderr
     r = box.run("cc", "new", "bootproj", "a3", "late", "-d", cwd=box.tmp)      # the agent, then the verb
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "late" in [x["tmux"].split(":")[0] for x in box.records(box.a3_real)]
+    assert "late-cc" in [x["tmux"].split(":")[0] for x in box.records(box.a3_real)]
+    r = box.run("open", "cc", "bootproj", "a3", "-d", cwd=box.tmp)            # = clanker cc bootproj a3
+    assert r.returncode == 0 and "runs on a3 already" in r.stderr and len(box.records(box.a3_real)) == 3
 
 
 def test_ls_says_done_or_what_it_asks(box):
@@ -338,7 +351,7 @@ def test_ls_says_done_or_what_it_asks(box):
     def row():
         r = box.run("ls", "--json")
         assert r.returncode == 0, r.stderr
-        return next(s for s in json.loads(r.stdout)["sessions"] if s["name"] == "bootproj")
+        return next(s for s in json.loads(r.stdout)["sessions"] if s["name"] == "bootproj-cc")
 
     assert (row()["state"], row()["detail"]) == ("waiting", "no turn yet")    # a new session
     [tr] = glob.glob(os.path.join(box.a3_real, "projects", "*", "*.jsonl"))
@@ -356,9 +369,9 @@ def test_ls_says_done_or_what_it_asks(box):
     assert (row()["state"], row()["detail"]) == ("waiting", "Want the short one?")
     r = box.run("ls")
     assert "1 need you (1 waiting)" in r.stdout and "    ↳ Want the short one?" in r.stdout, r.stdout
-    assert [s["name"] for s in json.loads(box.run("ls", "need", "--json").stdout)["sessions"]] == ["bootproj"]
+    assert [s["name"] for s in json.loads(box.run("ls", "need", "--json").stdout)["sessions"]] == ["bootproj-cc"]
     assert json.loads(box.run("ls", "done", "--json").stdout)["sessions"] == []
-    r = box.run("close", "bootproj", "-n")                                    # close names it too
+    r = box.run("close", "bootproj-cc", "-n")                                 # close names it too
     assert "waiting for you" in r.stdout and "↳ Want the short one?" in r.stdout, r.stdout
 
 
@@ -389,31 +402,31 @@ def test_open_never_starts_claude_outside_a_project(box):
 
 
 def test_close_ends_claude_cleanly_and_forgets_the_session(box):
-    assert box.run("new", "a3", "c1", "-d").returncode == 0
+    assert box.run("new", "a3", "bootproj", "c1", "-d").returncode == 0
     rec = box.records(box.a3_real)[0]
-    assert [l for l in box.leases() if l.get("holder") == "clanker:c1" and not l.get("released")]
-    r = box.run("close", "c1")
-    assert r.returncode == 2 and "clanker close c1 -y" in r.stderr     # no terminal: only -y closes
+    assert [l for l in box.leases() if l.get("holder") == "clanker:c1-cc" and not l.get("released")]
+    r = box.run("close", "c1")                                          # the name without -cc
+    assert r.returncode == 2 and "clanker close c1-cc -y" in r.stderr  # no terminal: only -y closes
     assert box.records(box.a3_real) == [rec]
     r = box.run("close", "C1", "-y")                                    # names forgiven
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "closed 'c1' (and its boot entry)" in r.stderr
-    assert f"clanker new a3 bootproj c1 --resume {rec['sessionId']}" in r.stderr
+    assert "closed 'c1-cc' (and its boot entry)" in r.stderr
+    assert f"clanker new a3 bootproj c1-cc --resume {rec['sessionId']}" in r.stderr
     assert box.records(box.a3_real) == []                               # Claude exited
-    assert "c1" not in _boot(box)
+    assert "c1-cc" not in _boot(box)
     assert box.run("_complete", "close").stdout.split() == []          # the session is gone
-    assert not [l for l in box.leases() if l.get("holder") == "clanker:c1" and not l.get("released")]
+    assert not [l for l in box.leases() if l.get("holder") == "clanker:c1-cc" and not l.get("released")]
     assert any(c.startswith("send-keys -t %") and c.endswith("/exit") for c in box.tmux_calls())
     assert box.run("close", "c1", "-y").returncode == 1
-    assert box.run("new", "a3", "c2", "-d", env={"FAKE_CLAUDE_NO_TRANSCRIPT": "1"}).returncode == 0
+    assert box.run("new", "a3", "bootproj", "c2", "-d", env={"FAKE_CLAUDE_NO_TRANSCRIPT": "1"}).returncode == 0
     r = box.run("close", "c2", "-y")                                    # never got a message: nothing to resume
     assert r.returncode == 0 and "--resume" not in r.stderr and "conversation" not in r.stderr
 
 
 def test_close_also_ends_the_dashboard_terminal_on_it(box):
     import subprocess
-    assert box.run("new", "a3", "c3", "-d").returncode == 0
-    subprocess.run(["tmux", "new-session", "-d", "-t", "=c3", "-s", "web-abc123"], env=box.env, check=True)
+    assert box.run("new", "a3", "bootproj", "c3", "-d").returncode == 0
+    subprocess.run(["tmux", "new-session", "-d", "-t", "=c3-cc", "-s", "web-abc123"], env=box.env, check=True)
     r = box.run("close", "c3", "-y")
     assert r.returncode == 0 and "closed 1 dashboard terminal(s) on it" in r.stderr, r.stdout + r.stderr
     assert "kill-session -t =web-abc123" in box.tmux_calls()
@@ -421,15 +434,15 @@ def test_close_also_ends_the_dashboard_terminal_on_it(box):
 
 
 def test_close_refuses_working_claude_and_unsent_text(box):
-    assert box.run("new", "a3", "busy1", "-d", env={"FAKE_CLAUDE_STATUS": "busy"}).returncode == 0
+    assert box.run("new", "a3", "bootproj", "busy1", "-d", env={"FAKE_CLAUDE_STATUS": "busy"}).returncode == 0
     r = box.run("close", "busy1", "-y")
     assert r.returncode == 1 and "Claude is working" in r.stderr and "--force" in r.stderr
     assert len(box.records(box.a3_real)) == 1
     r = box.run("close", "busy1", "-y", "--force")
     assert r.returncode == 0 and box.records(box.a3_real) == []
-    assert box.run("new", "a3", "draft1", "-d").returncode == 0
+    assert box.run("new", "a3", "bootproj", "draft1", "-d").returncode == 0
     import subprocess
-    subprocess.run(["tmux", "send-keys", "-t", "=draft1:", "-l", "--", "half a thought"],
+    subprocess.run(["tmux", "send-keys", "-t", "=draft1-cc:", "-l", "--", "half a thought"],
                    env=box.env, check=True)
     r = box.run("close", "draft1", "-y")
     assert r.returncode == 1 and "unsent text" in r.stderr and "half a thought" in r.stderr
@@ -451,7 +464,8 @@ def test_ls_shows_the_project_and_flags_loose_sessions():
 
 def test_help_names_the_four_session_verbs(box):
     out = box.run("help").stdout
-    for v in ("ls [slot]", "open <project|session> [slot]", "new [slot] [project] [name]", "close <session>"):
+    for v in ("ls [cc|agy] [a3]", "open [cc|agy] <project|session> [name] [a3]", "new [cc|agy] [project] [name] [a3]",
+              "close <session>"):
         assert v in out
     assert "work" not in out.split("Projects")[0] and "tmux" not in out
 
@@ -501,16 +515,16 @@ def test_ctrl_c_during_a_switch_waits_until_it_is_done(box):
     import signal
     import subprocess
     import time
-    assert box.run("new", "a1", "sw2", "-d").returncode == 0
-    p = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "clanker"), "open", "sw2", "a3", "-d"],
+    assert box.run("new", "a1", "bootproj", "sw2", "-d").returncode == 0
+    p = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "clanker"), "open", "sw2", "a3", "-d", "-y"],
                          cwd=box.proj, env=dict(box.env, FAKE_CLAUDE_REGISTER_DELAY="4"),
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     time.sleep(2.5)                                        # Claude has stopped; the relaunch waits
     p.send_signal(signal.SIGINT)
     out, err = p.communicate(timeout=60)
     assert p.returncode == 0, out + err
-    assert "switched 'sw2' from a1 to a3" in err
-    assert [r["tmux"].split(":")[0] for r in box.records(box.a3_real)] == ["sw2"]
+    assert "switched 'sw2-cc' from a1 to a3" in err
+    assert [r["tmux"].split(":")[0] for r in box.records(box.a3_real)] == ["sw2-cc"]
 
 
 def test_remove_asks_and_ends_the_session_through_close(box):
@@ -528,29 +542,31 @@ def test_remove_asks_and_ends_the_session_through_close(box):
 
 
 def test_a_script_names_sessions_exactly(box):
-    assert box.run("new", "a1", "longname", "-d").returncode == 0
+    assert box.run("new", "a1", "bootproj", "longname", "-d").returncode == 0
     r = box.run("open", "longn", "-d")                     # a prefix: fine on a terminal only
-    assert r.returncode == 1 and "a script names it exactly" in r.stderr and "longname" in r.stderr
-    assert box.run("open", "LongName", "-d").returncode == 0     # case aside
+    assert r.returncode == 1 and "a script names it exactly" in r.stderr and "longname-cc" in r.stderr
+    assert "longname," not in r.stderr                    # the name without -cc is no second suggestion
+    assert box.run("open", "LongName", "-d").returncode == 0     # case aside, without its -cc
+    assert box.run("open", "LongName-CC", "-d").returncode == 0
 
 
 def test_version_quiet_and_json_results(box):
     r = box.run("--version")
     assert r.returncode == 0 and r.stdout.startswith("clanker ")
-    r = box.run("new", "a3", "j1", "-d")
-    assert r.returncode == 0 and r.stdout == "j1\n" and "started claude" in r.stderr
-    r = box.run("new", "a3", "j2", "-d", "-q")
-    assert r.returncode == 0 and r.stdout == "j2\n" and r.stderr == ""
+    r = box.run("new", "a3", "bootproj", "j1", "-d")
+    assert r.returncode == 0 and r.stdout == "j1-cc\n" and "started claude" in r.stderr
+    r = box.run("new", "a3", "bootproj", "j2", "-d", "-q")
+    assert r.returncode == 0 and r.stdout == "j2-cc\n" and r.stderr == ""
     r = box.run("-q", "open", "j2", "--json")
     d = json.loads(r.stdout)
-    assert r.returncode == 0 and d["session"] == "j2" and d["action"] == "attached" and r.stderr == ""
-    r = box.run("new", "a3", "j3", "--json")
+    assert r.returncode == 0 and d["session"] == "j2-cc" and d["action"] == "attached" and r.stderr == ""
+    r = box.run("new", "a3", "bootproj", "j3", "--json")
     d = json.loads(r.stdout)
     assert d["action"] == "started" and d["account"] == "a3" and d["project"] == "bootproj"
     r = box.run("close", "j3", "-y", "--json")
-    assert r.returncode == 0 and json.loads(r.stdout) == {"session": "j3", "action": "closed"}
+    assert r.returncode == 0 and json.loads(r.stdout) == {"session": "j3-cc", "action": "closed"}
     r = box.run("close", "j2", "-n")
-    assert r.returncode == 0 and "close 'j2'" in r.stdout and box.run("_complete", "close").stdout.count("j2") == 1
+    assert r.returncode == 0 and "close 'j2-cc'" in r.stdout and box.run("_complete", "close").stdout.count("j2") == 1
 
 
 def test_help_pages_carry_examples(box):
@@ -581,24 +597,24 @@ def test_colour_only_on_a_terminal(tmp_path, monkeypatch):
 
 def test_close_idle_lists_then_closes_once(box):
     import time
-    assert box.run("new", "a3", "busy9", "-d", env={"FAKE_CLAUDE_STATUS": "busy"}).returncode == 0
-    assert box.run("new", "a3", "idle9", "-d").returncode == 0
+    assert box.run("new", "a3", "bootproj", "busy9", "-d", env={"FAKE_CLAUDE_STATUS": "busy"}).returncode == 0
+    assert box.run("new", "a3", "bootproj", "idle9", "-d").returncode == 0
     for n in ("oldsh", "newsh"):
         assert box.run("new", "--shell", n, "-d").returncode == 0
     st_path = os.path.join(box.tmp, "tmux", "state.json")
     st = json.load(open(st_path))
-    for n in ("busy9", "idle9", "oldsh"):
+    for n in ("busy9-cc", "idle9-cc", "oldsh"):
         st["sessions"][n]["activity"] = time.time() - 40 * 86400
     json.dump(st, open(st_path, "w"))
     r = box.run("close", "--idle", "30d", "-n")
     assert r.returncode == 0, r.stderr
     listed = [ln.split()[0] for ln in r.stdout.splitlines()[1:] if not ln.startswith("  skipped")]
-    assert sorted(listed) == ["idle9", "oldsh"] and "skipped busy9: Claude is working" in r.stdout
+    assert sorted(listed) == ["idle9-cc", "oldsh"] and "skipped busy9-cc: Claude is working" in r.stdout
     assert box.run("close", "--idle", "30d").returncode == 2          # a script needs -y
     r = box.run("close", "--idle", "30d", "--shells", "-y")
     assert r.returncode == 0 and "closed 1 session(s)" in r.stderr
     names = box.run("_complete", "close").stdout.split()
-    assert "oldsh" not in names and {"idle9", "busy9", "newsh"} <= set(names)
+    assert "oldsh" not in names and {"idle9-cc", "busy9-cc", "newsh"} <= set(names)
     assert box.run("close", "--idle", "soon").returncode == 2
 
 
@@ -615,18 +631,18 @@ def test_project_noun_lists_projects_with_their_sessions(box):
 
 
 def test_open_dash_goes_back(box, monkeypatch):
-    assert box.run("new", "a3", "one", "-d").returncode == 0
-    assert box.run("new", "a3", "two", "-d").returncode == 0
+    assert box.run("new", "a3", "bootproj", "one", "-d").returncode == 0
+    assert box.run("new", "a3", "bootproj", "two", "-d").returncode == 0
     cli = _load_cli()
     monkeypatch.setenv("CLANKER_DATA", box.env["CLANKER_DATA"])
     monkeypatch.delenv("TMUX", raising=False)
-    cli._remember_open("one")
-    cli._remember_open("two")
-    assert cli._history() == {"prev": "one", "cur": "two"}
+    cli._remember_open("one-cc")
+    cli._remember_open("two-cc")
+    assert cli._history() == {"prev": "one-cc", "cur": "two-cc"}
     r = box.run("open", "-", "-d")
-    assert r.returncode == 0 and r.stdout == "one\n", r.stderr
+    assert r.returncode == 0 and r.stdout == "one-cc\n", r.stderr
     cli._remember_open("gone")
-    cli._remember_open("one")                               # prev is 'gone', which is not running
+    cli._remember_open("one-cc")                            # prev is 'gone', which is not running
     r = box.run("open", "-")
     assert r.returncode == 1 and "'gone' is gone" in r.stderr
 
@@ -682,13 +698,15 @@ def test_tmux_add_with_a_slot_keeps_the_project_rule(box):
 
 def test_a_switch_never_clears_unsent_text_unasked(box):
     import subprocess
-    assert box.run("new", "a1", "dsw", "-d").returncode == 0
-    subprocess.run(["tmux", "send-keys", "-t", "=dsw:", "-l", "--", "half typed"], env=box.env, check=True)
+    assert box.run("new", "a1", "bootproj", "dsw", "-d").returncode == 0
+    subprocess.run(["tmux", "send-keys", "-t", "=dsw-cc:", "-l", "--", "half typed"], env=box.env, check=True)
     r = box.run("open", "dsw", "a3", "-d")
+    assert r.returncode == 2 and "needs -y in a script" in r.stderr     # a move is asked (D3)
+    r = box.run("open", "dsw", "a3", "-d", "-y")
     assert r.returncode == 1 and "unsent text" in r.stderr and "half typed" in r.stderr
     assert len(box.records(box.a1)) == 1 and box.records(box.a3_real) == [] and \
         not [l for l in box.leases() if l.get("slot") == "a3" and not l.get("released")]
-    r = box.run("open", "dsw", "a3", "-d", "-f")
+    r = box.run("open", "dsw", "a3", "-d", "-f", "-y")
     assert r.returncode == 0 and "the prompt box held text that the switch cleared" in r.stderr
     assert len(box.records(box.a3_real)) == 1
 

@@ -38,6 +38,15 @@ EXIT_WAIT = 20.0          # s: Claude exits ~1 s after /exit (measured)
 CONV_TREES = ("file-history", "tasks")
 
 
+def _names_of(name):
+    """The session's name and its names before an in-place rename (lease holders)."""
+    try:
+        import session_flow
+        return session_flow.names_of(name)
+    except Exception:
+        return [name]
+
+
 def data_dir():
     return os.environ.get("CLANKER_DATA", "/data/clanker")
 
@@ -371,7 +380,7 @@ def _switch_locked(name, account, exit_wait, launch_timeout, say, force=False):
             warnings.append(f"lease {lease_id} could not move to pid {new['pid']} (the reconciler retries)")
         try:
             for l in accounts.leases(max_age=0):
-                if l.get("holder") == accounts.holder(name) and l.get("slot") == cur["id"]:
+                if l.get("holder") in {accounts.holder(n) for n in _names_of(name)} and l.get("slot") == cur["id"]:
                     accounts.release(l.get("id"))
         except accounts.AccountsError:
             pass

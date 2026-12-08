@@ -235,7 +235,7 @@ def test_transcript_found_outside_the_cwd_dir(tmp_path):
 # ─── launch (real CLI, fakes) ─────────────────────────────────────────────
 
 def test_new_without_account_fails_and_creates_nothing(box):
-    r = box.run("new", "t0")
+    r = box.run("new", "bootproj", "t0")
     assert r.returncode == 2, r.stdout + r.stderr
     assert "choose an account" in r.stderr and "a1" in r.stderr and "a3" in r.stderr
     assert "a2 (not logged in" in r.stderr
@@ -243,22 +243,22 @@ def test_new_without_account_fails_and_creates_nothing(box):
 
 
 def test_new_on_a3_pins_the_slot_leases_and_reports(box):
-    r = box.run("new", "a3", "t1")
+    r = box.run("new", "a3", "bootproj", "t1")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "account: a3 max" in r.stderr and "warning: 5h 85% >= stand-down 80%" in r.stderr
     recs = box.records(box.a3_real)
-    assert len(recs) == 1 and recs[0]["tmux"].startswith("t1:")
+    assert len(recs) == 1 and recs[0]["tmux"].startswith("t1-cc:")
     env = proc_env(recs[0]["pid"])
-    assert env["CLAUDE_CONFIG_DIR"] == box.cfg["a3"] and env["CLANKER_SESSION"] == "t1"
+    assert env["CLAUDE_CONFIG_DIR"] == box.cfg["a3"] and env["CLANKER_SESSION"] == "t1-cc"
     assert box.records(box.a1) == []
     ls = box.leases()
-    assert len(ls) == 1 and ls[0]["holder"] == "clanker:t1" and ls[0]["kind"] == "user"
+    assert len(ls) == 1 and ls[0]["holder"] == "clanker:t1-cc" and ls[0]["kind"] == "user"
     assert ls[0]["pid"] == recs[0]["pid"]                 # moved from the CLI's pid to claude's
     assert ls[0]["ttl_s"] == accounts.LEASE_TTL
 
 
 def test_home_slot_unsets_an_inherited_config_dir(box):
-    r = box.run("new", "a1", "t2", env={"CLAUDE_CONFIG_DIR": box.a3_real})
+    r = box.run("new", "a1", "bootproj", "t2", env={"CLAUDE_CONFIG_DIR": box.a3_real})
     assert r.returncode == 0, r.stdout + r.stderr
     recs = box.records(box.a1)
     assert len(recs) == 1
@@ -267,27 +267,27 @@ def test_home_slot_unsets_an_inherited_config_dir(box):
 
 
 def test_unusable_or_refused_slot_creates_nothing(box):
-    r = box.run("new", "a2", "t3")
+    r = box.run("new", "a2", "bootproj", "t3")
     assert r.returncode == 1 and "not usable" in r.stderr
     box.rows[2]["refuse"] = ["config dir missing"]
     box.save_rows()
-    r = box.run("new", "t4", "a3")
+    r = box.run("new", "bootproj", "t4", "a3")
     assert r.returncode == 1 and "cannot run" in r.stderr
     assert not [c for c in box.tmux_calls() if c.startswith("new-session")]
     assert box.leases() == []
 
 
 def test_trust_dialog_is_answered_on_yes(box):
-    r = box.run("new", "a3", "t5", env={"FAKE_TMUX_TRUST": "1"})
+    r = box.run("new", "a3", "bootproj", "t5", env={"FAKE_TMUX_TRUST": "1"})
     assert r.returncode == 0, r.stdout + r.stderr
     keys = [c for c in box.tmux_calls() if c.startswith("send-keys") and "-l" not in c]
-    assert "send-keys -t =t5: Down" in keys                 # cursor moved off `No, exit` first
+    assert "send-keys -t =t5-cc: Down" in keys                 # cursor moved off `No, exit` first
     assert len(box.records(box.a3_real)) == 1
 
 
 def test_launch_that_never_starts_fails_fast_and_releases_the_lease(box):
     t0 = time.time()
-    r = box.run("new", "a3", "t6", env={"FAKE_CLAUDE_FAIL_DIR": box.a3_real})
+    r = box.run("new", "a3", "bootproj", "t6", env={"FAKE_CLAUDE_FAIL_DIR": box.a3_real})
     assert r.returncode == 1 and "did not start" in r.stderr, r.stdout + r.stderr
     assert time.time() - t0 < 12                           # not the 15 s launch timeout
     assert box.leases() == []
@@ -296,7 +296,7 @@ def test_launch_that_never_starts_fails_fast_and_releases_the_lease(box):
 def test_launch_during_a_claude_relink_retries_once(box):
     """2026-10-29 walk: a launch hit Claude Code's npm relink and got `env: 'claude':
     No such file or directory`. The launch retries once instead of failing."""
-    r = box.run("new", "a3", "t7", env={"FAKE_TMUX_MISSING_ONCE": "1"})
+    r = box.run("new", "a3", "bootproj", "t7", env={"FAKE_TMUX_MISSING_ONCE": "1"})
     assert r.returncode == 0, r.stdout + r.stderr
     typed = [c for c in box.tmux_calls() if c.startswith("send-keys") and " -l -- cd " in c]
     assert len(typed) == 2
@@ -304,8 +304,8 @@ def test_launch_during_a_claude_relink_retries_once(box):
 
 
 def test_new_on_an_existing_name_asks_for_nothing(box):
-    assert box.run("new", "a1", "ex").returncode == 0
-    r = box.run("new", "ex")                                # no account needed: nothing starts
+    assert box.run("new", "a1", "bootproj", "ex").returncode == 0
+    r = box.run("new", "bootproj", "ex")                                # no account needed: nothing starts
     assert r.returncode == 0 and "exists — opening it" in r.stderr, r.stdout + r.stderr
 
 
@@ -328,12 +328,12 @@ def _transcript(slot_dir, rec):
 
 
 def test_switch_a1_to_a3_and_back_keeps_the_conversation(box):
-    assert box.run("new", "a1", "sw").returncode == 0
+    assert box.run("new", "a1", "bootproj", "sw").returncode == 0
     rec1 = box.records(box.a1)[0]
     t1 = open(_transcript(box.a1, rec1), "rb").read()
-    r = box.run("open", "sw", "a3")
+    r = box.run("open", "sw", "a3", "-y")                  # a move is asked first (D3)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "switched 'sw' from a1 to a3" in r.stderr and "SendMessage" in r.stderr
+    assert "switched 'sw-cc' from a1 to a3" in r.stderr and "SendMessage" in r.stderr
     rec3 = box.records(box.a3_real)[0]
     assert rec3["sessionId"] == rec1["sessionId"] and rec3["pid"] != rec1["pid"]
     assert box.records(box.a1) == []
@@ -344,7 +344,7 @@ def test_switch_a1_to_a3_and_back_keeps_the_conversation(box):
     ls = box.leases()
     assert [(l["slot"], l["pid"]) for l in ls] == [("a3", rec3["pid"])]
     # and back: the a1 copy is a prefix of a3's, so it is replaced and resumed
-    r = box.run("open", "a1", "sw")
+    r = box.run("open", "a1", "sw", "-y")
     assert r.returncode == 0, r.stdout + r.stderr
     back = box.records(box.a1)[0]
     assert back["sessionId"] == rec1["sessionId"]
@@ -359,65 +359,67 @@ def test_record_naming_the_web_bridge_session_is_found_by_pane(box):
     session. Matching by name missed it: the launch "timed out" and the rollback
     typed a launch line INTO the running Claude. Records are matched by pane id."""
     web = {"FAKE_CLAUDE_TMUX_SESSION": "web-9e96f80f"}
-    r = box.run("new", "a1", "wb", env=web)
+    r = box.run("new", "a1", "bootproj", "wb", env=web)
     assert r.returncode == 0, r.stdout + r.stderr
     sid = box.records(box.a1)[0]["sessionId"]
-    r = box.run("open", "wb", "a3", env=web)
+    r = box.run("open", "wb", "a3", "-y", env=web)
     assert r.returncode == 0, r.stdout + r.stderr
     assert box.records(box.a3_real)[0]["sessionId"] == sid
     listing = box.run("tmux", "list").stdout.splitlines()
-    assert [ln for ln in listing if ln.startswith("wb:")] == ["wb: 1 windows (created today)  [account a3]"]
+    assert [ln for ln in listing if ln.startswith("wb-cc:")] == ["wb-cc: 1 windows (created today)  [account a3]"]
 
 
 def test_a_launch_line_is_never_typed_into_a_running_claude(box, monkeypatch):
     import newsession
-    assert box.run("new", "a1", "nt").returncode == 0
+    assert box.run("new", "a1", "bootproj", "nt").returncode == 0
     for k in ("HOME", "PATH", "CLANKER_ACCOUNTS_CMD", "FAKE_ACCT_DIR", "FAKE_TMUX_DIR", "CLANKER_DATA"):
         monkeypatch.setenv(k, box.env[k])
     monkeypatch.delenv("CLANKER_CLAUDE_SESSIONS_DIR", raising=False)
     accounts.forget_cache()
     before = len(box.tmux_calls())
     slot = accounts.get("a3", accounts.slots())
-    rec, err = newsession.start_in_pane("nt", box.proj, slot, resume="x")
+    rec, err = newsession.start_in_pane("nt-cc", box.proj, slot, resume="x")
     assert rec is None and "not a shell — nothing typed" in err and "Claude pid" in err
     assert not [c for c in box.tmux_calls()[before:] if c.startswith("send-keys")]
 
 
 def test_switch_of_a_session_without_a_conversation_starts_fresh(box):
     env = {"FAKE_CLAUDE_NO_TRANSCRIPT": "1"}
-    assert box.run("new", "a1", "fr", env=env).returncode == 0
+    assert box.run("new", "a1", "bootproj", "fr", env=env).returncode == 0
     old = box.records(box.a1)[0]
-    r = box.run("open", "fr", "a3", env=env)
+    r = box.run("open", "fr", "a3", "-y", env=env)
     assert r.returncode == 0 and "no conversation yet: started fresh" in r.stderr, r.stdout + r.stderr
     new = box.records(box.a3_real)[0]
     assert new["sessionId"] != old["sessionId"] and box.records(box.a1) == []
 
 
 def test_switch_refusals_change_nothing(box):
-    assert box.run("new", "a1", "busy", env={"FAKE_CLAUDE_STATUS": "busy"}).returncode == 0
+    assert box.run("new", "a1", "bootproj", "busy", env={"FAKE_CLAUDE_STATUS": "busy"}).returncode == 0
     pid = box.records(box.a1)[0]["pid"]
-    r = box.run("open", "busy", "a3")
+    r = box.run("open", "busy", "a3", "-y")
     assert r.returncode == 1 and "only an idle session" in r.stderr
     assert box.records(box.a1)[0]["pid"] == pid
-    r = box.run("open", "busy", "a2")
+    r = box.run("open", "busy", "a2", "-y")
     assert r.returncode == 1 and "not usable" in r.stderr
-    r = box.run("open", "busy", "a1")
-    assert r.returncode == 0 and "already runs on account a1" in r.stderr
+    r = box.run("open", "busy", "a1")                          # its own account: nothing to move or ask
+    assert r.returncode == 0 and "runs on a1 already" in r.stderr
+    r = box.run("open", "busy", "a3")                          # a move in a script needs -y (D3)
+    assert r.returncode == 2 and "needs -y in a script" in r.stderr and box.records(box.a1)[0]["pid"] == pid
 
 
 def test_switch_refuses_a_diverged_conversation(box):
-    assert box.run("new", "a1", "dv").returncode == 0
+    assert box.run("new", "a1", "bootproj", "dv").returncode == 0
     rec = box.records(box.a1)[0]
     _w(_transcript(box.a3_real, rec), b'{"type": "user", "other": "history"}\n')
-    r = box.run("open", "dv", "a3")
+    r = box.run("open", "dv", "a3", "-y")
     assert r.returncode == 1 and "cannot be merged" in r.stderr
     assert box.records(box.a1)[0]["pid"] == rec["pid"]        # Claude was never stopped
 
 
 def test_switch_rolls_back_when_the_target_does_not_start(box):
-    assert box.run("new", "a1", "rb").returncode == 0
+    assert box.run("new", "a1", "bootproj", "rb").returncode == 0
     rec = box.records(box.a1)[0]
-    r = box.run("open", "rb", "a3",
+    r = box.run("open", "rb", "a3", "-y",
                 env={"FAKE_CLAUDE_FAIL_DIR": box.a3_real, "CLANKER_LAUNCH_TIMEOUT": "3"})
     assert r.returncode == 1 and "rolled back" in r.stderr, r.stdout + r.stderr
     again = box.records(box.a1)
@@ -453,27 +455,27 @@ def _use_box_env(box, monkeypatch):
 
 def test_registry_and_account_fields_span_every_slot(box, monkeypatch):
     serve = _import_serve()
-    assert box.run("new", "a1", "d1").returncode == 0
-    assert box.run("new", "a3", "d3").returncode == 0
+    assert box.run("new", "a1", "bootproj", "d1").returncode == 0
+    assert box.run("new", "a3", "bootproj", "d3").returncode == 0
     _use_box_env(box, monkeypatch)
     reg = serve.read_session_registry()
     by = {r["tmux_session"]: r for r in reg}
-    assert set(by) == {"d1", "d3"}                         # the a3 session is no longer invisible
+    assert set(by) == {"d1-cc", "d3-cc"}                         # the a3 session is no longer invisible
     sl, ls = serve._slots_and_leases()
-    f1, f3 = serve.account_fields(by["d1"], sl, ls), serve.account_fields(by["d3"], sl, ls)
+    f1, f3 = serve.account_fields(by["d1-cc"], sl, ls), serve.account_fields(by["d3-cc"], sl, ls)
     assert f1["account"]["slot"] == "a1" and f3["account"]["slot"] == "a3"
     assert f3["lease"]["kind"] == "user" and f3["managed"] is True
 
 
 def test_reconciler_leases_a_clanker_session_that_lost_its_lease(box, monkeypatch):
     serve = _import_serve()
-    assert box.run("new", "a3", "rc").returncode == 0
+    assert box.run("new", "a3", "bootproj", "rc").returncode == 0
     with open(os.path.join(box.tmp, "acct", "leases.json"), "w") as f:
         json.dump([], f)                                   # e.g. the ttl passed while the service was down
     _use_box_env(box, monkeypatch)
     assert serve.reconcile_leases() == (0, 1, 0)
     ls = box.leases()
-    assert len(ls) == 1 and ls[0]["holder"] == "clanker:rc" and ls[0]["pid"] == box.records(box.a3_real)[0]["pid"]
+    assert len(ls) == 1 and ls[0]["holder"] == "clanker:rc-cc" and ls[0]["pid"] == box.records(box.a3_real)[0]["pid"]
     assert serve.reconcile_leases() == (1, 0, 0)            # renewed, not doubled
 
 
@@ -502,14 +504,14 @@ def test_web_new_session_requires_an_account(box, monkeypatch):
             assert r.status == 400 and (await r.json())["error"] == "choose an account"
             r = await client.post("/api/session/new", json={"name": "w1", "project": "bootproj", "account": "a3"})
             d = await r.json()
-            assert r.status == 200 and d["session"] == "w1" and "account: a3" in d["message"]
+            assert r.status == 200 and d["session"] == "w1-cc" and "account: a3" in d["message"]
         finally:
             await client.close()
 
     asyncio.run(main())
     recs = box.records(box.a3_real)
     assert len(recs) == 1 and recs[0]["cwd"] == box.proj                # in the project, not at $HOME
-    assert "w1:" + box.proj in open(os.path.join(box.home, ".tmux-startup.sh")).read()   # kept
+    assert "w1-cc:" + box.proj in open(os.path.join(box.home, ".tmux-startup.sh")).read()   # kept
 
 
 # ─── statusline + F5 refresher ─────────────────────────────────────────────

@@ -143,7 +143,8 @@ crosses projects is a folder of its own. Code: `lib/session_flow.py`.
 | `new` outside every project | starts nothing; a terminal offers the close match, then `clanker create` (default No); a script gets exit 1 and the command to run |
 | `close <session>` | `/exit` to each Claude, so the conversation stays on disk; release the session's leases; kill the session and any dashboard terminal on it; remove the boot entry; print the command that continues the conversation |
 
-- A session's name is the name given, else the project's name, else `<project>-2`, `<project>-3`.
+- A session's name ends in its agent (operator 2026-12-08, `docs/UNIFIED-SESSIONS.md`): the name given, else the
+  project's name, with `-cc` (`clanker-cc`, then `clanker-2-cc`, `clanker-3-cc`). A plain shell has no suffix.
 - `close` refuses, unless `--force`, when a Claude in it is working, when its prompt box holds unsent text, and when
   other programs run in it. On a terminal it asks (default No). A script needs `-y`. `close` and the account switch
   take the same lock.

@@ -123,13 +123,13 @@ def test_new_ls_close_round_trip(host):
     assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
     p = host.clanker("new", "agy", "model4301", "-d")       # the convention: the agent word, no slot
     assert p.returncode == 0, p.stderr
-    assert p.stdout.strip() == "model4301"                  # no agy- prefix
+    assert p.stdout.strip() == "model4301-agy"              # its agent in its name (2026-12-08)
     assert "agy runs in" in p.stderr
     # the statusline wrote its state; ls shows the session with agy's state and the slot's quota
     deadline = time.time() + 10
     while time.time() < deadline:
         d = _ls(host)
-        rows = [s for s in d["sessions"] if s["name"] == "model4301"]
+        rows = [s for s in d["sessions"] if s["name"] == "model4301-agy"]
         if rows and rows[0]["state"] == "done":
             break
         time.sleep(0.3)
@@ -148,31 +148,31 @@ def test_new_ls_close_round_trip(host):
     # the text table: an AGENT column and the slot's quota
     p = host.clanker("ls")
     assert p.returncode == 0
-    line = next(ln for ln in p.stdout.splitlines() if ln.startswith("model4301 "))
-    assert line.split()[:3] == ["model4301", "agy", "-"] and "(on gemini)" in line, line
+    line = next(ln for ln in p.stdout.splitlines() if ln.startswith("model4301-agy "))
+    assert line.split()[:3] == ["model4301-agy", "agy", "-"] and "(on gemini)" in line, line
     assert "60%" in p.stdout and "25%" in p.stdout and "AGENT" in p.stdout
-    assert [r["name"] for r in _ls(host)["sessions"]] == ["model4301"]
+    assert [r["name"] for r in _ls(host)["sessions"]] == ["model4301-agy"]
     p = host.clanker("ls", "cc", "--json")                   # the agent word filters
     assert json.loads(p.stdout)["sessions"] == []
     # a second session of the same project gets the next name
     p = host.clanker("new", "agy", "model4301", "-d")
-    assert p.stdout.strip() == "model4301-2", p.stderr
-    p = host.clanker("new", "agy", "model4301", "localproj", "-d")   # a local project's name is taken
-    assert p.stdout.strip() == "localproj-2", p.stderr
-    assert host.clanker("close", "localproj-2", "-y").returncode == 0
+    assert p.stdout.strip() == "model4301-2-agy", p.stderr
+    p = host.clanker("new", "agy", "model4301", "localproj", "-d")   # the suffix keeps it from localproj here
+    assert p.stdout.strip() == "localproj-agy", p.stderr
+    assert host.clanker("close", "localproj-agy", "-y").returncode == 0
     # open without a terminal prints the ssh command that attaches
     p = host.clanker("open", "model4301")
     assert p.returncode == 0, p.stderr
-    assert "tmux -u attach-session -t =model4301" in p.stderr
+    assert "tmux -u attach-session -t =model4301-agy" in p.stderr
     # close: agy exits (/exit), the remote tmux session goes, the conversation is named
-    p = host.clanker("close", "model4301", "-y")
+    p = host.clanker("close", "model4301", "-y")                 # the name without -agy
     assert p.returncode == 0, p.stderr
-    assert "closed 'model4301' on gemini" in p.stderr and "conv-1" in p.stderr
+    assert "closed 'model4301-agy' on gemini" in p.stderr and "conv-1" in p.stderr
     assert "clanker new agy model4301 --resume conv-1" in p.stderr
     assert "killed with the session" not in p.stderr
-    assert host.remote_tmux("has-session", "-t", "=model4301").returncode != 0
-    assert host.remote_tmux("has-session", "-t", "=model4301-2").returncode == 0
-    assert host.clanker("close", "model4301-2", "-y").returncode == 0
+    assert host.remote_tmux("has-session", "-t", "=model4301-agy").returncode != 0
+    assert host.remote_tmux("has-session", "-t", "=model4301-2-agy").returncode == 0
+    assert host.clanker("close", "model4301-2-agy", "-y").returncode == 0
 
 
 def _argv(host):
@@ -211,39 +211,39 @@ def test_agy_goes_to_any_project_on_the_host(host):
     p = host.clanker("agy", "music-bot", "-d", "--json")
     assert p.returncode == 0, p.stderr
     d = json.loads(p.stdout)
-    assert (d["session"], d["action"], d["project"]) == ("music-bot", "started", "music-bot")
+    assert (d["session"], d["action"], d["project"]) == ("music-bot-agy", "started", "music-bot")
     assert "account" not in d                                        # agy has no accounts
-    assert _wait_project(host, "music-bot", "music-bot")["project"] == "music-bot"
+    assert _wait_project(host, "music-bot-agy", "music-bot")["project"] == "music-bot"
     # again: the session opens, no second one starts
     p = host.clanker("agy", "music-bot", "-d", "--json")
     assert p.returncode == 0, p.stderr
-    assert (json.loads(p.stdout)["session"], json.loads(p.stdout)["action"]) == ("music-bot", "attached")
+    assert (json.loads(p.stdout)["session"], json.loads(p.stdout)["action"]) == ("music-bot-agy", "attached")
     # the project is where the session started, not where a window went later
-    host.remote_tmux("new-window", "-d", "-t", "=music-bot:", "-c", host.proj)
-    row = next(s for s in _ls(host)["sessions"] if s["name"] == "music-bot")
+    host.remote_tmux("new-window", "-d", "-t", "=music-bot-agy:", "-c", host.proj)
+    row = next(s for s in _ls(host)["sessions"] if s["name"] == "music-bot-agy")
     assert row["project"] == "music-bot"
     # a name after the project: that session, started once, then opened
     p = host.clanker("agy", "music-bot", "review", "-d", "--json")
-    assert (json.loads(p.stdout)["session"], json.loads(p.stdout)["action"]) == ("review", "started"), p.stderr
+    assert (json.loads(p.stdout)["session"], json.loads(p.stdout)["action"]) == ("review-agy", "started"), p.stderr
     p = host.clanker("agy", "music-bot", "review", "-d", "--json")
-    assert (json.loads(p.stdout)["session"], json.loads(p.stdout)["action"]) == ("review", "attached"), p.stderr
+    assert (json.loads(p.stdout)["session"], json.loads(p.stdout)["action"]) == ("review-agy", "attached"), p.stderr
     assert host.clanker("close", "music-bot", "-y", "--force").returncode == 0
     # no session named like the project: the project's own session opens (found by its project)
-    assert _wait_project(host, "review", "music-bot")["project"] == "music-bot"
+    assert _wait_project(host, "review-agy", "music-bot")["project"] == "music-bot"
     p = host.clanker("agy", "Music-Bot", "-d", "--json")
-    assert (json.loads(p.stdout)["session"], json.loads(p.stdout)["action"]) == ("review", "attached"), p.stderr
+    assert (json.loads(p.stdout)["session"], json.loads(p.stdout)["action"]) == ("review-agy", "attached"), p.stderr
     # two sessions and no terminal: the one last used, and the person is told
     assert host.clanker("agy", "music-bot", "other", "-d").returncode == 0
-    assert _wait_project(host, "other", "music-bot")["project"] == "music-bot"
+    assert _wait_project(host, "other-agy", "music-bot")["project"] == "music-bot"
     p = host.clanker("agy", "music-bot", "-d", "--json")
     assert p.returncode == 0 and "2 agy sessions" in p.stderr, p.stderr
-    assert json.loads(p.stdout)["session"] in ("review", "other")
+    assert json.loads(p.stdout)["session"] in ("review-agy", "other-agy")
     # without a terminal, open prints the attach command (as new does)
     p = host.clanker("agy", "review")
-    assert p.returncode == 0 and "tmux -u attach-session -t =review" in p.stderr, p.stderr
+    assert p.returncode == 0 and "tmux -u attach-session -t =review-agy" in p.stderr, p.stderr
     sessions = host.remote_tmux("list-sessions", "-F", "#{session_name}").stdout.split()
-    assert sorted(sessions) == ["other", "review"]
-    for n in ("other", "review"):
+    assert sorted(sessions) == ["other-agy", "review-agy"]
+    for n in ("other", "review-agy"):                      # with or without -agy
         assert host.clanker("close", n, "-y").returncode == 0
 
 
@@ -268,15 +268,15 @@ def test_agy_and_cc_refusals_and_a_project_only_here(host):
     assert p.returncode == 1 and "'localproj' has no directory on gemini" in p.stderr, p.stderr
     assert "'git clone https://example.invalid/localproj.git ~/projects/localproj'" in p.stderr
     p = host.clanker("agy", "nosuch", "-d")
-    assert p.returncode == 1 and "no project 'nosuch'" in p.stderr and "model4301" in p.stderr
+    assert p.returncode == 1 and "no session or project 'nosuch'" in p.stderr and "model4301" in p.stderr
     assert host.remote_tmux("list-sessions").returncode != 0          # nothing started on the host
     # cc never opens an agy session: it names the agy form
     assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
     assert host.clanker("agy", "model4301", "-d").returncode == 0
-    p = host.clanker("cc", "model4301", "-d")
-    assert p.returncode == 1 and "Antigravity session on gemini: clanker agy model4301" in p.stderr, p.stderr
-    p = host.clanker("open", "model4301", "-d")                        # open still opens either
-    assert p.returncode == 0, p.stderr
+    p = host.clanker("cc", "model4301", "-d")                    # a project only on the host: a clone, offered
+    assert p.returncode == 1 and "'model4301' is only on gemini" in p.stderr, p.stderr
+    p = host.clanker("open", "model4301", "-d")                        # no agent word: its agy session
+    assert p.returncode == 0 and "model4301-agy" in p.stdout, p.stderr
     assert host.clanker("close", "model4301", "-y").returncode == 0
 
 
@@ -293,15 +293,15 @@ def test_launch_flags_and_resume_follow_the_cc_conventions(host):
     # agy running: open --resume refuses; agy exited (its shell kept): open starts it again
     p = host.clanker("open", "model4301", "--resume", "conv-1", "-d")
     assert p.returncode == 1 and "already runs" in p.stderr
-    host.remote_tmux("send-keys", "-t", "=model4301:", "-l", "/exit")
-    host.remote_tmux("send-keys", "-t", "=model4301:", "Enter")
-    assert _wait_cmd(host, "model4301", "bash")
+    host.remote_tmux("send-keys", "-t", "=model4301-agy:", "-l", "/exit")
+    host.remote_tmux("send-keys", "-t", "=model4301-agy:", "Enter")
+    assert _wait_cmd(host, "model4301-agy", "bash")
     p = host.clanker("open", "model4301", "--resume", "conv-1", "-d")
-    assert p.returncode == 0 and "started agy in 'model4301' (was its shell)" in p.stderr, p.stderr
+    assert p.returncode == 0 and "started agy in 'model4301-agy' (was its shell)" in p.stderr, p.stderr
     assert _argv(host)[-1] == ('--dangerously-skip-permissions --settings {"toolPermission":"always-proceed","artifactReviewPolicy":"always-proceed"} '
                                '--conversation conv-1')
-    assert _wait_cmd(host, "model4301", "agy")
-    for n in ("model4301", "model4301-2", "model4301-3"):
+    assert _wait_cmd(host, "model4301-agy", "agy")
+    for n in ("model4301-agy", "model4301-2-agy", "model4301-3-agy"):
         assert host.clanker("close", n, "-y").returncode == 0
 
 
@@ -318,7 +318,7 @@ def test_close_refuses_a_working_agy_and_needs_y_without_a_terminal(tmp_path):
         assert h.clanker("new", "agy", "model4301", "-d").returncode == 0
         deadline = time.time() + 10
         while time.time() < deadline and not any(
-                s["state"] == "working" for s in _ls(h)["sessions"] if s["name"] == "model4301"):
+                s["state"] == "working" for s in _ls(h)["sessions"] if s["name"] == "model4301-agy"):
             time.sleep(0.3)
         p = h.clanker("close", "model4301")
         assert p.returncode == 1 and "agy is working" in p.stderr
@@ -326,7 +326,7 @@ def test_close_refuses_a_working_agy_and_needs_y_without_a_terminal(tmp_path):
         assert p.returncode == 2 and "-y" in p.stderr           # no terminal: only -y closes
         p = h.clanker("close", "model4301", "--force", "-y")
         assert p.returncode == 0, p.stderr
-        assert h.remote_tmux("has-session", "-t", "=model4301").returncode != 0
+        assert h.remote_tmux("has-session", "-t", "=model4301-agy").returncode != 0
     finally:
         h.stop()
 
@@ -385,7 +385,7 @@ def test_parse_uses_a_printable_separator_and_reads_state_lines():
     st = json.dumps({"at": 1005, "pane": "%3", "slot": "g1", "state": {"agent_state": "idle"}})
     panes, states = agy._parse(f"{line}\nnot a pane\n{agy._MARK}\n1005\t{st}\n1006\tnot json\n")
     assert panes == [{"session": "x", "pane_id": "%3", "pane_pid": 123, "command": "agy",
-                      "attached": True, "path": "/p", "created": 1000, "tag": "g1", "start": ""}]
+                      "attached": True, "path": "/p", "created": 1000, "tag": "g1", "start": "", "project": ""}]
     assert len(states) == 1 and states[0]["_mtime"] == 1005
     # the projects section: the directories of the host's projects_root
     out = f"{line}{agy.SEP}/h/projects/a\n{agy._MARK}\n1005\t{st}\n{agy._PMARK}\n/h/projects/a\n/h/projects/music-bot\n"
@@ -459,10 +459,15 @@ def test_quota_used_is_one_minus_remaining_and_buckets_are_classified():
 
 
 def test_new_name():
-    assert agy.new_name("model4301", [], set()) == "model4301"
-    assert agy.new_name("model4301", [], {"model4301"}) == "model4301-2"
-    assert agy.new_name("model4301", [], {"model4301", "model4301-2"}) == "model4301-3"
-    assert agy.new_name("model4301", ["deep", "dive"], set()) == "deep-dive"
+    # every agy session's name ends in -agy (operator 2026-12-08): no clash with model4301-cc
+    assert agy.new_name("model4301", [], set()) == "model4301-agy"
+    assert agy.new_name("model4301", [], {"model4301", "model4301-cc"}) == "model4301-agy"
+    assert agy.new_name("model4301", [], {"model4301-agy"}) == "model4301-2-agy"
+    assert agy.new_name("model4301", [], {"model4301-agy", "model4301-2-agy"}) == "model4301-3-agy"
+    assert agy.new_name("model4301", ["deep", "dive"], set()) == "deep-dive-agy"
+    assert agy.new_name("model4301", ["pentest-agy"], set()) == "pentest-agy"
+    with pytest.raises(ValueError):
+        agy.new_name("model4301", ["pentest-cc"], set())
 
 
 def test_statusline_script_writes_state_and_prints_claude_shaped_rows(tmp_path):
@@ -545,20 +550,20 @@ def test_web_new_session_starts_agy_on_its_host(host, monkeypatch):
                 assert (r.status, want in (await r.json())["error"]) == (status, True), body
             r = await post({"agent": "agy", "project": "music-bot", "host": "gemini"})
             d = await r.json()
-            assert r.status == 200 and (d["session"], d["agent"], d["host"]) == ("music-bot", "agy", "gemini"), d
+            assert r.status == 200 and (d["session"], d["agent"], d["host"]) == ("music-bot-agy", "agy", "gemini"), d
             assert "agy runs in" in d["message"]
             r = await post({"agent": "agy", "project": "music-bot", "name": "music-bot"})
             assert r.status == 409 and "already exists" in (await r.json())["error"]
             r = await post({"agent": "agy", "project": "music-bot", "name": "review"})
-            assert r.status == 200 and (await r.json())["session"] == "review"
+            assert r.status == 200 and (await r.json())["session"] == "review-agy"
         finally:
             await client.close()
 
     asyncio.run(main())
     paths = host.remote_tmux("list-sessions", "-F", "#{session_name} #{session_path} #{@clanker_slot}").stdout.split("\n")
     want = os.path.join(host.home, "projects", "music-bot")
-    assert sorted(p for p in paths if p) == [f"music-bot {want} agy", f"review {want} agy"]
-    for n in ("music-bot", "review"):
+    assert sorted(p for p in paths if p) == [f"music-bot-agy {want} agy", f"review-agy {want} agy"]
+    for n in ("music-bot-agy", "review-agy"):
         assert host.clanker("close", n, "-y").returncode == 0
 
 
@@ -572,14 +577,14 @@ def test_agy_at_rest_is_done_or_waiting_by_its_last_answer(tmp_path):
         assert h.clanker("new", "agy", "model4301", "-d").returncode == 0
         deadline, row = time.time() + 10, None
         while time.time() < deadline:
-            row = next((s for s in _ls(h)["sessions"] if s["name"] == "model4301"), None)
+            row = next((s for s in _ls(h)["sessions"] if s["name"] == "model4301-agy"), None)
             if row and row["state"] != "unknown":
                 break
             time.sleep(0.3)
         assert (row["state"], row["detail"]) == ("waiting", "Should I take the smaller one?"), row
         p = h.clanker("ls")
         assert "    ↳ Should I take the smaller one?" in p.stdout and "1 need you (1 waiting)" in p.stdout, p.stdout
-        assert [s["name"] for s in json.loads(h.clanker("ls", "need", "--json").stdout)["sessions"]] == ["model4301"]
+        assert [s["name"] for s in json.loads(h.clanker("ls", "need", "--json").stdout)["sessions"]] == ["model4301-agy"]
         assert json.loads(h.clanker("ls", "done", "--json").stdout)["sessions"] == []
         p = h.clanker("ls", "nonsense")
         assert p.returncode == 2 and "is not a slot" in p.stderr
@@ -603,13 +608,13 @@ def test_the_forms_the_operator_typed(host):
     assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
     p = host.clanker("agy", "new", "model4301", "pentest", "-d", "--json")       # the agent, then the verb
     assert p.returncode == 0, p.stderr
-    assert (json.loads(p.stdout)["session"], json.loads(p.stdout)["project"]) == ("pentest", "model4301")
+    assert (json.loads(p.stdout)["session"], json.loads(p.stdout)["project"]) == ("pentest-agy", "model4301")
     p = host.clanker("open", "agy", "pentest", "-d", "--json")                   # open with the agent word
-    assert p.returncode == 0 and json.loads(p.stdout)["session"] == "pentest", p.stderr
+    assert p.returncode == 0 and json.loads(p.stdout)["session"] == "pentest-agy", p.stderr
     p = host.clanker("agy", "open", "pentest", "-d", "--json")
     assert p.returncode == 0 and json.loads(p.stdout)["action"] == "attached", p.stderr
     p = host.clanker("new", "agy", "model", "pentest", "-d")                     # a script: exact names,
-    assert p.returncode == 2 and "did you mean model4301?" in p.stderr, p.stderr  # but it is named
+    assert p.returncode == 2 and "did you mean: model4301?" in p.stderr, p.stderr  # but it is named
     sessions = host.remote_tmux("list-sessions", "-F", "#{session_name}").stdout.split()
-    assert sessions == ["pentest"]
+    assert sessions == ["pentest-agy"]
     assert host.clanker("close", "pentest", "-y").returncode == 0

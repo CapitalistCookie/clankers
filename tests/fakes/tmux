@@ -12,6 +12,7 @@ State lives in $FAKE_TMUX_DIR/state.json; every call is logged to calls.log.
 - FAKE_TMUX_MISSING_ONCE=1: the first launch fails like a launch during Claude Code's
   npm relink (`env: 'claude': No such file or directory`); later launches run.
 - A target may be a pane id (%3). kill-session ends the processes the session ran.
+- rename-session moves a session to its new name in place (its pane id and processes stay).
 """
 import fcntl
 import json
@@ -198,6 +199,16 @@ elif cmd == "kill-session":
             except OSError:
                 pass
         save()
+elif cmd == "rename-session":
+    # in place: the same panes, processes and pane id under the new name
+    t = target()
+    new = argv[-1]
+    if not t or new in st["sessions"]:
+        rc = 1
+    else:
+        st["sessions"][new] = st["sessions"].pop(t)
+        st["renamed"] = dict(st.get("renamed", {}), **{t: new})
+        save()
 elif cmd == "list-sessions":
     for n, s in st["sessions"].items():
         print(argv[-1].replace("#{session_name}", n).replace("#{session_group}", s.get("group", ""))
@@ -210,7 +221,17 @@ elif cmd == "ls":
         print(f"{n}: 1 windows (created today)")
 elif cmd == "list-panes":
     fmt = argv[-1]
+    only = target() if "-t" in argv else None
+    raw = argv[argv.index("-t") + 1] if "-t" in argv else ""
+    if "-t" in argv and not only and not raw.endswith(":"):
+        # real tmux (3.x) took "=old" for "old-cc" after a rename when no ":" follows
+        pre = [n for n in st["sessions"] if n.startswith(raw.lstrip("="))]
+        only = pre[0] if len(pre) == 1 else None
+    if "-t" in argv and not only:
+        rc = 1
     for n, s in st["sessions"].items():
+        if "-t" in argv and n != only:
+            continue
         print(fmt.replace("#{pane_id}", s["pane"]).replace("#{session_name}", n).replace("#{pane_pid}", "0")
                  .replace("#{pane_current_command}", "claude" if claude_pid(s) else "bash")
                  .replace("#{session_attached}", "0").replace("#{pane_current_path}", s["cwd"]))

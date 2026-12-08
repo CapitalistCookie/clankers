@@ -335,11 +335,12 @@ def cmd_remove(args):
     if name not in reg.projects:
         _err(f"no project '{name}' (clanker project ls lists them)")
         return 1
-    live = _session_exists(name)
+    sess = next((n for n in (f"{name}-cc", name) if _session_exists(n)), None)   # its session (name before 12-08)
+    live = bool(sess)
     summary = (f"remove the project '{name}' from clanker — the repo {reg.get_path(name)} stays:\n"
                "  deleted: its registry entry, its per-project settings.json, .claude/clanker.local.md, "
                "its wiki article"
-               + (f"\n  its session '{name}' closes: Claude exits cleanly" if live else ""))
+               + (f"\n  its session '{sess}' closes: Claude exits cleanly" if live else ""))
     if not getattr(args, "yes", False):
         if not _interactive():
             _err(summary + f"\nnot a terminal: confirm with  clanker remove {name} -y")
@@ -350,9 +351,9 @@ def cmd_remove(args):
             return 1
 
     def end_session():
-        if not _session_exists(name):
+        if not sess or not _session_exists(sess):
             return True
-        rc, msg = sf.close(name, yes=True, force=getattr(args, "force", False), progress=_progress)
+        rc, msg = sf.close(sess, yes=True, force=getattr(args, "force", False), progress=_progress)
         (_say if rc == 0 else _err)(msg)
         return rc == 0
 
@@ -552,7 +553,7 @@ def _words(args):
     words = list(getattr(args, 'words', None) or [])
     old = [w for w in words if OLD_AGY_SLOT.match(w)]
     if old:
-        rest = " ".join(w for w in words if w not in old)
+        rest = " ".join(w for w in words if w not in old and w.lower() not in ("agy", "cc"))
         hint = "clanker ls agy" if getattr(args, "command", "") in ("ls", "list") else f"clanker agy {rest}".rstrip()
         _err(f"{old[0]}: agy has no accounts (it runs on its host's own login) — {hint}")
         sys.exit(2)
@@ -603,83 +604,470 @@ def _no_agy_account(slot, rest):
     return 2
 
 
-def _not_on_host(word, h, projs):
-    """Say that project `word` has no directory on host h; when it is a project here
-    with a git remote, the command that clones it there."""
-    import subprocess
-    import remote
-    import session_flow as sf
-    have = ", ".join(sorted(projs)) or "none"
-    msg = f"'{word}' has no directory on {h['name']} (projects there: {have})"
-    local = sf.projects().get(word)
-    if local:
-        p = subprocess.run(["git", "-C", local, "remote", "get-url", "origin"], capture_output=True, text=True)
-        url = p.stdout.strip() if p.returncode == 0 else ""
-        root = h.get("projects_root") or "~/projects"
-        if url:
-            msg += (f"\nit is a project here; to work on it with agy, clone it there:\n"
-                    f"  ssh {remote.target(h)} 'git clone {url} {root}/{word}'")
-    _err(msg)
+# ─── one grammar for both agents (operator 2026-12-08, docs/UNIFIED-SESSIONS.md) ──
+#   clanker open [cc|agy] [<project|session>|-] [<name>] [slot]   go there; start what is missing
+#   clanker new  [cc|agy] [<project>] [<name>] [slot]             another session
+#   clanker cc|agy [open|new] …   is rewritten to that form in main() (_agent_first)
+
+_READS = None
 
 
-def _agy_place(rest, reads, verb):
-    """(host read, project, label words, rc) for `clanker agy` / `clanker new agy`.
-    The host: the one agy host, or the one that has the project named (else the one
-    you are in). The project: the first word when it names one of the host's projects
-    (case aside); else the project of the current directory when the host has it;
-    `agy` with no word and no project here picks on a terminal. No place: (None, None,
-    None, rc) after saying why — rc 2 when none is named, 1 when nothing fits."""
+def _agent_first(argv):
+    """`clanker cc|agy [open|new] …` → `clanker open|new cc|agy …`: the agent-first
+    spelling is a rewrite, not a second grammar (D1). `clanker agy -h` stays its help."""
+    if not argv or argv[0].lower() not in AGENT_WORDS or argv[1:2] in (["-h"], ["--help"]):
+        return argv
+    rest, verb = argv[1:], "open"
+    if rest and rest[0].lower() in ("open", "new"):
+        verb, rest = rest[0].lower(), rest[1:]
+    return [verb, argv[0].lower()] + rest
+
+
+def _reads():
+    """Every agy host, read once per command (one ssh call each, in parallel)."""
+    global _READS
     import agy
-    import session_flow as sf
-    ok = [r for r in reads if not r["error"]]
-    if not ok:
-        for r in reads:
-            _err(f"{r['host']['name']} cannot be reached: {r['error']}")
-        return None, None, None, 1
-    here, _root = sf.project_of(os.getcwd())
+    if _READS is None:
+        _READS = agy.read_all() if agy.hosts() else []
+    return _READS
 
-    def has(r, n):
-        return bool(n) and n.lower() in {k.lower() for k in agy.projects(r["host"], r)}
-    cands = ok
-    if len(ok) > 1:
-        cands = [r for r in ok if has(r, rest[0] if rest else None)] or [r for r in ok if has(r, here)] or ok
-        if len(cands) > 1:
-            names = [r["host"]["name"] for r in cands]
-            got = _pick(names, "which Antigravity host?") if _interactive() else None
-            if not got:
-                _err(f"more than one Antigravity host fits ({', '.join(names)}): name a session there "
-                     "(clanker ls agy) or run this on a terminal")
-                return None, None, None, 2
-            cands = [r for r in cands if r["host"]["name"] == got]
-    rd = cands[0]
-    h, projs = rd["host"], agy.projects(rd["host"], rd)
-    low = {n.lower(): n for n in projs}
-    if rest and (rest[0] in projs or rest[0].lower() in low):
-        return rd, (rest[0] if rest[0] in projs else low[rest[0].lower()]), rest[1:], 0
-    if rest and rest[0] in sf.projects() and (verb == "agy" or here not in projs):
-        _not_on_host(rest[0], h, projs)
-        return None, None, None, 1
-    if rest and verb == "agy":
-        # `clanker agy <word>`: the word is a project (a session's name is handled before)
-        got = _resolve_name(rest[:1], sorted(projs), what="project",
-                            hint=f"projects on {h['name']}: {', '.join(sorted(projs)) or 'none'}")
-        return (rd, got, rest[1:], 0) if got else (None, None, None, 1)
+
+def _agy_rows():
+    import agy
+    return agy.rows(reads=_reads())[0] if _reads() else []
+
+
+def _host_projects():
+    """{project: host read} of the projects on the reachable agy hosts."""
+    import agy
+    out = {}
+    for r in _reads():
+        if not r["error"]:
+            for n in agy.projects(r["host"], r):
+                out.setdefault(n, r)
+    return out
+
+
+def _case(word, names):
+    """`word` as one of `names`: exact, else case aside; None when neither."""
+    if not word:
+        return None
+    if word in names:
+        return word
+    return {n.lower(): n for n in names}.get(word.lower())
+
+
+def _say_down():
+    for r in _reads():
+        if r["error"]:
+            _err(f"{r['host']['name']} cannot be reached: {r['error']}")
+
+
+def cmd_open(args):
+    """`clanker open [cc|agy] [<project|session>|-] [<name>] [<slot>]` — go there
+    (`work` and `clanker cc|agy …` are the same command). A session: attach; a kept
+    shell gets its agent started (Claude on the account named or picked); a slot
+    moves a running Claude, after a question (-y in a script). A project: the
+    agent's session of it, started when none runs. A project and a name: that
+    session, started when missing. A session of the other agent than the one named:
+    move the work (docs/UNIFIED-SESSIONS.md). `-`: the session you came from. No
+    name: a picker on a terminal."""
+    import session_flow as sf
+    from newsession import _session_exists
+    slot, rest = _words(args)
+    agent, rest = _take_agent(rest)
+    if agent == "agy" and slot:
+        return _no_agy_account(slot, rest)
+    projs = sf.projects()
+    if rest == ["-"]:
+        name = _history().get("prev")
+        if name and not _session_exists(name):
+            name = sf.renames().get(name, name)
+        if not name or not _session_exists(name):
+            _err("no previous session to go back to" + (f" ('{name}' is gone)" if name else ""))
+            return 1
+        return _open_local(args, name, slot, projs)
+    if not rest:
+        return _open_unnamed(args, agent, slot, projs)
+    if len(rest) >= 2:
+        # a project, then a name: that session of the project
+        p = _case(rest[0], projs)
+        if not p and agent != "cc" and _reads():
+            p = _case(rest[0], _host_projects())
+        if p:
+            return _open_named(args, p, rest[1:], agent, slot, projs)
+    return _open_target(args, rest, agent, slot, projs)
+
+
+def _open_target(args, rest, agent, slot, projs):
+    """`open [agent] <word…>`: a session (either agent; its base name too:
+    pentest → pentest-agy; an old name after a rename), or a project."""
     import fleet
-    name, how, sugg = fleet.resolve(rest[:1], sorted(projs)) if rest else (None, "", [])
-    near = name or (sugg[0] if len(sugg) == 1 else None)       # `model` → model4301
-    if near and _interactive() and _yes(f"no project '{rest[0]}' on {h['name']} — did you mean {near}?", True):
-        return rd, near, rest[1:], 0
-    if here in projs:
-        return rd, here, list(rest), 0
-    if _interactive() and projs and (not rest or verb == "new agy"):
-        # `clanker new agy pentest` outside a host project: pick it; the words name the session
-        got = _pick(sorted(projs), f"which project on {h['name']}?"
-                    + (f" (the session: {' '.join(rest)})" if rest else ""))
-        return (rd, got, list(rest) if verb == "new agy" else [], 0) if got else (None, None, None, 1)
-    usage = f"clanker {verb} <project>" + (" [name]" if verb == "new agy" else "")
-    tip = f" — did you mean {near}?" if near else ""
-    _err(f"name the project: {usage}{tip} — projects on {h['name']}: " + (", ".join(sorted(projs)) or "none"))
-    return None, None, None, 2
+    import session_flow as sf
+    q = " ".join(rest)
+    ren = sf.renames()
+    local = set(fleet.session_names())
+    if q in ren and q not in local and q not in projs:
+        _say(f"'{q}' is now '{ren[q]}'")
+        rest = [ren[q]]
+    hit, how, _s = fleet.resolve(rest, sorted(local | set(projs)))
+    exact = hit if how in ("exact", "case") else None
+    remote = bool(_reads()) if (agent == "agy" or not exact) else False
+    rrows = {r["name"]: r for r in _agy_rows()} if remote else {}
+    hprojs = _host_projects() if remote else {}
+    sessions = local | set(rrows)
+    bases = {}
+    for n in sessions:
+        b = sf.strip_agent(n)
+        if b != n and b not in sessions:
+            bases.setdefault(b, []).append(n)
+    if exact and not remote:
+        name = exact
+    elif _case(sf.strip_agent(q), bases) and not _case(q, sessions | set(projs) | set(hprojs)):
+        name = _case(sf.strip_agent(q), bases)          # the name without its agent suffix
+        if name != sf.strip_agent(q) and len(bases[name]) == 1:
+            _say(f"→ {bases[name][0]}")
+    else:
+        if remote and not rrows and not hprojs:
+            _say_down()
+        hint = ("clanker ls lists sessions, clanker project ls projects; clanker new <project> starts one"
+                if agent != "agy" else "projects on the agy host: " + (", ".join(sorted(hprojs)) or "none"))
+        name = _resolve_name(rest, sorted(sessions | set(projs) | set(hprojs)),
+                             what="session or project", hint=hint)
+        if not name:
+            return 1
+    if name in projs or name in hprojs:
+        return _open_project(args, name, agent or ("cc" if name in projs else "agy"), slot, projs)
+    if name in bases:
+        hits = sorted(bases[name])
+        if agent and any(sf.agent_of(h) == agent for h in hits):
+            hits = [h for h in hits if sf.agent_of(h) == agent]
+        if len(hits) > 1:
+            if not _interactive():
+                _err(f"'{name}' is {' and '.join(hits)} — name one (or the agent: clanker open cc|agy {name})")
+                return 2
+            name = _pick(hits, f"'{name}' is more than one session — which?")
+            if not name:
+                return 1
+        else:
+            name = hits[0]
+    if name in rrows and name not in local:
+        if agent == "cc":
+            return _move_work(args, name, "agy", "cc", slot, rrows[name])
+        return _open_agy(args, name, slot, row=rrows[name])
+    if agent == "agy":
+        if sf.agent_of(name) == "cc" or _is_claude(name):
+            return _move_work(args, name, "cc", "agy", None, None)
+        _err(f"'{name}' is a shell here, not an agy session (clanker ls agy lists them)")
+        return 1
+    return _open_local(args, name, slot, projs)
+
+
+def _is_claude(name):
+    from newsession import _pane_command
+    return _pane_command(name) == "claude"
+
+
+def _open_unnamed(args, agent, slot, projs):
+    """`open [agent]` with no name: the agent's session of the project you are in;
+    else a picker (terminal) or the last session."""
+    import fleet
+    import session_flow as sf
+    from newsession import read_last
+    here = sf.project_of(os.getcwd(), projs)[0]
+    if agent == "cc" and here:
+        return _open_project(args, here, "cc", slot, projs)
+    if agent == "agy":
+        hp = _host_projects()
+        if here and _case(here, hp):
+            return _open_project(args, _case(here, hp), "agy", None, projs)
+        if not _reads():
+            _err("no Antigravity host configured (registry: hosts: <name>: agent: agy)")
+            return 2
+        if _interactive() and hp:
+            got = _pick(sorted(hp), "which project on the agy host?",
+                        [f"{n:30} {hp[n]['host']['name']}" for n in sorted(hp)])
+            return _open_project(args, got, "agy", None, projs) if got else 1
+        _say_down()
+        _err("name the project: clanker open agy <project> — projects there: " + (", ".join(sorted(hp)) or "none"))
+        return 2
+    if _interactive():
+        rs = [r for r in fleet.collect()[0] if (r["claude"] or r.get("agy")) and (not agent or r.get("agent") == agent)]
+        if not rs:
+            _err("no agent sessions — start one: clanker open <project> [slot]")
+            return 1
+        labels = [f"{r['name'][:30]:30} {(r.get('agent') or '')[:6]:6} {','.join(r['slots']):5} {r['state']:9} "
+                  f"{fleet.ago(r['since_s'])}" for r in rs]
+        name = _pick([r["name"] for r in rs], "open which?", labels)
+        if not name:
+            return 1
+        row = next(r for r in rs if r["name"] == name)
+        if row.get("host"):
+            return _open_agy(args, name, slot, row=row)
+        return _open_local(args, name, slot, projs)
+    name = read_last()
+    if name and name not in fleet.session_names():
+        name = sf.renames().get(name, name)
+    if not name or name not in fleet.session_names():
+        _err("no session to open — name one: clanker open <project|session> [slot]")
+        return 1
+    return _open_local(args, name, slot, projs)
+
+
+def _open_project(args, p, agent, slot, projs):
+    """The agent's session of project `p`: <p>-<agent>, else the project's only
+    session of that agent, else a choice (terminal; a script: the one used last);
+    none runs: it starts (D2). A project only on the other machine: clone offered."""
+    import session_flow as sf
+    if getattr(args, "print_path", False):
+        if p in projs:
+            print(projs[p])
+            return 0
+        _err(f"'{p}' is not a project here")
+        return 1
+    if agent == "cc":
+        if p not in projs:
+            if not _clone_here(p):
+                return 1
+            projs = sf.projects()
+        got = _cc_session_of(p)
+        if got is False:
+            return 1
+        if got:
+            return _open_local(args, got, slot, projs)
+        return _start_cc(args, p, projs[p], [], slot)
+    return _open_agy_project(args, p, projs)
+
+
+def _cc_session_of(p):
+    """Project p's Claude Code session here: p-cc, else the session named p (its name
+    before 2026-12-08), else its only Claude session; several: a choice. None: none
+    (start one); False: cancelled."""
+    import fleet
+    import session_flow as sf
+    from newsession import _session_exists
+    for n in (f"{p}-cc", p):
+        if _session_exists(n):
+            return n
+    rs = [r for r in fleet.rows() if r["project"] == p and (r["claude"] or sf.agent_of(r["name"]) == "cc")]
+    if not rs:
+        return None
+    rs.sort(key=lambda r: (not r["attached"], r["since_s"] if r["since_s"] is not None else 1e12))
+    if len(rs) > 1 and _interactive():
+        labels = [f"{r['name'][:30]:30} {','.join(r['slots']):5} {r['state']:9} {fleet.ago(r['since_s'])}" for r in rs]
+        got = _pick([r["name"] for r in rs] + ["(a new session)"],
+                    f"{p} has {len(rs)} Claude Code sessions — which?", labels + ["a new session"])
+        if not got:
+            return False
+        return None if got == "(a new session)" else got
+    if len(rs) > 1:
+        _say(f"{p} has {len(rs)} Claude Code sessions ({', '.join(r['name'] for r in rs)}): opening {rs[0]['name']}")
+    return rs[0]["name"]
+
+
+def _open_named(args, p, label, agent, slot, projs):
+    """`open [agent] <project> <name>`: that session (<name>-<agent>, or its name
+    before 2026-12-08), else started in the project."""
+    import fleet
+    import session_flow as sf
+    from newsession import _slug
+    want = _slug(" ".join(label))
+    if sf.agent_of(want):
+        if agent and agent != sf.agent_of(want):
+            _err(f"'{want}' is a {sf.agent_of(want)} session's name; a {agent} session is named "
+                 f"{sf.strip_agent(want)}-{agent}")
+            return 2
+        agent = sf.agent_of(want)
+    base = sf.strip_agent(want)
+    if agent in (None, "cc"):
+        local = set(fleet.session_names())
+        for n in (f"{base}-cc", want):
+            if n in local and (n != want or sf.agent_of(n) == "cc" or _is_claude(n)):
+                return _open_local(args, n, slot, projs)
+    if agent in (None, "agy") and _reads():
+        rrows = {r["name"]: r for r in _agy_rows()}
+        for n in (f"{base}-agy", want):
+            if n in rrows:
+                if slot:
+                    return _no_agy_account(slot, [n])
+                return _open_agy(args, n, None, row=rrows[n])
+    agent = agent or ("cc" if p in projs else "agy")
+    if agent == "cc":
+        if p not in projs:
+            if not _clone_here(p):
+                return 1
+            projs = sf.projects()
+        return _start_cc(args, p, projs[p], [base], slot)
+    if slot:
+        return _no_agy_account(slot, [p, base])
+    rd = _agy_host_of(p, projs)
+    if not rd:
+        return 1
+    return _start_agy(args, rd["host"], p, [base])
+
+
+def _start_cc(args, p, place, label, slot, usage=None):
+    """A new Claude Code session of project p at `place`, named from `label` or the
+    project (…-cc), on the account named or picked; kept across reboots."""
+    import session_flow as sf
+    from newsession import spawn
+    try:
+        name = sf.session_name(p, label, "cc")
+    except ValueError as e:
+        _err(str(e))
+        return 2
+    shell = bool(getattr(args, "shell", False))
+    acct = None
+    if not shell:
+        acct, rc = _need_account(slot, f"session '{name}' in {p}", usage or f"clanker open {p} <slot>")
+        if rc:
+            return rc
+    sess, msg = spawn(name=name, cwd=place, shell=shell, account=acct, resume=args.resume)
+    (_say if sess else _err)(msg)
+    if not sess:
+        return 1
+    if not getattr(args, "no_boot", False):
+        sf.keep(sess, place, say=_say)
+    return _finish(args, {"session": sess, "action": "started", "project": p, "path": place,
+                          "account": acct, "agent": "cc"})
+
+
+def _open_local(args, name, slot, projs):
+    """A session here: attach; Claude starts in a kept shell (which gets its -cc
+    name first, when it is a boot-map session); a slot moves a running Claude after
+    a question."""
+    import fleet
+    import session_flow as sf
+    from newsession import pane_info, spawn, SHELLS, _pane_command
+    from tmux_manager import startup_entries
+    path = projs.get(name)
+    if getattr(args, "print_path", False):
+        if not path:
+            _err(f"'{name}' is not a project")
+            return 1
+        print(path)
+        return 0
+    data = {"session": name, "project": None, "action": "attached", "agent": "cc"}
+    cmd = _pane_command(name)
+    if cmd == "claude":
+        if slot:
+            rc = _move_account(args, name, slot)
+            if rc is None:
+                pass                                      # not moved: attach
+            elif rc:
+                return rc
+            else:
+                data.update(action="switched", account=slot)
+    elif cmd in SHELLS and not args.shell:
+        pane = pane_info(name) or {}
+        boot = startup_entries()
+        place = path or boot.get(name) or projs.get(sf.strip_agent(name)) or pane.get("path") or ""
+        proj, _root = sf.project_of(place, projs)
+        if not proj:
+            note = (f"'{name}' is a shell in {place or '?'}, outside every project: Claude starts only "
+                    "in a project (clanker open <project>)")
+            if slot:
+                _err(note)
+                return 1
+            _say(note)
+        else:
+            acct, rc = _need_account(slot, f"session '{name}'", f"clanker open {name} <slot>")
+            if rc:
+                return rc
+            if not sf.agent_of(name) and name in boot:
+                # a kept session named before 2026-12-08: Claude Code starts in it, so it
+                # gets its agent's name first (in place: nothing in it is touched)
+                new = sf.unique_name(name, "cc", set(fleet.session_names()))
+                ok, msg = sf.rename_local(name, new)
+                (_say if ok else _err)(msg)
+                if ok:
+                    name = data["session"] = new
+            sess, msg = spawn(name=name, cwd=place, account=acct, resume=args.resume,
+                              start_claude_in_shell=True)
+            (_say if sess else _err)(msg)
+            if not sess:
+                return 1
+            if not getattr(args, "no_boot", False):
+                sf.keep(name, place, say=_say)
+            data.update(action="started", project=proj, path=place, account=acct)
+    elif slot and not args.shell:
+        _err(f"'{name}' runs {cmd or 'nothing'}, not Claude — nothing to move")
+        return 1
+    if args.detach and cmd == "claude" and not slot:
+        _say(f"session '{name}' already exists — attach with: clanker open {name}")
+    return _finish(args, data)
+
+
+def _move_account(args, name, slot):
+    """D3: a slot on a running Claude moves it there, after a y/n on a terminal (a
+    script: -y). Returns 0 moved, None not moved (attach anyway), else the exit code."""
+    import fleet
+    row = next((r for r in fleet.rows() if r["name"] == name), None)
+    cur = [s for s in (row["slots"] if row else []) if s]
+    if cur == [slot]:
+        _say(f"'{name}' runs on {slot} already")
+        return None
+    now = ",".join(cur) or "another account"
+    if not getattr(args, "yes", False):
+        if not _interactive():
+            _err(f"'{name}' runs on {now}: moving it to {slot} needs -y in a script "
+                 f"(clanker open {name} {slot} -y)")
+            return 2
+        if not _yes(f"'{name}' runs on {now} — move it to {slot}? (Claude restarts there with this "
+                    "conversation)", False):
+            _say(f"not moved: '{name}' stays on {now}")
+            return None
+    from session_switch import switch
+    ok, msg = switch(name, slot, progress=_progress, force=args.force)
+    (_say if ok else _err)(msg)
+    return 0 if ok else 1
+
+
+def _open_agy_project(args, p, projs):
+    """Project p's agy session on its host: p-agy, else its only one, else a choice
+    (terminal; a script: the one used last); none: a new one."""
+    import agy
+    rd = _agy_host_of(p, projs)
+    if not rd:
+        return 1
+    h = rd["host"]
+    mine = agy.project_sessions(_agy_rows(), h["name"], p)
+    pick = next((r for r in mine if r["name"] == f"{p}-agy"), None)
+    if not pick and mine:
+        if len(mine) > 1 and _interactive():
+            from fleet import ago
+            labels = [f"{r['name'][:30]:30} {r['state']:9} {ago(r['since_s'])}" for r in mine]
+            got = _pick([r["name"] for r in mine] + ["(a new session)"],
+                        f"{p} has {len(mine)} agy sessions on {h['name']} — which?", labels + ["a new session"])
+            if not got:
+                return 1
+            if got == "(a new session)":
+                return _start_agy(args, h, p, [])
+            pick = next(r for r in mine if r["name"] == got)
+        else:
+            pick = mine[0]                    # the one a person was in last
+            if len(mine) > 1:
+                _say(f"{p} has {len(mine)} agy sessions on {h['name']} "
+                     f"({', '.join(r['name'] for r in mine)}): opening {pick['name']}")
+    if pick:
+        return _open_agy(args, pick["name"], None, row=pick)
+    return _start_agy(args, h, p, [])
+
+
+def _agy_host_of(p, projs):
+    """The read of the agy host that has project p; a project only here: a clone
+    there is offered (D6b). None after saying why."""
+    if not _reads():
+        _err("no Antigravity host configured (registry: hosts: <name>: agent: agy)")
+        return None
+    rd = _host_projects().get(p)
+    if rd:
+        return rd
+    if p in projs:
+        return _clone_there(p, projs[p])
+    _say_down()
+    _err(f"no project '{p}' on the agy host — projects there: " + (", ".join(sorted(_host_projects())) or "none"))
+    return None
 
 
 def _start_agy(args, h, project, label):
@@ -702,106 +1090,416 @@ def _start_agy(args, h, project, label):
     return 0 if ok else 1
 
 
-def _new_agy(args, rest):
-    """`clanker new agy [project] [name...]`: agy in a new tmux session on the
-    project's host, in the project's directory there (lib/agy.py)."""
+# ─── crosswork: a project on both machines, work moved between agents (D6) ──
+
+def _origin(h, path):
+    """The `origin` URL of the checkout at `path` — here (h None) or on host h."""
+    import subprocess
+    import remote
+    try:
+        if h is None:
+            p = subprocess.run(["git", "-C", path, "remote", "get-url", "origin"], capture_output=True, text=True)
+        else:
+            p = remote.run(h, f"git -C {remote.q(path)} remote get-url origin", retry_down=True)
+    except remote.RemoteError as e:
+        _err(str(e))
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def _clone_here(p):
+    """Project p is only on an agy host: offer (terminal) to clone it here through its
+    origin and register it (clanker adopt). True when it is a project here now."""
     import agy
-    if not agy.hosts():
-        _err("no Antigravity host configured (registry: hosts: <name>: agent: agy)")
-        return 2
-    rd, project, label, rc = _agy_place(rest, agy.read_all(), "new agy")
-    if not project:
-        return rc
-    return _start_agy(args, rd["host"], project, label)
-
-
-def cmd_agy(args):
-    """`clanker agy [<project|session>] [name...]` — go to a project with the
-    Antigravity CLI on its host: its agy session there (attach; agy starts again in a
-    kept shell), else a new one. A name: that session of the project, started if
-    missing. A session's own name opens it. The same form as `clanker cc <project> a3`;
-    agy has no account to name (owner 2026-11-29)."""
-    import agy
-    slot, rest = _words(args)
-    agent, rest = _take_agent(rest)
-    if agent == "cc":
-        _err("two agents named: agy and cc — name one")
-        return 2
-    if _no_agy_account(slot, rest):
-        return 2
-    # the agent first, then the verb (the operator typed `clanker agy new model4301 pentest`)
-    if rest and rest[0].lower() == "new":
-        return _new_agy(args, rest[1:])
-    if rest and rest[0].lower() == "open":
-        rest = rest[1:]
-    if not agy.hosts():
-        _err("no Antigravity host configured (registry: hosts: <name>: agent: agy)")
-        return 2
-    reads = agy.read_all()
-    rs, _down = agy.rows(reads=reads)
-    if len(rest) == 1:
-        # a session's own name (exact, case aside) opens that session
-        hit = next((r for r in rs if r["name"] == rest[0]), None) or \
-            next((r for r in rs if r["name"].lower() == rest[0].lower()), None)
-        if hit:
-            return _open_agy(args, hit["name"], None, row=hit)
-    rd, project, label, rc = _agy_place(rest, reads, "agy")
-    if not project:
-        return rc
-    h = rd["host"]
-    mine = agy.project_sessions(rs, h["name"], project)
-    if label:
-        # the session named so — or review-2 …, the name it got when "review" was taken
-        import re
-        want = agy._slug(" ".join(label))
-        mine = [r for r in mine if re.fullmatch(re.escape(want) + r"(-[0-9]+)?", r["name"])]
-    if not mine:
-        return _start_agy(args, h, project, label)
-    if len(mine) > 1 and _interactive():
-        from fleet import ago
-        labels = [f"{r['name'][:30]:30} {r['state']:9} {ago(r['since_s'])}" for r in mine]
-        name = _pick([r["name"] for r in mine] + ["(a new session)"],
-                     f"{project} has {len(mine)} agy sessions on {h['name']} — which?", labels + ["a new session"])
-        if not name:
-            return 1
-        if name == "(a new session)":
-            return _start_agy(args, h, project, label)
-        row = next(r for r in mine if r["name"] == name)
-    else:
-        row = mine[0]                     # the one a person was in last
-        if len(mine) > 1:
-            _say(f"{project} has {len(mine)} agy sessions on {h['name']} "
-                 f"({', '.join(r['name'] for r in mine)}): opening {row['name']}")
-    return _open_agy(args, row["name"], None, row=row)
-
-
-def cmd_cc(args):
-    """`clanker cc [<project|session>] [a3] [name...]` — go to a project with Claude
-    Code on this box: its session (attach; Claude starts on the account named or picked
-    in a kept shell; a slot moves a running Claude), else a new one — `clanker open`.
-    A name after the project: that session, started if missing — `clanker new`.
-    The same form as `clanker agy <project>`."""
     import session_flow as sf
+    rd = _host_projects().get(p)
+    if not rd:
+        _err(f"no project '{p}' here or on the agy host")
+        return False
+    h = rd["host"]
+    url = _origin(h, agy.projects(h, rd)[p])
+    if not url:
+        _err(f"'{p}' is only on {h['name']} and has no git remote (origin) to clone it from: "
+             f"add one there and push, then: clanker adopt <url>")
+        return False
+    if not _interactive():
+        _err(f"'{p}' is only on {h['name']}: to work on it here, clone it: clanker adopt {url}")
+        return False
+    if not _yes(f"'{p}' is only on {h['name']} — clone it here from {url} and register it?", True):
+        return False
+    from adopt import adopt
+    adopt(url)
+    if p in sf.projects():
+        return True
+    _err(f"'{p}' is not a project here after the clone (see above)")
+    return False
+
+
+def _clone_there(p, path):
+    """Project p is only here: offer (terminal) to clone it on the agy host through
+    its origin. The host's read when it is there now, else None."""
+    global _READS
+    import remote
+    ok = [r for r in _reads() if not r["error"]]
+    if not ok:
+        _say_down()
+        return None
+    if len(ok) > 1 and _interactive():
+        got = _pick([r["host"]["name"] for r in ok], f"clone '{p}' on which agy host?")
+        ok = [r for r in ok if r["host"]["name"] == got] if got else []
+        if not ok:
+            return None
+    h = ok[0]["host"]
+    url = _origin(None, path)
+    root = h.get("projects_root") or "~/projects"
+    if not url:
+        _err(f"'{p}' has no directory on {h['name']} and no git remote (origin) to clone it from: "
+             f"add one and push, then run this again")
+        return None
+    import agy
+    cmd = f"git clone {remote.q(url)} {agy._root_word(root)}/{remote.q(p)}"
+    if not _interactive():
+        _err(f"'{p}' has no directory on {h['name']}; to work on it with agy, clone it there:\n"
+             f"  ssh {remote.target(h)} 'git clone {url} {root}/{p}'")
+        return None
+    if not _yes(f"'{p}' is not on {h['name']} — clone it there from {url}?", True):
+        return None
+    _progress(f"cloning {p} on {h['name']}…")
+    try:
+        r = remote.run(h, cmd, timeout=600, retry_down=True)
+    except remote.RemoteError as e:
+        _err(str(e))
+        return None
+    if r.returncode != 0:
+        _err(f"git clone on {h['name']} failed: {(r.stderr or r.stdout).strip()[-400:]}")
+        return None
+    _READS = None                                  # read the host again: the project is there now
+    rd = _host_projects().get(p)
+    if not rd:
+        _err(f"cloned, but '{p}' is not among {h['name']}'s projects (its projects_root: {root})")
+    return rd
+
+
+def _create_there(h, word):
+    """D4: a new project on agy host h: <projects_root>/<word>, git init. True if made."""
+    global _READS
+    import agy
+    import remote
+    root = h.get("projects_root") or "~/projects"
+    d = f"{agy._root_word(root)}/{remote.q(word)}"
+    try:
+        r = remote.run(h, f"[ -e {d} ] && {{ echo exists; exit 3; }}; mkdir -p {d} && git -C {d} init -q && echo made",
+                       retry_down=True)
+    except remote.RemoteError as e:
+        _err(str(e))
+        return False
+    if r.returncode != 0:
+        _err(f"'{word}' was not created on {h['name']}: " + ("it exists" if r.returncode == 3
+                                                               else (r.stderr or r.stdout).strip()[-300:]))
+        return False
+    _say(f"created project '{word}' on {h['name']} ({root}/{word}, git)")
+    _READS = None
+    return True
+
+
+_GIT_STATE = ('cd {path} || exit 9; b=$(git symbolic-ref --short -q HEAD); d=$(git status --porcelain | wc -l); '
+              'u=$(git rev-parse --abbrev-ref --symbolic-full-name @{{u}} 2>/dev/null); '
+              'a=-; [ -n "$u" ] && a=$(git rev-list --count @{{u}}..HEAD); '
+              'echo "branch=$b dirty=$d upstream=$u ahead=$a"')
+
+
+def _git_state(h, path):
+    """{branch, dirty, upstream, ahead} of the checkout at `path` (here, or on host h),
+    or {error}."""
+    import subprocess
+    import remote
+    script = _GIT_STATE.format(path=remote.q(path))
+    try:
+        p = (subprocess.run(["bash", "-c", script], capture_output=True, text=True) if h is None
+             else remote.run(h, script, retry_down=True))
+    except remote.RemoteError as e:
+        return {"error": str(e)}
+    if p.returncode != 0 or "branch=" not in p.stdout:
+        return {"error": (p.stderr or p.stdout).strip()[-300:] or f"no checkout at {path}"}
+    kv = dict(w.split("=", 1) for w in p.stdout.split() if "=" in w)
+    return {"branch": kv.get("branch", ""), "dirty": int(kv.get("dirty", "0") or 0),
+            "upstream": kv.get("upstream", ""), "ahead": kv.get("ahead", "-")}
+
+
+def _git_pull(h, path):
+    import subprocess
+    import remote
+    script = f"git -C {remote.q(path)} pull --ff-only -q"
+    try:
+        p = (subprocess.run(["bash", "-c", script], capture_output=True, text=True) if h is None
+             else remote.run(h, script, timeout=300, retry_down=True))
+    except remote.RemoteError as e:
+        return str(e)
+    return None if p.returncode == 0 else (p.stderr or p.stdout).strip()[-300:]
+
+
+def _move_work(args, src, src_agent, dst_agent, slot, row):
+    """D6c: `open <agent> <a session of the other agent>` — move the work. The source
+    checkout must be clean and pushed (clanker never commits for you); the
+    destination has the project (clone offered) and a clean checkout; after a y/n
+    the source closes (its conversation stays on disk), the destination pulls
+    (--ff-only), and the destination agent's session of the project opens. Only
+    files move: two agents cannot share a conversation."""
+    import subprocess
+    import agy
+    import fleet
+    import remote
+    import session_flow as sf
+    from newsession import pane_info
+    if src_agent == "agy":
+        p, sh = row.get("project"), remote.hosts()[row["host"]]
+        rd = next((r for r in _reads() if r["host"]["name"] == row["host"]), None)
+        spath = agy.projects(sh, rd).get(p) if p else None
+        where = f"agy on {sh['name']}"
+    else:
+        frow = next((r for r in fleet.rows() if r["name"] == src), {})
+        p, sh = frow.get("project"), None
+        pp = (pane_info(src) or {}).get("path") or ""
+        top = subprocess.run(["git", "-C", pp or ".", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        spath = top.stdout.strip() if top.returncode == 0 else None
+        where = "Claude Code here"
+    if not p or not spath:
+        _err(f"'{src}' runs in no project checkout: nothing to move")
+        return 1
+    st = _git_state(sh, spath)
+    fix = f"(in {spath}{' on ' + sh['name'] if sh else ''}: git add, commit, push)"
+    if st.get("error"):
+        _err(f"cannot read {p}'s checkout of '{src}': {st['error']}")
+        return 1
+    if st["dirty"] or not st["upstream"] or st["ahead"] not in ("0",):
+        why = (f"{st['dirty']} uncommitted change(s)" if st["dirty"] else
+               "its branch has no upstream" if not st["upstream"] else f"{st['ahead']} commit(s) not pushed")
+        _err(f"'{src}' ({where}): {why} — only pushed work can move {fix}")
+        return 1
+    projs = sf.projects()
+    if dst_agent == "cc":
+        if p not in projs:
+            if not _clone_here(p):
+                return 1
+            projs = sf.projects()
+        dh, dpath, to = None, projs[p], "Claude Code here"
+    else:
+        rd = _agy_host_of(p, projs)
+        if not rd:
+            return 1
+        dh, dpath, to = rd["host"], agy.projects(rd["host"], rd)[p], f"agy on {rd['host']['name']}"
+    dst = _git_state(dh, dpath)
+    if dst.get("error"):
+        _err(f"cannot read {p}'s checkout for {to}: {dst['error']}")
+        return 1
+    if dst["dirty"]:
+        _err(f"{p}'s checkout for {to} has {dst['dirty']} uncommitted change(s) ({dpath}): commit or stash them first")
+        return 1
+    if dst["branch"] != st["branch"]:
+        _err(f"the work is on branch '{st['branch']}', {p} for {to} is on '{dst['branch']}': "
+             f"git -C {dpath} switch {st['branch']}, then run this again")
+        return 1
+    if dst_agent == "cc" and not slot and not args.shell and not any(_is_claude(n) for n in (f"{p}-cc", p)):
+        # Claude Code will start: its account is settled BEFORE the source closes
+        slot, rc = _need_account(None, f"{p} with Claude Code", f"clanker open cc {src} <slot>")
+        if rc:
+            return rc
+    if not getattr(args, "yes", False):
+        if not _interactive():
+            _err(f"'{src}' is a {src_agent} session: moving its work to {to} needs a terminal or -y "
+                 f"(clanker open {dst_agent} {src} -y)")
+            return 2
+        if not _yes(f"move the work of '{src}' ({where}, {p}) to {to}? '{src}' closes (its conversation "
+                    f"stays on disk), {p} is pulled there (git pull --ff-only), then {p}'s {dst_agent} "
+                    "session opens", False):
+            return 1
+    close = agy.close if src_agent == "agy" else sf.close
+    rc, msg = close(src, yes=True, force=getattr(args, "force", False), progress=_progress)
+    (_say if rc == 0 else _err)(msg)
+    if rc:
+        return rc
+    err = _git_pull(dh, dpath)
+    if err:
+        _err(f"git pull --ff-only in {dpath} failed: {err}")
+        return 1
+    _say(f"moved: {p} is now worked on with {to}")
+    return _open_project(args, p, dst_agent, slot, sf.projects())
+
+
+def cmd_new(args):
+    """`clanker new [cc|agy] [<slot>] [project] [name...]` — another session in a
+    project: the one named, else the project of the current directory (a git
+    worktree of it stays a worktree). A word that names no project: on a terminal,
+    one question — a session with that name in this project, or a new project (D4);
+    a script never creates one. Opened right away; kept until `clanker close`."""
+    import session_flow as sf
+    from newsession import spawn, _session_exists, _slug
     slot, rest = _words(args)
     agent, rest = _take_agent(rest)
-    if agent == "agy":
-        _err("two agents named: cc and agy — name one")
-        return 2
-    if rest and rest[0].lower() == "new":                # `clanker cc new <project> a3 [name]`
-        args.words = rest[1:] + ([slot] if slot else [])
-        return cmd_new(args)
-    if rest and rest[0].lower() == "open":
-        rest = rest[1:]
+    if agent == "agy" and slot:
+        return _no_agy_account(slot, rest)
+    if args.shell:
+        if agent == "agy":
+            _err("--shell: plain shells on a remote host are not clanker sessions")
+            return 2
+        # a plain shell needs no project and no account (and is no agent session: no suffix)
+        name = " ".join(rest) if rest else None
+        if name and _session_exists(_slug(name)):
+            _say(f"session '{_slug(name)}' exists — opening it")
+            return _finish(args, {"session": _slug(name), "action": "exists", "shell": True})
+        sess, msg = spawn(name=name, shell=True)
+        (_say if sess else _err)(msg)
+        if not sess:
+            return 1
+        sf.keep(sess, os.getcwd(), say=_say)
+        return _finish(args, {"session": sess, "action": "started", "shell": True, "path": os.getcwd()})
     projs = sf.projects()
-    low = {n.lower(): n for n in projs}
+    first = rest[0] if rest else None
+    p = _case(first, projs)
+    if p and agent != "agy":
+        here, root = sf.project_of(os.getcwd(), projs)     # named from inside it: a worktree stays one
+        place = sf.place_here(os.getcwd(), root, projs) if here == p else projs[p]
+        return _new_in(args, "cc", p, place, rest[1:], slot)
+    hp = _host_projects() if first and (agent == "agy" or (agent is None and not p)) and _reads() else {}
+    ph = _case(first, hp)
+    if ph and agent != "cc":
+        return _new_in(args, "agy", ph, None, rest[1:], slot)
+    if ph:                                   # cc, a project only on the agy host
+        if not _clone_here(ph):
+            return 1
+        projs = sf.projects()
+        return _new_in(args, "cc", ph, projs[ph], rest[1:], slot)
+    if p:                                    # agy, a project only here
+        return _new_in(args, "agy", p, None, rest[1:], slot) if _agy_host_of(p, projs) else 1
+    agent = agent or "cc"
+    if agent == "agy" and not _reads():
+        _err("no Antigravity host configured (registry: hosts: <name>: agent: agy)")
+        return 2
+    if agent == "agy" and not [r for r in _reads() if not r["error"]]:
+        _say_down()                          # no host answered: nothing to name or create
+        return 1
+    here, root = sf.project_of(os.getcwd(), projs)
+    if agent == "agy":
+        hp = hp or _host_projects()
+        here = _case(here, hp) if here else None
+    place = sf.place_here(os.getcwd(), root, projs) if (here and agent == "cc") else None
     if not rest:
-        here, _root = sf.project_of(os.getcwd(), projs)
-        rest = [here] if here else []            # none: open's picker (terminal) or last session
-    args.agent = "cc"
-    args.words = rest + ([slot] if slot else [])
-    if len(rest) >= 2 and (rest[0] in projs or rest[0].lower() in low):
-        return cmd_new(args)
-    return cmd_open(args)
+        if here:
+            return _new_in(args, agent, here, place, [], slot)
+        return _new_no_project(args, agent, slot, projs, hp)
+    return _new_unknown_word(args, agent, rest, here, place, slot, projs, hp)
+
+
+def _new_no_project(args, agent, slot, projs, hp):
+    """`new [agent]` outside every project: a picker on a terminal, else exit 2."""
+    names = sorted(projs if agent == "cc" else hp)
+    if _interactive() and names:
+        _say("here is not inside a project" + ("" if agent == "cc" else " on the agy host") + ".")
+        got = _pick(names, "start the session in which project?")
+        if not got:
+            return 1
+        return _new_in(args, agent, got, projs.get(got) if agent == "cc" else None, [], slot)
+    _err(f"here is not inside a project — name one: clanker new {agent} <project> [name]"
+         + (" <slot>" if agent == "cc" else "")
+         + "\n(clanker project ls lists them; clanker new on a terminal offers to create one)")
+    return 2
+
+
+def _new_unknown_word(args, agent, rest, here, place, slot, projs, hp):
+    """D4: `new [agent] <word> …` where the word names no project. On a terminal: a
+    close match first, then one question — a session with that name in the project
+    you are in, or a new project on the agent's machine. A script: exit 2."""
+    import fleet
+    import session_flow as sf
+    from newsession import _slug
+    word = rest[0]
+    side = projs if agent == "cc" else hp
+    machine = "here" if agent == "cc" else (next(iter(hp.values()))["host"]["name"] if hp else "the agy host")
+    nm, _how, sugg = fleet.resolve([word], sorted(side))
+    sugg = [nm] if nm else sugg
+    label = " ".join(rest)
+    try:
+        sess_here = sf.session_name(here or "x", rest, agent)
+        sess_new = sf.session_name(word, [], agent, taken=set())
+    except ValueError as e:
+        _err(str(e))
+        return 2
+    if not _interactive():
+        lines = [f"no project '{word}'" + (f" — did you mean: {', '.join(sugg)}?" if sugg else "")]
+        if here:
+            lines.append(f"  a session '{sess_here}' in {here}:  clanker new {agent} {here} {label}")
+        lines.append(f"  a new project '{word}' ({machine}): run clanker new {agent} {word} on a terminal"
+                     + (f", or clanker project create {word}" if agent == "cc" else ""))
+        if agent == "agy":
+            lines.append(f"  projects on {machine}: " + (", ".join(sorted(hp)) or "none"))
+        _err("\n".join(lines) + "\n(a script never creates a project)")
+        return 2
+    if sugg:
+        got = (sugg[0] if _yes(f"no project '{word}' — did you mean {sugg[0]}?", True) else None) \
+            if len(sugg) == 1 else _pick(sugg, f"no project '{word}' — which one? (Enter: none of these)")
+        if got:
+            return _new_in(args, agent, got, projs.get(got) if agent == "cc" else None, rest[1:], slot)
+    create = (f"a new project '{_slug(word)}' {'here' if agent == 'cc' else 'on ' + machine}, "
+              f"with a session '{sess_new}'")
+    if here:
+        got = _pick(["here", "create"], f"no project '{word}' — start what?",
+                    [f"a session '{sess_here}' in {here} (the project you are in)", create])
+    else:
+        got = "create" if _yes(f"no project '{word}' — create {create}?", False) else None
+    if got == "here":
+        return _new_in(args, agent, here, place, rest, slot)
+    if got != "create":
+        return 1
+    word = _slug(word)
+    if agent == "cc":
+        from adopt import adopt
+        adopt(word, new=True)          # its doctor fails until the repo has a remote: fine here
+        projs = sf.projects()
+        if word not in projs:
+            _err(f"the project '{word}' was not created (see above)")
+            return 1
+        return _new_in(args, "cc", word, projs[word], rest[1:], slot)
+    h = next(iter(hp.values()))["host"] if hp else None
+    if not h:
+        _say_down()
+        return 1
+    if not _create_there(h, word):
+        return 1
+    return _start_agy(args, h, word, rest[1:])
+
+
+def _new_in(args, agent, p, place, label, slot):
+    """Another session of project p for `agent` (cc at `place`); a name that exists
+    is opened (also its name before 2026-12-08)."""
+    import session_flow as sf
+    from newsession import _session_exists, _pane_command, _slug
+    if agent == "agy":
+        if slot:
+            return _no_agy_account(slot, [p] + list(label))
+        projs = sf.projects()
+        rd = _agy_host_of(p, projs)
+        if not rd:
+            return 1
+        if label:
+            want = _slug(" ".join(label))
+            rrows = {r["name"]: r for r in _agy_rows()}
+            for n in (sf.with_agent(want, "agy")[0], want):
+                if n and n in rrows:
+                    _say(f"session '{n}' exists — opening it")
+                    return _open_agy(args, n, None, row=rrows[n])
+        return _start_agy(args, rd["host"], p, label)
+    try:
+        name = sf.session_name(p, label, "cc")
+    except ValueError as e:
+        _err(str(e))
+        return 2
+    legacy = _slug(" ".join(label)) if label else None
+    for n in (name, legacy):
+        if n and _session_exists(n) and (n == name or _pane_command(n) == "claude"):
+            _say(f"session '{n}' exists — opening it"
+                 + (f" (to move it to {slot}: clanker open {n} {slot})" if slot and _pane_command(n) == "claude" else ""))
+            return _finish(args, {"session": n, "action": "exists", "project": p, "agent": "cc"})
+    return _start_cc(args, p, place, label, slot, usage="clanker new <slot> [project] [name]")
 
 
 # Output (clig.dev): results — a session name, JSON, a table — go to stdout; messages
@@ -937,210 +1635,6 @@ def _finish(args, data):
     return 0 if args.detach or getattr(args, "json", False) else _attach(data["session"])
 
 
-def cmd_new(args):
-    """`clanker new [<slot>] [project] [name...]` — a new Claude session in a
-    project: the one named, else the project of the current directory (a git
-    worktree of it stays a worktree). Every Claude session belongs to a project
-    (lib/session_flow.py); outside one, a terminal offers to create it. Opened
-    right away; kept across reboots until `clanker close`."""
-    import session_flow as sf
-    from newsession import spawn, _session_exists, _slug, _pane_command
-    slot, rest = _words(args)
-    agent, rest = _take_agent(rest)
-    if agent == "agy":
-        return _no_agy_account(slot, rest) or _new_agy(args, rest)
-    if args.shell:
-        # a plain shell needs no project and no account
-        name = " ".join(rest) if rest else None
-        if name and _session_exists(_slug(name)):
-            _say(f"session '{_slug(name)}' exists — opening it")
-            return _finish(args, {"session": _slug(name), "action": "exists", "shell": True})
-        sess, msg = spawn(name=name, shell=True)
-        (_say if sess else _err)(msg)
-        if not sess:
-            return 1
-        sf.keep(sess, os.getcwd(), say=_say)
-        return _finish(args, {"session": sess, "action": "started", "shell": True, "path": os.getcwd()})
-    projs = sf.projects()
-    where = sf.resolve_new(rest, os.getcwd(), projs)
-    if where.get("error"):
-        where = _new_project_or_say(where, rest, projs)
-        if not where:
-            return 1 if rest else 2
-    name = sf.session_name(where["project"], where["label"])
-    if _session_exists(name):
-        _say(f"session '{name}' exists — opening it"
-             + (f" (to move it to {slot}: clanker open {name} {slot})"
-                if slot and _pane_command(name) == "claude" else ""))
-        return _finish(args, {"session": name, "action": "exists", "project": where["project"]})
-    acct, rc = _need_account(slot, f"session '{name}' in {where['project']}",
-                             "clanker new <slot> [project] [name]")
-    if rc:
-        return rc
-    sess, msg = spawn(name=name, cwd=where["place"], account=acct, resume=args.resume)
-    (_say if sess else _err)(msg)
-    if not sess:
-        return 1
-    sf.keep(sess, where["place"], say=_say)
-    return _finish(args, {"session": sess, "action": "started", "project": where["project"],
-                          "path": where["place"], "account": acct})
-
-
-def _new_project_or_say(where, rest, projs):
-    """`new` outside every project: on a terminal, offer the close match, then to
-    create the project the first word names (clanker create); else say what to run."""
-    import session_flow as sf
-    word, sugg = where["word"], where["suggestions"]
-    if not word:
-        if _interactive():
-            names = sorted(projs)
-            _say("here is not inside a project.")
-            got = _pick(names, "start the session in which project?")
-            if got:
-                return {"project": got, "root": projs[got], "place": projs[got], "label": []}
-            return None
-        _err("here is not inside a project — name one: clanker new <slot> <project> [name]\n"
-             "(clanker project ls lists them; clanker project create <name> makes one)")
-        return None
-    tip = f" — did you mean: {', '.join(sugg)}" if sugg else ""
-    if not _interactive():
-        _err(f"no project '{word}'{tip}\nevery Claude session runs in a project: "
-             f"clanker create {word} makes it (or run clanker new inside one)")
-        return None
-    if sugg:
-        got = (sugg[0] if _yes(f"no project '{word}' — did you mean {sugg[0]}?", True) else None) \
-            if len(sugg) == 1 else _pick(sugg, f"no project '{word}' — which one? (Enter: none of these)")
-        if got:
-            return {"project": got, "root": projs[got], "place": projs[got], "label": rest[1:]}
-    else:
-        _say(f"no project '{word}'")
-    if not _yes(f"create the project '{word}' (~/projects/{word}, git, CLAUDE.md, registry)?", False):
-        return None
-    from adopt import adopt
-    adopt(word, new=True)          # its doctor fails until the repo has a remote: that is fine here
-    projs = sf.projects()
-    if word not in projs:
-        _err(f"the project '{word}' was not created (see above)")
-        return None
-    return {"project": word, "root": projs[word], "place": projs[word], "label": rest[1:]}
-
-
-def cmd_open(args):
-    """`clanker open [<project|session>|-] [<slot>]` — go to it (`work` is the same
-    command). A session: attach; when it is only a shell (after a reboot) Claude
-    starts in it, on the account named or picked; a slot moves a running Claude
-    there. A project with no session: its session starts in the repo. `-`: the
-    session you came from. No name: a picker on a terminal."""
-    import fleet
-    import session_flow as sf
-    from newsession import read_last, pane_info, spawn, SHELLS, _session_exists, _pane_command
-    slot, rest = _words(args)
-    agent, rest = _take_agent(rest)
-    if agent == "agy":                                   # the operator typed `clanker open agy`
-        args.words = rest + ([slot] if slot else [])
-        return cmd_agy(args)
-    if agent == "cc":
-        args.agent = "cc"
-    projs = sf.projects()
-    sessions = fleet.session_names()
-    if rest == ["-"]:
-        name = _history().get("prev")
-        if not name or not _session_exists(name):
-            _err("no previous session to go back to" + (f" ('{name}' is gone)" if name else ""))
-            return 1
-    elif rest:
-        remote = _remote_names(rest, sorted(set(sessions) | set(projs)))
-        name = _resolve_name(rest, sorted(set(sessions) | set(projs) | set(remote)), what="session or project",
-                             hint="clanker ls lists sessions, clanker project ls projects; "
-                                  "clanker new <slot> <project> starts one")
-        if not name:
-            return 1
-        if name in remote and name not in sessions:
-            if getattr(args, "agent", None) == "cc":
-                _err(f"'{name}' is an Antigravity session on {remote[name][0]}: clanker agy {name}")
-                return 1
-            return _open_agy(args, name, slot)
-    elif _interactive():
-        rs = [r for r in fleet.collect()[0] if r["claude"] or r.get("agy")]
-        if not rs:
-            _err("no Claude sessions — start one: clanker open <project> <slot>")
-            return 1
-        labels = [f"{r['name'][:30]:30} {(r.get('agent') or '')[:6]:6} {','.join(r['slots']):5} {r['state']:9} "
-                  f"{fleet.ago(r['since_s'])}" for r in rs]
-        name = _pick([r["name"] for r in rs], "open which?", labels)
-        if not name:
-            return 1
-        if name not in sessions and any(r["name"] == name and r.get("host") for r in rs):
-            return _open_agy(args, name, slot)
-    else:
-        name = read_last()
-        if not name or name not in sessions:
-            _err("no session to open — name one: clanker open <project|session> [slot]")
-            return 1
-    is_session, path = _session_exists(name), projs.get(name)
-    if args.print_path:
-        if not path:
-            _err(f"'{name}' is not a project")
-            return 1
-        print(path)
-        return 0
-    data = {"session": name, "project": name if path else None, "action": "attached"}
-    if is_session:
-        pane = pane_info(name) or {}
-        cmd = _pane_command(name)
-        if cmd == "claude":
-            if slot:
-                from session_switch import switch
-                ok, msg = switch(name, slot, progress=_progress, force=args.force)
-                (_say if ok else _err)(msg)
-                if not ok:
-                    return 1
-                data.update(action="switched", account=slot)
-        elif cmd in SHELLS and not args.shell:
-            from tmux_manager import startup_entries
-            place = path or startup_entries().get(name) or pane.get("path") or ""
-            proj, _root = sf.project_of(place, projs)
-            if not proj:
-                note = (f"'{name}' is a shell in {place or '?'}, outside every project: Claude starts only "
-                        "in a project (clanker open <project>)")
-                if slot:
-                    _err(note)
-                    return 1
-                _say(note)
-            else:
-                acct, rc = _need_account(slot, f"session '{name}'", f"clanker open {name} <slot>")
-                if rc:
-                    return rc
-                sess, msg = spawn(name=name, cwd=place, account=acct, resume=args.resume,
-                                  start_claude_in_shell=True)
-                (_say if sess else _err)(msg)
-                if not sess:
-                    return 1
-                if not args.no_boot:
-                    sf.keep(name, place, say=_say)
-                data.update(action="started", project=proj, path=place, account=acct)
-        elif slot and not args.shell:
-            _err(f"'{name}' runs {cmd or 'nothing'}, not Claude — nothing to move")
-            return 1
-        if args.detach and cmd == "claude" and not slot:
-            _say(f"session '{name}' already exists — attach with: clanker open {name}")
-    else:
-        # a project without a session: its session starts in the repo
-        acct = None
-        if not args.shell:
-            acct, rc = _need_account(slot, f"project '{name}'", f"clanker open {name} <slot>")
-            if rc:
-                return rc
-        sess, msg = spawn(name=name, cwd=path, shell=args.shell, account=acct, resume=args.resume)
-        (_say if sess else _err)(msg)
-        if not sess:
-            return 1
-        if not args.no_boot:
-            sf.keep(name, path, say=_say)
-        data.update(action="started", path=path, account=acct)
-    return _finish(args, data)
-
-
 def _open_agy(args, name, slot, row=None):
     """`clanker open <agy session>` / `clanker agy …`: straight into its tmux on the
     remote host. agy has no account: a slot word is refused."""
@@ -1199,8 +1693,17 @@ def cmd_close(args):
         _err("usage: clanker close <session> [-y] [--force]   or   clanker close --idle 30d")
         return 2
     local = fleet.session_names()
+    q = " ".join(words)
+    if q not in local and q in sf.renames():
+        _say(f"'{q}' is now '{sf.renames()[q]}'")
+        words = [sf.renames()[q]]
     remote = _remote_names(words, local)
-    name = _resolve_name(words, sorted(set(local) | set(remote)), hint="clanker ls -a lists every session")
+    names = set(local) | set(remote)
+    base = [n for n in names if sf.agent_of(n) and sf.strip_agent(n).lower() == q.lower()]
+    if q not in names and len(base) == 1:
+        name = base[0]                                    # the name without its agent suffix
+    else:
+        name = _resolve_name(words, sorted(names), hint="clanker ls -a lists every session")
     if not name:
         return 1
 
@@ -1718,13 +2221,12 @@ def cmd_wrap(args):
 # The help page: what people run, grouped. Every verb is in one group or in
 # HIDDEN (still callable; `clanker help all`) — tests/test_cli_ux.py checks it.
 HELP_GROUPS = [
-    ("Sessions", [
-        ("cc <project> [a1|a2|a3…]", "go to a project with Claude Code here: its session, else a new one on that account"),
-        ("agy <project>", "go to a project with Antigravity on its host (CT 132): its agy session, else a new one"),
-        ("ls [slot]", "every account's 5h/7d usage and every Claude session (also: bare `clanker`)"),
-        ("open <project|session> [slot]", "go there: attach, or start Claude (on the account you name); a slot moves it"),
-        ("new [slot] [project] [name]", "another Claude session in a project (default: the one you are in)"),
-        ("close <session>", "end it: Claude exits cleanly, the session and its boot entry go"),
+    ("Sessions  (cc = Claude Code here, on an account a1, a3 …; agy = Antigravity on its host, no account)", [
+        ("open [cc|agy] <project|session> [name] [a3]", "go there: its session, started if none runs; a slot moves Claude (asked)"),
+        ("new [cc|agy] [project] [name] [a3]", "another session in a project (default: the one you are in; cc)"),
+        ("close <session>", "end it: the agent exits cleanly, the session and its boot entry go"),
+        ("ls [cc|agy] [a3]", "every account's 5h/7d usage and every session (also: bare `clanker`)"),
+        ("cc|agy [open|new] …", "the same, agent first: clanker agy music-bot = clanker open agy music-bot"),
     ]),
     ("Projects", [("project [ls|create|adopt|remove|path]", "the projects and their Claude sessions; start, take in, drop"),
                   ("briefing <project>", "a project's briefing")]),
@@ -1744,7 +2246,7 @@ def help_verbs():
     out = []
     for _g, items in HELP_GROUPS:
         for cmd, _d in items:
-            out += [x.strip().split()[0] for x in cmd.split("·")] if "·" in cmd else [cmd.split()[0]]
+            out += [x.strip().split()[0] for x in cmd.split("·")] if "·" in cmd else cmd.split()[0].split("|")
     return out
 
 
@@ -1756,9 +2258,11 @@ def grouped_help():
             lines.append(f"  {cmd:30} {desc}".rstrip() if len(cmd) <= 30 else f"  {cmd}" + (f"\n  {'':30} {desc}" if desc else ""))
         lines.append("")
     lines += ["Examples",
-              "  clanker cc clanker a3          go to clanker with Claude Code; Claude starts on a3 if none runs",
-              "  clanker agy music-bot          go to music-bot with Antigravity on its host (CT 132)",
+              "  clanker open clanker a3        clanker's Claude Code session (clanker-cc); Claude starts on a3 if none runs",
+              "  clanker open agy music-bot     music-bot's agy session on its host (music-bot-agy)",
+              "  clanker open pentest           a session by its name (pentest-agy); the suffix may be left out",
               "  clanker new a3                 another session in the project you are in",
+              "  clanker open cc pentest-agy    move pentest's work from agy to Claude Code (asked first)",
               "  clanker open -                 back to the session you came from",
               "  clanker close --idle 30d -n    the sessions idle 30 days (nothing changes)",
               "",
@@ -2055,21 +2559,22 @@ def build_parser():
                            q.add_argument('--json', action='store_true', help='the result as JSON on stdout'))
 
     p = sub.add_parser('new', aliases=['scratch'], formatter_class=raw,
-                       help='Another session in a project: clanker new a3 [project] [name] (Claude Code), clanker new agy [project] [name] (Antigravity on its host); opens it',
+                       help='Another session in a project: clanker new [cc|agy] [project] [name] [a3]; opens it',
                        epilog='''examples:
-  clanker new a3                     another session in the project you are in
-  clanker new a3 clanker review      a session named "review" in the clanker project
+  clanker new a3                     another Claude Code session in the project you are in (clanker-2-cc)
+  clanker new a3 clanker review      a session "review-cc" in the clanker project
+  clanker new agy model4301 review   Antigravity on its host, a session "review-agy" in model4301 there
+  clanker new agy pentest            no project "pentest": on a terminal, one question — a new project
+                                     pentest on the agy host, or a session pentest-agy where you are
   s=$(clanker new a3 clanker -d)     in a script: start it, get its name
-  clanker new --shell                a plain shell here (no project, no account)
-  clanker new agy model4301          Antigravity (agy) on its host (CT 132), in model4301 there
-  clanker new agy model4301 review   the same, a session named "review"
-  clanker new cc a3 model4301        Claude Code, said explicitly (cc is the default)
+  clanker new --shell                a plain shell here (no project, no account, no agent suffix)
 
-Every Claude session runs in a project. Outside one, a terminal offers the close
-match, then to create the project; a script gets exit 1 and the command to run.''')
-    p.add_argument('words', nargs='*', metavar='[agy|cc] [slot] [project] [name]',
-                   help='the agent (cc = Claude Code here, the default; agy = Antigravity on its host), '
-                        'the account (cc: a1, a3, …, asked for on a terminal; agy has none), a project (default: the one you are in) and a session name (default: the project\'s)')
+Every session's name ends in its agent (-cc, -agy). Every agent session runs in a
+project; a script never creates a project (exit 2 and the commands to run).''')
+    p.add_argument('words', nargs='*', metavar='[cc|agy] [project] [name] [slot]',
+                   help='the agent (cc = Claude Code here, the default; agy = Antigravity on its host), a project '
+                        '(default: the one you are in), a session name (default: the project\'s) and the account '
+                        '(cc: a1, a3, …, asked for on a terminal; agy has none)')
     p.add_argument('--shell', action='store_true', help='a plain shell here instead of Claude (no project, no account)')
     p.add_argument('-d', '--detach', action='store_true', help='start it, do not open it')
     p.add_argument('--resume', nargs='?', const=True, default=None, metavar='SESSION_ID',
@@ -2079,17 +2584,23 @@ match, then to create the project; a script gets exit 1 and the command to run.'
     p.set_defaults(func=cmd_new)
 
     p = sub.add_parser('open', aliases=['attach', 'work'], formatter_class=raw,
-                       help='Go to a session or project: attach, start Claude in it, or start the project\'s session; a slot moves it',
+                       help='Go to a session or project, cc or agy: attach, or start its agent; a slot moves Claude (asked)',
                        epilog='''examples:
-  clanker open clanker               go to clanker's session (Claude starts there if it is a shell)
-  clanker open clanker a3            the same, on account a3; a running Claude moves to a3
+  clanker open clanker               clanker's Claude Code session (clanker-cc), started if none runs
+  clanker open clanker a3            the same, on account a3; a running Claude moves to a3 after a question
+  clanker open agy model4301         model4301's agy session on its host (model4301-agy), started if none
+  clanker open model4301 review      the session review-cc of model4301, started if missing
+  clanker open pentest               a session by its name; the agent suffix may be left out
+  clanker open cc pentest-agy        move the work from agy to Claude Code: pushed work only, asked first
   clanker open -                     back to the session you came from
   clanker open                       pick from a list (on a terminal)
 
-On a terminal, names are forgiven (case, spaces, prefixes, typos). A script names
-the session or project exactly (case aside).''')
-    p.add_argument('words', nargs='*', metavar='[project|session|-] [slot]',
-                   help='a session or project name, or - for the previous session, and an account')
+No agent word: a session's own agent; a project here is cc, a project only on the
+agy host is agy (a project only on one machine: a clone through its git remote is
+offered). On a terminal, names are forgiven (case, spaces, prefixes, typos). A
+script names the session or project exactly (case aside).''')
+    p.add_argument('words', nargs='*', metavar='[cc|agy] [project|session|-] [name] [slot]',
+                   help='the agent, a session or project (- = the previous session), a session name, an account')
     p.add_argument('--shell', action='store_true', help='only the shell: do not start Claude')
     p.add_argument('-f', '--force', action='store_true',
                    help='with a slot: switch even when the prompt box holds unsent text (it is cleared)')
@@ -2099,53 +2610,21 @@ the session or project exactly (case aside).''')
                    help='when Claude starts: bare --resume opens the picker (this project\'s conversations), an id resumes it')
     p.add_argument('--no-boot', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--print-path', action='store_true', help='print the project\'s repo path and exit')
+    p.add_argument('-y', '--yes', action='store_true',
+                   help='no questions: move Claude to the slot named, move work between agents')
     out_flags(p)
     p.set_defaults(func=cmd_open)
 
-    p = sub.add_parser('cc', formatter_class=raw,
-                       help='Go to a project with Claude Code here: clanker cc <project> [a1|a2|a3…] [name] (open, or new with a name)',
-                       epilog='''examples:
-  clanker cc clanker a3              clanker's session; Claude starts on a3 if none runs (a running one moves to a3)
-  clanker cc                         the project you are in
-  clanker cc clanker a3 review       the session "review" in clanker, started on a3 if missing
-  clanker cc clanker-2               a session by its own name
+    for ag, who in (("cc", "Claude Code here"), ("agy", "Antigravity on its host")):
+        p = sub.add_parser(ag, formatter_class=raw,
+                           help=f'The agent first: clanker {ag} [open|new] … = clanker open|new {ag} … ({who})',
+                           epilog=f'''clanker {ag} …          = clanker open {ag} …
+clanker {ag} open …     = clanker open {ag} …
+clanker {ag} new …      = clanker new {ag} …
 
-The same form as clanker agy <project> (agy has no account). `clanker open` and `clanker new` stay.''')
-    p.add_argument('words', nargs='*', metavar='[project|session] [slot] [name]',
-                   help='a project (default: the one you are in) or a session, a Claude account (a1, a3, …; '
-                        'asked for on a terminal when Claude must start), and a session name')
-    p.add_argument('--shell', action='store_true', help='only the shell: do not start Claude')
-    p.add_argument('-f', '--force', action='store_true',
-                   help='with a slot: switch even when the prompt box holds unsent text (it is cleared)')
-    p.add_argument('-d', '--detach', action='store_true', help='start it, do not open it')
-    p.add_argument('--resume', nargs='?', const=True, default=None, metavar='SESSION_ID',
-                   help='when Claude starts: bare --resume opens the picker, an id resumes it')
-    p.add_argument('--no-boot', action='store_true', help=argparse.SUPPRESS)
-    out_flags(p)
-    p.set_defaults(func=cmd_cc, print_path=False)
-
-    p = sub.add_parser('agy', formatter_class=raw,
-                       help='Go to a project with Antigravity on its host: clanker agy <project> [name] (its agy session, else a new one)',
-                       epilog='''examples:
-  clanker agy music-bot              music-bot's agy session on its host (CT 132), started if none
-  clanker agy model4301 review       the session "review" of model4301 there, started if missing
-  clanker agy model4301-2            a session by its own name
-  clanker agy                        the project you are in, when the host has it (else a picker)
-  clanker agy new model4301 pentest  another session (= clanker new agy model4301 pentest)
-  clanker open agy pentest           the same as clanker agy pentest
-
-The host's projects are the directories in its projects_root (default ~/projects) plus
-its `projects:` map (registry hosts:). A project that is only here gets the command
-that clones it there. agy has no account to name: it runs on the host's own login.
-The same form as clanker cc <project> a3.''')
-    p.add_argument('words', nargs='*', metavar='[project|session] [name]',
-                   help='a project on the host (default: the one you are in) or an agy session, and a session name')
-    p.add_argument('--shell', action='store_true', help='attach to a kept shell without starting agy in it')
-    p.add_argument('-d', '--detach', action='store_true', help='start it, do not open it')
-    p.add_argument('--resume', nargs='?', const=True, default=None, metavar='CONVERSATION_ID',
-                   help='when agy starts: an id is its --conversation; bare is agy --continue (its newest one there)')
-    out_flags(p)
-    p.set_defaults(func=cmd_agy, print_path=False)
+See clanker help open and clanker help new.''')
+        p.add_argument('words', nargs='*', metavar='[open|new] …')
+        p.set_defaults(func=cmd_open, print_path=False)
 
     p = sub.add_parser('close', formatter_class=raw,
                        help='End a session: Claude exits cleanly, the session and its boot entry go',
@@ -2451,7 +2930,9 @@ def main():
         else:
             print(grouped_help())
             sys.exit(0)
-    elif not argv[0].startswith('-') and argv[0] not in sub.choices:
+    else:
+        argv = _agent_first(argv)        # clanker cc|agy [open|new] … = clanker open|new cc|agy …
+    if argv and not argv[0].startswith('-') and argv[0] not in sub.choices:
         sys.exit(_unknown_verb(argv[0], [v for v in sub.choices if v not in HIDDEN]))
     args = parser.parse_args(argv)
     QUIET = QUIET or bool(getattr(args, 'quiet', False))

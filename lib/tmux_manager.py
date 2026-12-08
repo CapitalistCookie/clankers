@@ -21,6 +21,7 @@ Rewritten 2026-07-05 (fleet-regression postmortem):
     prefix-matches, so a missing `web` counted as present while `web-2` ran.
 """
 
+import contextlib
 import os
 import re
 import subprocess
@@ -84,6 +85,21 @@ def startup_entries():
     return entries
 
 
+@contextlib.contextmanager
+def boot_map_lock():
+    """Hold the boot map for one read-modify-write (rename, keep, forget): two
+    clanker commands at once must not drop each other's entry."""
+    import fcntl
+    d = os.path.join(os.environ.get("CLANKER_DATA", "/data/clanker"), "locks")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "boot-map.lock"), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def write_startup(entries):
     """Regenerate the whole startup script from {name: path} (sorted)."""
     body = "".join(f'    "{n}:{p}"\n' for n, p in sorted(entries.items()))
@@ -102,12 +118,13 @@ def ensure_boot_entry(name, project_path):
     session registers here, not only those born via `init`/`tmux add`.
     Returns True when the map was (re)written, False when already current."""
     project_path = os.path.abspath(os.path.expanduser(project_path))
-    entries = startup_entries()
-    old = entries.get(name)
-    if old == project_path:
-        return False
-    entries[name] = project_path
-    write_startup(entries)
+    with boot_map_lock():
+        entries = startup_entries()
+        old = entries.get(name)
+        if old == project_path:
+            return False
+        entries[name] = project_path
+        write_startup(entries)
     print(f"Boot entry: {name} → {project_path}" + (f" (was {old})" if old else ""))
     return True
 

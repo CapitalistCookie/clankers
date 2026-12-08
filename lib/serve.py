@@ -633,6 +633,30 @@ _status_cache = Cache(ttl=4)
 CLAUDE_PANE_COMMANDS = frozenset({"claude", "claude.exe"})
 
 
+def _renamed_to(name, live=None):
+    """The session's current name when `name` was renamed in place
+    (session_flow.rename_local / agy.rename); else `name`. With `live`: only a new
+    name that is in it."""
+    try:
+        import session_flow
+        new = session_flow.renames().get(name)
+    except Exception:
+        new = None
+    if not new or (live is not None and new not in live):
+        return name
+    return new
+
+
+def _rekey(old, new, *stores):
+    """Move `old`'s entries to `new` in dicts and sets (the monitor's bookkeeping)."""
+    for st in stores:
+        if isinstance(st, dict) and old in st:
+            st[new] = st.pop(old)
+        elif isinstance(st, set) and old in st:
+            st.discard(old)
+            st.add(new)
+
+
 def list_panes():
     """List all tmux panes with metadata."""
     try:
@@ -1238,8 +1262,12 @@ class PtyBridge:
         if getattr(self, "_prev_window_size", None) and not any(
             b for b in _active_bridges if b != self.web_session
         ):
+            t = self.target
+            if subprocess.run(["tmux", "has-session", "-t", f"={t}"], capture_output=True,
+                              timeout=3).returncode != 0:
+                t = _renamed_to(t)                   # renamed while the bridge lived
             subprocess.run(
-                ["tmux", "set-option", "-t", self.target,
+                ["tmux", "set-option", "-t", f"={t}",
                  "window-size", self._prev_window_size],
                 capture_output=True, timeout=3,
             )
@@ -1788,7 +1816,10 @@ async def handle_session_new(request):
             if project not in projs:
                 return {"error": f"unknown project '{project}'"}
             cwd = projs[project]
-            sname = name or session_flow.session_name(project, [])
+            try:                    # the name ends in its agent: review → review-cc (2026-12-08)
+                sname = session_flow.session_name(project, [name] if name else [])
+            except ValueError as e:
+                return {"error": str(e)}
         chk = subprocess.run(["tmux", "has-session", "-t", f"={sname}"],
                              capture_output=True, timeout=5)
         if chk.returncode == 0:
@@ -1849,8 +1880,13 @@ async def _session_new_agy(request, data):
             return {"error": f"project '{project}' is on no Antigravity host" + (f" ({'; '.join(down)})" if down else "")}
         if len(cands) > 1:
             return {"error": f"'{project}' is on several hosts ({', '.join(r['host']['name'] for r in cands)}): choose one"}
-        if name and name in set(agy.session_names(reads)) | agy.local_names():
-            return {"error": f"session '{name}' already exists"}
+        if name:
+            import session_flow             # the name ends in its agent: review → review-agy (2026-12-08)
+            full, err = session_flow.with_agent(name, "agy")
+            if err:
+                return {"error": err}
+            if full in set(agy.session_names(reads)) | agy.local_names():
+                return {"error": f"session '{full}' already exists"}
         h = cands[0]["host"]
         try:
             sess, msg = agy.start(h["name"], project, [name] if name else [])
@@ -1962,6 +1998,7 @@ def reconcile_leases():
         name = accounts.proc_env_value(rec["pid"], "CLANKER_SESSION")
         if not name:
             continue
+        name = _renamed_to(name)          # its env keeps the name it started under
         l = accounts.lease_of_pid(rec["pid"], ls)
         if l:
             if accounts.renew(l.get("id")):
@@ -2260,6 +2297,8 @@ async def handle_view(request):
 
     valid_sessions = {p["session"]: p["target"] for p in list_panes() if not p["session"].startswith("web-")}
     if session_name not in valid_sessions:
+        session_name = _renamed_to(session_name, valid_sessions)
+    if session_name not in valid_sessions:
         await ws.close(message=b"Invalid session")
         return ws
     if _view_count >= MAX_VIEWS:
@@ -2306,7 +2345,7 @@ async def handle_view(request):
         # LOUDLY (log + close the socket) so the client gets an onclose to act on.
         # The previous `except Exception: break` killed output permanently on any
         # error while the input loop stayed alive and nothing was ever logged.
-        nonlocal last_content, target
+        nonlocal last_content, target, session_name
         loop = asyncio.get_event_loop()
         idle = 0
         empties = 0
@@ -2331,6 +2370,10 @@ async def handle_view(request):
                                  for p in await loop.run_in_executor(None, list_panes)}
                     except Exception:
                         panes = {}
+                    if session_name not in panes and _renamed_to(session_name, panes) in panes:
+                        # renamed in place (session_flow.rename_local): follow it
+                        log.info("View session renamed: %s -> %s", session_name, _renamed_to(session_name, panes))
+                        session_name = _renamed_to(session_name, panes)
                     if session_name in panes:
                         gone_rounds = 0
                         if panes[session_name] != target:
@@ -2487,6 +2530,8 @@ async def handle_terminal(request):
     # remote host (lib/agy.py) is attached over ssh instead
     valid_sessions = {p["session"] for p in list_panes()}
     remote_target = None
+    if session_name not in valid_sessions and not session_name.startswith("web-"):
+        session_name = _renamed_to(session_name)      # renamed in place: the new name
     if session_name not in valid_sessions and _SESSION_NAME_RE.match(session_name) \
             and not session_name.startswith("web-"):
         remote_target = await asyncio.get_running_loop().run_in_executor(None, agy_session_target, session_name)
@@ -2744,6 +2789,15 @@ async def monitor_sessions(app):
                 # (state naivety fix, 2026-07-19). One aggregate ping when
                 # several vanish together (tmux server restart) instead of a burst.
                 gone = [s for s in prev_state if s not in live]
+                if gone:
+                    # renamed in place (session_flow.rename_local): move its bookkeeping
+                    # to the new name; it did not vanish
+                    for old_name in [s for s in gone if _renamed_to(s, live) in live]:
+                        _rekey(old_name, _renamed_to(old_name, live),
+                               prev_state, waiting_since, last_ping, notified, fanout_check,
+                               parked, parked_check, parked_pending, agents_pinged)
+                        gate.forget(old_name)
+                    gone = [s for s in prev_state if s not in live]
                 crashed = [s for s in gone if prev_state.get(s) == "working"]
                 for sid in gone:
                     prev_state.pop(sid, None)

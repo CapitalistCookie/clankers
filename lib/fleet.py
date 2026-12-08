@@ -441,6 +441,10 @@ def resolve(words, names):
     bynorm = {}
     for n in names:
         bynorm.setdefault(_norm(n), n)
+    for n in names:                    # a typo of the name without its agent suffix (swx → Sw-cc)
+        b = re.sub(r"-(cc|agy)$", "", n)
+        if b != n:
+            bynorm.setdefault(_norm(b), n)
     close = difflib.get_close_matches(nq, list(bynorm), n=4, cutoff=0.72)
     sugg = [bynorm[c] for c in close]
     for n in pre:

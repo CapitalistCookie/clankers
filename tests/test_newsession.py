@@ -461,13 +461,14 @@ def test_work_cli_starts_claude_in_existing_plain_shell_end_to_end(tmp_path):
     r = _REAL_RUN([os.path.join(_REPO, "bin", "clanker"), "work", "bootproj", "--no-attach"],
                   capture_output=True, text=True, env=env, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "started claude in existing session 'bootproj'" in r.stderr
+    # the project's session is bootproj-cc since 2026-12-08 (every name ends in its agent)
+    assert "started claude in existing session 'bootproj-cc'" in r.stderr
     lines = log.read_text().splitlines()
     typed = [ln for ln in lines if ln.startswith("send-keys") and " -l -- " in ln]
-    assert len(typed) == 1 and "-t =bootproj:" in typed[0]
-    assert typed[0].endswith(f"cd {proj} && CLANKER_SESSION=bootproj {newsession.LAUNCH}")
+    assert len(typed) == 1 and "-t =bootproj-cc:" in typed[0]
+    assert typed[0].endswith(f"cd {proj} && CLANKER_SESSION=bootproj-cc {newsession.LAUNCH}")
     enters = [ln for ln in lines if ln.startswith("send-keys") and ln.endswith("Enter")]
-    assert len(enters) >= 2 and all("=bootproj:" in ln for ln in enters)   # launch + trust Yes
+    assert len(enters) >= 2 and all("=bootproj-cc:" in ln for ln in enters)   # launch + trust Yes
     assert not any(ln.startswith("new-session") for ln in lines)
 
 
@@ -563,9 +564,10 @@ def test_work_clanker_never_resolves_to_clanker_41_end_to_end(tmp_path):
     r = _REAL_RUN([os.path.join(_REPO, "bin", "clanker"), "work", "clanker", "--no-attach"],
                   capture_output=True, text=True, env=env, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "started claude 'clanker'" in r.stderr and "already exists" not in r.stderr
+    # the project's session is clanker-cc since 2026-12-08; neither name may resolve to clanker-41
+    assert "started claude 'clanker-cc'" in r.stderr and "already exists" not in r.stderr
     lines = log.read_text().splitlines()
-    assert "has-session -t =clanker" in lines
-    assert any(ln.startswith("new-session -d -s clanker ") for ln in lines)
+    assert "has-session -t =clanker-cc" in lines and "has-session -t =clanker" in lines
+    assert any(ln.startswith("new-session -d -s clanker-cc ") for ln in lines)
     assert not [ln for ln in lines if ln.startswith("RESOLVED") and ln.endswith(" clanker-41")]
-    assert alive.read_text().split() == ["clanker-41", "clanker"]
+    assert alive.read_text().split() == ["clanker-41", "clanker-cc"]

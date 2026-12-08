@@ -141,12 +141,13 @@ def keep(name, path, say=None):
 
 def forget(name):
     """Take the session out of the boot map. True when it was there."""
-    from tmux_manager import startup_entries, write_startup
-    entries = startup_entries()
-    if name not in entries:
-        return False
-    del entries[name]
-    write_startup(entries)
+    from tmux_manager import boot_map_lock, startup_entries, write_startup
+    with boot_map_lock():
+        entries = startup_entries()
+        if name not in entries:
+            return False
+        del entries[name]
+        write_startup(entries)
     return True
 
 
@@ -184,12 +185,178 @@ def resolve_new(words, cwd, projs):
     return {"error": "no-project", "word": word, "suggestions": sugg}
 
 
-def session_name(project, label):
-    """The new session's name: the words given, else the project's name (project-2,
-    project-3 … when that is taken)."""
+def session_name(project, label, agent="cc", taken=None):
+    """The new session's name, which ends in its agent (operator 2026-12-08): the
+    words given (review → review-cc), else the project's name (clanker-cc, then
+    clanker-2-cc …). ValueError when the words end in the other agent's suffix."""
     if label:
-        return newsession._slug(" ".join(label))
-    return newsession._unique_name(newsession._slug(project))
+        name, err = with_agent(" ".join(label), agent)
+        if err:
+            raise ValueError(err)
+        return name
+    if taken is None:
+        taken = set(fleet.session_names())
+    return unique_name(project, agent, taken)
+
+
+# ─── names: every agent session's name ends in its agent ──────────────────
+# Operator, 2026-12-08: one name space across this box and the agy hosts, and a
+# name says its agent — model4301-cc (Claude Code here), model4301-agy (Antigravity
+# on its host). A plain shell is no agent session and keeps its name.
+
+AGENTS = ("cc", "agy")
+
+
+def agent_of(name):
+    """'cc' or 'agy' when `name` ends in that agent's suffix, else None."""
+    for a in AGENTS:
+        if name and name.endswith("-" + a) and len(name) > len(a) + 1:
+            return a
+    return None
+
+
+def strip_agent(name):
+    """The name without its agent suffix: pentest-agy → pentest."""
+    a = agent_of(name)
+    return name[: -len(a) - 1] if a else name
+
+
+def with_agent(words, agent):
+    """(name, error): the session name `words` give for `agent` — the slug with the
+    agent's suffix (pentest → pentest-agy), kept when it has it; an error when it
+    ends in the other agent's."""
+    s = newsession._slug(words)
+    a = agent_of(s)
+    if a == agent:
+        return s, None
+    if a:
+        return None, (f"'{s}' is a {a} session's name; a {agent} session is named "
+                      f"{strip_agent(s)}-{agent}")
+    return f"{s}-{agent}", None
+
+
+def unique_name(base, agent, taken):
+    """<base>-<agent>, else <base>-2-<agent>, <base>-3-<agent> … while `taken` has it."""
+    b = strip_agent(newsession._slug(base)) if agent_of(newsession._slug(base)) == agent \
+        else newsession._slug(base)
+    name, n = f"{b}-{agent}", 2
+    while name in taken:
+        name, n = f"{b}-{n}-{agent}", n + 1
+    return name
+
+
+def names_of(name):
+    """`name` and every older name of the same session (renamed in place): the
+    holders a lease of it may carry — a Claude started before a rename keeps the old
+    name in its CLANKER_SESSION."""
+    return [name] + sorted(o for o, n in renames().items() if n == name)
+
+
+def rename_local(old, new):
+    """Rename tmux session `old` to `new` IN PLACE (operator 2026-12-08: nothing that
+    runs in it may be affected — processes, panes, attached terminals and dashboard
+    terminals stay; tmux only changes the name). Holds the locks that switch and
+    close take on both names and the boot-map lock, then moves every store that keys
+    the session by name: the boot map, `open -` history, the last-new-session file;
+    and records old → new, so a stale name still resolves (open, the dashboard view
+    and terminal, leases). Returns (ok, message)."""
+    from tmux_manager import boot_map_lock, startup_entries, write_startup
+    if not newsession._session_exists(old):
+        return False, f"no session named '{old}'"
+    if newsession._session_exists(new):
+        return False, f"cannot rename '{old}': '{new}' exists"
+    held = []
+    try:
+        for n in sorted({old, new}):
+            f = _lock(n)
+            if not f:
+                return False, f"'{n}' is busy (an account switch or a close runs on it): try again"
+            held.append(f)
+        with boot_map_lock():
+            p = _tmux("rename-session", "-t", f"={old}", new)
+            if p.returncode != 0:
+                return False, f"tmux refused to rename '{old}': {(p.stderr or p.stdout).strip()}"
+            try:
+                entries = startup_entries()
+                if old in entries:
+                    entries[new] = entries.pop(old)
+                    write_startup(entries)
+                record_rename(old, new)
+            except OSError as e:
+                _tmux("rename-session", "-t", f"={new}", old)        # all or nothing
+                return False, f"'{old}' kept its name: the boot map or the rename record failed ({e})"
+        _rename_in_files(old, new)
+        return True, f"renamed '{old}' → '{new}' (nothing in it restarted)"
+    finally:
+        for f in held:
+            f.close()
+
+
+def _rename_in_files(old, new):
+    """The small stores that hold a session's name: `open -` history and the
+    last-new-session file (best effort: a stale value there costs a message)."""
+    import json
+    d = os.environ.get("CLANKER_DATA", "/data/clanker")
+    hp = os.path.join(d, ".open_history.json")
+    try:
+        with open(hp) as f:
+            h = json.load(f)
+        if isinstance(h, dict) and old in h.values():
+            h = {k: (new if v == old else v) for k, v in h.items()}
+            tmp = f"{hp}.{os.getpid()}"
+            with open(tmp, "w") as f:
+                json.dump(h, f)
+            os.replace(tmp, hp)
+    except (OSError, ValueError):
+        pass
+    lp = os.path.join(d, ".last_new_session")
+    try:
+        with open(lp) as f:
+            if f.read().strip() == old:
+                with open(lp + ".tmp", "w") as g:
+                    g.write(new)
+                os.replace(lp + ".tmp", lp)
+    except OSError:
+        pass
+
+
+def _renames_path():
+    return os.path.join(os.environ.get("CLANKER_DATA", "/data/clanker"), "session-renames.json")
+
+
+def renames():
+    """{old name: new name} of the sessions renamed in place (rename_local,
+    agy.rename): an old name a person or script still types resolves to the new one."""
+    import json
+    try:
+        with open(_renames_path()) as f:
+            d = json.load(f)
+        return {k: v["new"] for k, v in d.items() if isinstance(v, dict) and v.get("new")}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def record_rename(old, new, **extra):
+    """Remember old → new (atomic write; a later rename of `new` follows the chain)."""
+    import json
+    p = _renames_path()
+    try:
+        with open(p) as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            d = {}
+    except (OSError, ValueError):
+        d = {}
+    for k, v in d.items():
+        if isinstance(v, dict) and v.get("new") == old:
+            v["new"] = new
+    d.pop(new, None)
+    d[old] = dict(extra, new=new, at=int(time.time()))
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = f"{p}.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=1, sort_keys=True)
+    os.replace(tmp, p)
 
 
 # ─── close ─────────────────────────────────────────────────────────────────
@@ -337,7 +504,8 @@ def _close_locked(name, yes, force, confirm, exit_wait, say):
                        f"left as it is; look at it: clanker open {name}")
 
         try:
-            held = [l for l in accounts.leases(max_age=0) if l.get("holder") == accounts.holder(name)]
+            mine = {accounts.holder(n) for n in names_of(name)}
+            held = [l for l in accounts.leases(max_age=0) if l.get("holder") in mine]
         except accounts.AccountsError:
             held = []
         for l in held:

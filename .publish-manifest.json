@@ -144,6 +144,7 @@
   "localci/localci-install",
   "scripts/agy-statusline.py",
   "scripts/bootstrap.py",
+  "scripts/migrate_session_names.py",
   "scripts/statusline-usage-refresh.py",
   "scripts/statusline.py",
   "templates/settings/README.md",
@@ -212,10 +213,11 @@
   "tests/test_tmux_server_guard.py",
   "tests/test_tunnel_check.py",
   "tests/test_turns.py",
+  "tests/test_unified_sessions.py",
   "tests/test_webauth.py",
   "tests/test_wrap.py",
   "tools/archive-transcripts.sh",
   "tools/hooktax.sh"
  ],
- "source_commit": "ade6208"
+ "source_commit": "cd44cc9"
 }
