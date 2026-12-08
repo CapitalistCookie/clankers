@@ -127,7 +127,12 @@ elif cmd == "display-message":
         s = st["sessions"][t]
         c = "claude" if claude_pid(s) else "bash"
         fmt = argv[-1]
-        out = (fmt.replace("#{pane_id}", s["pane"]).replace("#{pane_pid}", "1")
+        # no pane pid ("0": the fake has no long-lived pane shell to name), never "1":
+        # pid 1's children are every orphaned fake claude, and the registry's
+        # process-tree fallback then took ANOTHER session's Claude for this pane while
+        # the new one had not registered yet (a loaded box, 2026-12-08: "started on
+        # account a3, not a1"). Records are matched by pane id.
+        out = (fmt.replace("#{pane_id}", s["pane"]).replace("#{pane_pid}", "0")
                   .replace("#{pane_current_command}", c).replace("#{pane_current_path}", s["cwd"]))
         print(out)
 elif cmd == "capture-pane":
