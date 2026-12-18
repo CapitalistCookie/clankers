@@ -1560,8 +1560,11 @@ def _format_agy_status(rows, usage, down):
         if row_sub and not sub:
             sub = row_sub
         agents = int(r.get("agents") or 0)
+        tasks = int(r.get("tasks") or 0)
         if state == "working" and agents > 0 and not sub:
             sub = "subagents"
+        elif state == "working" and tasks > 0 and not sub:
+            sub = "tasks"
         if r["state"] == "waiting" and not sub and (r.get("detail") or "").endswith("?"):
             sub = "question"
         u = by_host.get(r["host"]) or {}
@@ -1570,7 +1573,7 @@ def _format_agy_status(rows, usage, down):
         out.append({
             "session": r["name"], "target": r["name"], "title": "", "command": "agy",
             "agent": "agy", "host": r["host"], "state": state, "substate": sub, "registered": True,
-            "agents": agents, "detail": r.get("detail") or "",
+            "agents": agents, "tasks": tasks, "detail": r.get("detail") or "",
             "conversation_id": cid,
             "preview": r.get("detail") or " · ".join(x for x in (r.get("model"), r.get("dir")) if x),
             "model": r.get("model"),

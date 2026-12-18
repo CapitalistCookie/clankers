@@ -494,6 +494,16 @@ def pane_state(p, states):
     return best
 
 
+def _task_count(payload):
+    """Number of running background tasks reported in an agy status payload."""
+    if not isinstance(payload, dict):
+        return 0
+    try:
+        return max(0, int(payload.get("task_count") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def classify(p, st):
     """(clanker state, is agy): what pane `p` runs, from its command and payload."""
     if p["command"] in AGY_COMMANDS:
@@ -505,7 +515,7 @@ def classify(p, st):
         running_cnt, _, waiting_cnt, _ = _subagent_summary(payload)
         if waiting_cnt > 0:
             return "decision", True
-        if payload.get("agent_state") == "idle" and running_cnt > 0:
+        if payload.get("agent_state") == "idle" and (running_cnt > 0 or _task_count(payload) > 0):
             return "working", True
         return STATE.get(payload.get("agent_state"), "working"), True
     if p["command"] in SHELLS:
@@ -543,7 +553,7 @@ def rows(now=None, reads=None):
                 "since_s": None, "attached": False, "dir": p["path"], "session_ids": [],
                 "agent": "agy", "host": h["name"], "user": r["user"], "remote": True,
                 "project": None, "model": None, "ctx": None, "email": None, "commands": [],
-                "details": {}, "substates": {}, "agents": 0, "waiting_subagents": [],
+                "details": {}, "substates": {}, "agents": 0, "tasks": 0, "waiting_subagents": [],
                 "turn_unwritten": False, "pane_id": None, "conversation_id": None,
                 "transcript_path": None, "_panes_meta": []})
             row["panes"] += 1
@@ -558,7 +568,9 @@ def rows(now=None, reads=None):
             row["agy"] += 1
             payload = (st or {}).get("state") or {}
             running_cnt, running_roles, waiting_cnt, waiting_roles = _subagent_summary(payload)
+            task_cnt = _task_count(payload)
             row["agents"] += running_cnt
+            row["tasks"] += task_cnt
             for wr in waiting_roles:
                 if wr and wr not in row["waiting_subagents"]:
                     row["waiting_subagents"].append(wr)
@@ -612,11 +624,17 @@ def rows(now=None, reads=None):
                         import turns
                         detail = turns.last_line(turn_dict["text"])
             elif state == "working":
-                if payload.get("agent_state") == "idle" and running_cnt > 0:
-                    substate = "subagents"
-                    first_r = next((x for x in running_roles if x), "")
-                    noun = "subagent" if running_cnt == 1 else "subagents"
-                    detail = f"{running_cnt} {noun} running" + (f": {first_r}" if first_r else "")
+                if payload.get("agent_state") == "idle" and (running_cnt > 0 or task_cnt > 0):
+                    if running_cnt > 0:
+                        substate = "subagents"
+                        first_r = next((x for x in running_roles if x), "")
+                        noun = "subagent" if running_cnt == 1 else "subagents"
+                        extra = f", {task_cnt} task{'s' if task_cnt != 1 else ''}" if task_cnt > 0 else ""
+                        detail = f"{running_cnt} {noun}{extra} running" + (f": {first_r}" if first_r else "")
+                    else:
+                        substate = "tasks"
+                        tnoun = "background task" if task_cnt == 1 else "background tasks"
+                        detail = f"{task_cnt} {tnoun} running"
             row["states"].append(state)
             if detail:
                 row["details"].setdefault(state, detail)

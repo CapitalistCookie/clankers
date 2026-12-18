@@ -561,16 +561,14 @@ def test_pty_preexec_sets_tiocsctty_and_delivers_sigwinch():
     master_fd, slave_fd = pty.openpty()
     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
     child_code = (
-        "import fcntl, signal, struct, sys, termios, time\n"
+        "import fcntl, os, signal, struct, termios, time\n"
         "got = []\n"
         "def on_winch(signum, frame):\n"
         "    rows, cols, _, _ = struct.unpack('HHHH', fcntl.ioctl(0, termios.TIOCGWINSZ, b'\\0'*8))\n"
         "    got.append((cols, rows))\n"
-        "    sys.stdout.write(f'WINCH:{cols}x{rows}\\n')\n"
-        "    sys.stdout.flush()\n"
+        "    os.write(1, f'WINCH:{cols}x{rows}\\n'.encode())\n"
         "signal.signal(signal.SIGWINCH, on_winch)\n"
-        "sys.stdout.write('READY\\n')\n"
-        "sys.stdout.flush()\n"
+        "os.write(1, b'READY\\n')\n"
         "t0 = time.time()\n"
         "while not got and time.time() - t0 < 4.0:\n"
         "    time.sleep(0.02)\n"
@@ -594,8 +592,14 @@ def test_pty_preexec_sets_tiocsctty_and_delivers_sigwinch():
         assert os.tcgetpgrp(master_fd) == proc.pid
         # Resize must deliver kernel SIGWINCH with new geometry
         bridge.resize(137, 49)
-        while b"WINCH:" not in buf and time.time() < deadline:
-            buf += os.read(master_fd, 4096)
+        while b"WINCH:137x49" not in buf and time.time() < deadline:
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
         assert b"WINCH:137x49" in buf, f"SIGWINCH not delivered: {buf!r}"
     finally:
         try:

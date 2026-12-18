@@ -156,26 +156,28 @@
 </div>
 
 <div class="orch-overlay" id="orch-overlay" role="dialog" aria-label="Orchestration">
-  <div class="orch-bar">
-    <h3>Orchestration</h3>
-    <button type="button" class="orch-close" onclick="closeOrch()" aria-label="Close Orchestration">&times;</button>
-  </div>
-  <div class="orch-body">
-    <div class="orch-section">
-      <h4>Controls — off by default</h4>
-      <div class="orch-toggles" id="orch-toggles"></div>
-      <div class="orch-hint" id="orch-hint"></div>
+  <div class="orch-dialog">
+    <div class="orch-bar">
+      <h3>Orchestration</h3>
+      <button type="button" class="orch-close" onclick="closeOrch()" aria-label="Close Orchestration">&times;</button>
     </div>
-    <div class="orch-section">
-      <h4>Spawn a session</h4>
-      <div class="orch-form">
-        <input type="text" id="orch-task" placeholder="Task for the agent…" style="flex:1 1 280px">
-        <input type="text" id="orch-project" placeholder="project" style="flex:0 0 130px">
-        <label class="orch-chk"><input type="checkbox" id="orch-headless"> headless</label>
-        <button type="button" onclick="orchSpawn()">Spawn</button>
+    <div class="orch-body">
+      <div class="orch-section">
+        <h4>Controls — off by default</h4>
+        <div class="orch-toggles" id="orch-toggles"></div>
+        <div class="orch-hint" id="orch-hint"></div>
       </div>
+      <div class="orch-section">
+        <h4>Spawn a session</h4>
+        <div class="orch-form">
+          <input type="text" id="orch-task" placeholder="Task for the agent…" style="flex:1 1 280px">
+          <input type="text" id="orch-project" placeholder="project" style="flex:0 0 130px">
+          <label class="orch-chk"><input type="checkbox" id="orch-headless"> headless</label>
+          <button type="button" onclick="orchSpawn()">Spawn</button>
+        </div>
+      </div>
+      <div class="orch-section"><h4>Fleet</h4><div id="orch-fleet"></div></div>
+      <div class="orch-section"><h4>Backlog</h4><div id="orch-backlog"></div></div>
     </div>
-    <div class="orch-section"><h4>Fleet</h4><div id="orch-fleet"></div></div>
-    <div class="orch-section"><h4>Backlog</h4><div id="orch-backlog"></div></div>
   </div>
 </div>

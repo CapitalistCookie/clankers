@@ -854,3 +854,35 @@ def test_sysmon_in_place_patching_and_balanced_grid():
     assert out["total"] == 4
 
 
+def test_backdrop_click_dismisses_floating_windows_without_drag_false_close():
+    """Pressing outside any floating window (New Session, Switch Account, Tiled Picker,
+    Orchestration) dismisses it; clicking inside or dragging out from inside does NOT."""
+    out = _run_full_js("""
+    const innerChild = makeEl('inner-child');
+    const cases = [
+      ['newsess-overlay', () => el('newsess-overlay').classList.add('open')],
+      ['acct-overlay', () => el('acct-overlay').classList.add('open')],
+      ['tile-picker', () => el('tile-picker').classList.add('open')],
+      ['orch-overlay', () => el('orch-overlay').classList.add('open')],
+    ];
+    for (const [id, openIt] of cases) {
+      const ov = el(id);
+      openIt();
+      // 1. Click inside dialog child -> stays open
+      ov.dispatch('pointerdown', { target: innerChild });
+      ov.dispatch('click', { target: innerChild });
+      check(id + ' stays open on inner click', ov.classList.contains('open') === true);
+      // 2. Drag selection starting inside dialog and releasing on backdrop -> stays open
+      ov.dispatch('pointerdown', { target: innerChild });
+      ov.dispatch('click', { target: ov });
+      check(id + ' stays open when drag started inside', ov.classList.contains('open') === true);
+      // 3. Real press on backdrop outside dialog -> closes
+      ov.dispatch('pointerdown', { target: ov });
+      ov.dispatch('click', { target: ov });
+      check(id + ' closes on outside backdrop click', ov.classList.contains('open') === false);
+    }
+    """)
+    assert out["total"] == 12
+
+
+

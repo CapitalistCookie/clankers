@@ -741,6 +741,22 @@ def test_subagent_states_idle_running_and_waiting():
         assert rs[0]["detail"] == "subagent waiting: DB Migrator"
         assert rs[0]["waiting_subagents"] == ["DB Migrator"]
 
+    # Idle parent with active background task_count > 0 → working (substate="tasks"), NOT done
+    st_task = {"at": 200, "pane": "%1", "state": {
+        "agent_state": "idle", "conversation_id": "c-task", "task_count": 2}}
+    assert agy.classify(pane, st_task) == ("working", True)
+    rs, _ = agy.rows(now=210, reads=[{"host": h, "user": "user", "error": None, "projects": {},
+                                      "panes": [pane], "states": [st_task], "turns": {}}])
+    assert (rs[0]["state"], rs[0]["substate"], rs[0]["tasks"]) == ("working", "tasks", 2)
+    assert rs[0]["detail"] == "2 background tasks running"
+
+    # Once task_count clears to 0/None, idle parent resolves to done
+    st_done = {"at": 205, "pane": "%1", "state": {"agent_state": "idle", "conversation_id": "c-task", "task_count": 0}}
+    assert agy.classify(pane, st_done) == ("waiting", True)
+    rs2, _ = agy.rows(now=210, reads=[{"host": h, "user": "user", "error": None, "projects": {},
+                                       "panes": [pane], "states": [st_done], "turns": {"%1": "Audit finished."}}])
+    assert (rs2[0]["state"], rs2[0]["tasks"]) == ("done", 0)
+
 
 def _write_agy_transcript(home, cid, entries):
     tpath = home / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
