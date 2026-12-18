@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import time
+import uuid
 
 import remote
 
@@ -61,7 +62,9 @@ DEFAULT_SETTINGS = {"toolPermission": "always-proceed", "artifactReviewPolicy": 
 # initializing · error) → clanker's state words (lib/fleet.py). A value outside the
 # map reads as working, never at rest (the serve.py rule for an unknown status).
 STATE = {"idle": "waiting", "working": "working", "tool_use": "working", "reviewing": "working",
-         "initializing": "starting", "authenticating": "decision", "error": "decision"}
+         "initializing": "starting", "authenticating": "decision", "error": "error"}
+WAITING_SUBAGENT_STATES = ("waiting", "waiting_for_approval", "needs_approval", "blocked")
+RUNNING_SUBAGENT_STATES = ("running", "working", "in_progress")
 
 # A printable separator: in a non-UTF-8 locale (CT 132's ssh sessions run with LANG=C)
 # tmux 3.5a prints a tab in -F output as "_" (walk 2026-11-20). tmux forbids ":" in
@@ -73,40 +76,226 @@ _FMT = SEP.join(["#{session_name}", "#{pane_id}", "#{pane_pid}", "#{pane_current
 _MARK = "@@clanker-agy-state@@"
 _PMARK = "@@clanker-agy-projects@@"
 _TMARK = "@@clanker-agy-turns@@"
-# For each pane whose agy is idle: the text of its last answer (the newest
-# PLANNER_RESPONSE with content in the conversation's transcript), so `ls` and the
-# dashboard can tell done from asks-you (lib/turns.py). Run on the host with its
-# python3 (agy's statusline needs it already); nothing is installed. agy 1.5.20 names
-# ~/.gemini/antigravity/brain/... in the payload but writes ~/.gemini/antigravity-cli/
-# brain/<conversation>/...: both are tried. One JSON line per pane: {pane, text}.
+_ALL_MARKS = (_MARK, _PMARK, _TMARK)
+_RICH_TURN_KEYS = ("status", "error_msg", "pending_tool", "ask_question", "pending_user", "transcript_path")
+# Single inline Python pass on the remote host:
+# 1. Parses each ~/.cache/agy-state/*.json in full (up to 8 MiB — never chops JSON
+#    mid-object like `head -c 262144` did when subagents[].role grew past 256 KiB),
+#    compacts `subagents` to concise summaries (up to 50 entries, prioritizing active
+#    waiting/running subagents, role[:80], plus running_count/waiting_count), and prints
+#    `<mtime>\t<compact_json>` in the _MARK section.
+# 2. Prints _TMARK, then for every pane where agent_state is idle/error OR
+#    tool_confirmation_pending is true, reads the bounded 256 KiB tail of its
+#    transcript.jsonl and emits one rich JSON line per pane.
 _TURN_PY = r"""
 import glob, json, os
+
 H = os.path.expanduser("~")
-for f in glob.glob(H + "/.cache/agy-state/*.json"):
-    try:
-        d = json.load(open(f))
-        s = d.get("state") or {}
-        if s.get("agent_state") != "idle":
-            continue
-        cid = str(s.get("conversation_id") or "")
-        c = [H + "/.gemini/antigravity-cli/brain/" + cid + "/.system_generated/logs/transcript.jsonl",
-             str(s.get("transcript_path") or "")] if cid and "/" not in cid else []
-        p = next((x for x in c if x and os.path.isfile(x)), None)
-        text = None
-        if p:
-            with open(p, "rb") as fh:
-                fh.seek(max(0, os.path.getsize(p) - 262144))
-                lines = fh.read().splitlines()
-            for ln in reversed(lines):
-                try:
-                    e = json.loads(ln)
-                except ValueError:
-                    continue
-                if e.get("source") == "MODEL" and e.get("type") == "PLANNER_RESPONSE" and e.get("content"):
-                    text = str(e["content"])[-4000:]
+MAX_ST = 8 * 1024 * 1024
+TAIL = 262144
+W_SUB = ("waiting", "waiting_for_approval", "needs_approval", "blocked")
+R_SUB = ("running", "working", "in_progress")
+TOOL_KEYS = ("CommandLine", "command", "Path", "path", "Prompt", "Role", "description", "query", "url")
+
+
+def unjson(v):
+    if isinstance(v, str):
+        s = v.strip()
+        if len(s) >= 2 and (
+            (s[0] == '"' and s[-1] == '"')
+            or (s[0] == '{' and s[-1] == '}')
+            or (s[0] == '[' and s[-1] == ']')
+        ):
+            try:
+                return json.loads(s)
+            except ValueError:
+                pass
+    return v
+
+
+def fmt_tool(tc):
+    if not isinstance(tc, dict):
+        return None
+    name = str(tc.get("name") or "tool")
+    args = unjson(tc.get("args"))
+    if not isinstance(args, dict):
+        args = unjson(tc.get("input"))
+    what = ""
+    if isinstance(args, dict):
+        for k in TOOL_KEYS:
+            if k in args and args[k] is not None:
+                uv = unjson(args[k])
+                s = " ".join(str(uv).split()) if uv is not None else ""
+                if s:
+                    what = s
                     break
-        # no conversation yet (a fresh agy at its prompt): found, no text = "no turn yet"
-        print(json.dumps({"pane": d.get("pane"), "text": text, "found": bool(p) or not cid}))
+    return (name + ": " + what if what else name)[:200]
+
+
+def fmt_ask(tcs):
+    for tc in reversed(tcs):
+        if not isinstance(tc, dict) or tc.get("name") != "ask_question":
+            continue
+        args = unjson(tc.get("args"))
+        if not isinstance(args, dict):
+            args = unjson(tc.get("input"))
+        if not isinstance(args, dict):
+            continue
+        qraw = unjson(args.get("questions"))
+        qs = []
+        if isinstance(qraw, list):
+            for q in qraw:
+                q = unjson(q)
+                if isinstance(q, dict):
+                    qt = unjson(q.get("question"))
+                    if qt is not None and str(qt).strip():
+                        qs.append(" ".join(str(qt).split()))
+                elif isinstance(q, str) and q.strip():
+                    qs.append(" ".join(q.split()))
+        elif args.get("question") is not None:
+            qt = unjson(args.get("question"))
+            if qt is not None and str(qt).strip():
+                qs.append(" ".join(str(qt).split()))
+        if qs:
+            more = (" (+" + str(len(qs) - 1) + " more)") if len(qs) > 1 else ""
+            return (qs[0] + more)[:300]
+    return None
+
+
+def compact_state(d):
+    s = d.get("state")
+    if isinstance(s, dict) and isinstance(s.get("subagents"), list):
+        subs = [x for x in s["subagents"] if isinstance(x, dict)]
+        rc = sum(1 for x in subs if x.get("status") in R_SUB)
+        wc = sum(1 for x in subs if x.get("status") in W_SUB)
+        if len(subs) > 50:
+            act = [x for x in subs if x.get("status") in W_SUB or x.get("status") in R_SUB]
+            rest = [x for x in subs if x.get("status") not in W_SUB and x.get("status") not in R_SUB]
+            tn = max(0, 50 - len(act))
+            keep = act[:50] + (rest[-tn:] if tn else [])
+        else:
+            keep = subs
+        comp = []
+        for x in keep:
+            c = {}
+            for k in ("status", "type", "name", "conversation_id"):
+                if x.get(k) is not None:
+                    c[k] = x[k]
+            if x.get("role") is not None:
+                c["role"] = str(x["role"])[:80]
+            comp.append(c)
+        s["subagents"] = comp
+        s["running_count"] = rc
+        s["waiting_count"] = wc
+    return d
+
+
+def read_turn(pane, s):
+    cid = str(s.get("conversation_id") or "")
+    confirm = bool(s.get("tool_confirmation_pending"))
+    tp = str(s.get("transcript_path") or "")
+    if tp.startswith("~/"):
+        tp = H + tp[1:]
+    cands = []
+    if cid and "/" not in cid and ".." not in cid:
+        cands.append(H + "/.gemini/antigravity-cli/brain/" + cid + "/.system_generated/logs/transcript.jsonl")
+    if tp:
+        cands.append(tp)
+    p = next((x for x in cands if x and os.path.isfile(x)), None)
+    text = status = error_msg = pending_tool = ask_question = None
+    pending_user = False
+    if p:
+        sz = os.path.getsize(p)
+        with open(p, "rb") as fh:
+            fh.seek(max(0, sz - TAIL))
+            raw = fh.read()
+        lines = raw.splitlines()
+        if sz > TAIL:
+            lines = lines[1:]
+        seen_planner = seen_error = seen_tool_result = False
+        for ln in reversed(lines):
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(e, dict):
+                continue
+            src = e.get("source")
+            typ = e.get("type")
+            if src == "SYSTEM" and typ != "ERROR_MESSAGE":
+                continue
+            if typ == "USER_INPUT" or src == "USER_EXPLICIT":
+                if not seen_planner and not seen_error and not seen_tool_result:
+                    pending_user = True
+                break
+            if src == "SYSTEM" and typ == "ERROR_MESSAGE":
+                if error_msg is None and (not seen_planner or status == "ERROR"):
+                    em = str(e.get("content") or e.get("error") or "").strip()
+                    if em:
+                        error_msg = em[:600]
+                seen_error = True
+                continue
+            if src == "MODEL" and typ == "GENERIC":
+                if e.get("status") not in ("PENDING", "RUNNING"):
+                    seen_tool_result = True
+                continue
+            if src == "MODEL" and typ == "PLANNER_RESPONSE":
+                st = e.get("status")
+                tcs = e.get("tool_calls") if isinstance(e.get("tool_calls"), list) else []
+                if not seen_planner:
+                    seen_planner = True
+                    status = st
+                    if st == "ERROR" and error_msg is None:
+                        em = str(e.get("error") or e.get("content") or "").strip()
+                        if em:
+                            error_msg = em[:600]
+                    if tcs:
+                        if not seen_tool_result:
+                            ask_question = fmt_ask(tcs)
+                        if confirm or not seen_tool_result:
+                            pending_tool = fmt_tool(tcs[-1])
+                elif confirm and pending_tool is None and tcs:
+                    pending_tool = fmt_tool(tcs[-1])
+                if text is None and st != "ERROR" and e.get("content"):
+                    c = str(e["content"])
+                    if c.strip():
+                        text = c[-4000:]
+    return {
+        "pane": pane,
+        "found": bool(p) or not cid,
+        "transcript_path": p,
+        "text": text,
+        "status": status,
+        "error_msg": error_msg,
+        "pending_tool": pending_tool,
+        "ask_question": ask_question,
+        "pending_user": pending_user,
+    }
+
+
+turns_todo = []
+for f in sorted(glob.glob(H + "/.cache/agy-state/*.json")):
+    try:
+        st_info = os.stat(f)
+        if st_info.st_size > MAX_ST:
+            continue
+        with open(f, "r", encoding="utf-8", errors="replace") as fh:
+            d = json.load(fh)
+        if not isinstance(d, dict):
+            continue
+        d = compact_state(d)
+        print(str(int(st_info.st_mtime)) + "\t" + json.dumps(d, separators=(",", ":")))
+        s = d.get("state") or {}
+        if isinstance(s, dict) and d.get("pane"):
+            if s.get("agent_state") in ("idle", "error") or s.get("tool_confirmation_pending"):
+                turns_todo.append((d.get("pane"), s))
+    except Exception:
+        pass
+
+print("@@clanker-agy-turns@@")
+for pane, s in turns_todo:
+    try:
+        print(json.dumps(read_turn(pane, s), separators=(",", ":")))
     except Exception:
         pass
 """
@@ -122,16 +311,14 @@ def _root_word(root):
 
 
 def _list_script(h=None):
-    """The one remote command that reads a host user: tmux panes, agy's state files
-    and (when the host has a projects_root) the project directories."""
-    s = (f"tmux list-panes -a -F {remote.q(_FMT)} 2>/dev/null; echo {_MARK}; "
-         f"for f in {STATE_DIR}/*.json; do [ -f \"$f\" ] || continue; "
-         "printf '%s\\t' \"$(stat -c %Y \"$f\")\"; head -c 262144 \"$f\" | tr -d '\\n'; echo; done")
+    """The one remote command that reads a host user: tmux panes, optional project
+    directories, compacted agy state files, and transcript turn summaries."""
+    s = f"tmux list-panes -a -F {remote.q(_FMT)} 2>/dev/null"
     root = (h or {}).get("projects_root")
     if root:
         s += (f"; echo {_PMARK}; for d in {_root_word(root)}/*/; do "
               "[ -d \"$d\" ] && printf '%s\\n' \"${d%/}\"; done")
-    s += f"; echo {_TMARK}; python3 -c {remote.q(_TURN_PY)} 2>/dev/null"
+    s += f"; echo {_MARK}; python3 -c {remote.q(_TURN_PY)} 2>/dev/null"
     return s
 
 
@@ -146,10 +333,23 @@ def host_users(h):
 
 # ─── reading a host ────────────────────────────────────────────────────────
 
+def _section(out, mark):
+    """Text after `mark` up to whichever other section marker appears next."""
+    _, sep, rest = out.partition(mark)
+    if not sep:
+        return ""
+    for other in _ALL_MARKS:
+        if other != mark:
+            rest = rest.partition(other)[0]
+    return rest
+
+
 def _parse(out):
     panes, states = [], []
-    head, _, tail = out.partition(_MARK)
-    tail = tail.partition(_PMARK)[0].partition(_TMARK)[0]
+    head = out
+    for mark in _ALL_MARKS:
+        head = head.partition(mark)[0]
+    tail = _section(out, _MARK)
     for ln in head.splitlines():
         p = ln.split(SEP)
         if len(p) < 7:
@@ -179,7 +379,7 @@ def _parse(out):
 def _parse_projects(out):
     """{name: path} of the project directories the list script printed."""
     found = {}
-    for ln in out.partition(_PMARK)[2].partition(_TMARK)[0].splitlines():
+    for ln in _section(out, _PMARK).splitlines():
         ln = ln.strip()
         if ln.startswith("/") and SEP not in ln:
             found[os.path.basename(ln)] = ln
@@ -187,14 +387,19 @@ def _parse_projects(out):
 
 
 def _parse_turns(out):
-    """{pane: last answer text or None} of the idle panes the turns section printed."""
+    """{pane: rich turn dict, or legacy text/None/False} of the panes the turns
+    section printed."""
     got = {}
-    for ln in out.partition(_TMARK)[2].splitlines():
+    for ln in _section(out, _TMARK).splitlines():
         try:
             d = json.loads(ln)
         except ValueError:
             continue
-        if isinstance(d, dict) and d.get("pane"):
+        if not (isinstance(d, dict) and d.get("pane")):
+            continue
+        if any(k in d for k in _RICH_TURN_KEYS):
+            got[d["pane"]] = d if d.get("found") else False
+        else:
             got[d["pane"]] = d.get("text") if d.get("found") else False
     return got
 
@@ -240,6 +445,41 @@ def _project(projs, path):
     return best[0]
 
 
+def _subagent_summary(payload):
+    """(running_count, running_roles, waiting_count, waiting_roles) from a state payload."""
+    if not isinstance(payload, dict):
+        return 0, [], 0, []
+    subs = payload.get("subagents")
+    running_roles, waiting_roles = [], []
+    if isinstance(subs, list):
+        for x in subs:
+            if not isinstance(x, dict):
+                continue
+            st = x.get("status")
+            label = " ".join(str(x.get("role") or x.get("name") or x.get("type") or "").split())[:80]
+            if st in WAITING_SUBAGENT_STATES:
+                waiting_roles.append(label)
+            elif st in RUNNING_SUBAGENT_STATES:
+                running_roles.append(label)
+    rc = len(running_roles)
+    wc = len(waiting_roles)
+    try:
+        rc = max(rc, int(payload.get("running_count") or 0))
+    except (TypeError, ValueError):
+        pass
+    try:
+        wc = max(wc, int(payload.get("waiting_count") or 0))
+    except (TypeError, ValueError):
+        pass
+    return rc, running_roles, wc, waiting_roles
+
+
+def _rank(state):
+    """Urgency rank of a clanker state (lower = more urgent)."""
+    from fleet import RANK
+    return RANK.get(state, 9)
+
+
 def pane_state(p, states):
     """The newest payload written from pane `p` since its session started, or None."""
     best = None
@@ -249,7 +489,7 @@ def pane_state(p, states):
         at = s.get("at") or s.get("_mtime") or 0
         if p["created"] and at + 1 < p["created"]:
             continue                       # from an earlier pane with the same id
-        if best is None or at > (best.get("at") or 0):
+        if best is None or at > (best.get("at") or best.get("_mtime") or 0):
             best = s
     return best
 
@@ -262,10 +502,21 @@ def classify(p, st):
         payload = st.get("state") or {}
         if payload.get("tool_confirmation_pending"):
             return "decision", True
+        running_cnt, _, waiting_cnt, _ = _subagent_summary(payload)
+        if waiting_cnt > 0:
+            return "decision", True
+        if payload.get("agent_state") == "idle" and running_cnt > 0:
+            return "working", True
         return STATE.get(payload.get("agent_state"), "working"), True
     if p["command"] in SHELLS:
         return "shell", False
     return "other", False
+
+
+def _default_transcript(cid):
+    if cid and "/" not in str(cid) and ".." not in str(cid):
+        return f"~/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl"
+    return None
 
 
 def rows(now=None, reads=None):
@@ -283,13 +534,18 @@ def rows(now=None, reads=None):
         by = {}
         projs = projects(h, r)
         for p in r["panes"]:
+            if (p.get("session") or "").startswith("clanker-web-"):
+                continue                    # grouped WebUI attach sessions share the target's panes
             st = pane_state(p, r["states"])
             state, is_agy = classify(p, st)
             row = by.setdefault(p["session"], {
                 "name": p["session"], "panes": 0, "claude": 0, "agy": 0, "slots": [], "states": [],
                 "since_s": None, "attached": False, "dir": p["path"], "session_ids": [],
                 "agent": "agy", "host": h["name"], "user": r["user"], "remote": True,
-                "project": None, "model": None, "ctx": None, "email": None, "commands": [], "details": {}})
+                "project": None, "model": None, "ctx": None, "email": None, "commands": [],
+                "details": {}, "substates": {}, "agents": 0, "waiting_subagents": [],
+                "turn_unwritten": False, "pane_id": None, "conversation_id": None,
+                "transcript_path": None, "_panes_meta": []})
             row["panes"] += 1
             row["attached"] = row["attached"] or p["attached"]
             row["commands"].append(p["command"])
@@ -300,24 +556,81 @@ def rows(now=None, reads=None):
             if not is_agy:
                 continue
             row["agy"] += 1
-            if state == "waiting":
-                # at rest: done, or what it asks (its last answer; lib/turns.py). No
-                # transcript found → waiting, the reason unknown
-                text = (r.get("turns") or {}).get(p["pane_id"], False)
-                if text is not False:
-                    import turns
-                    state, detail = turns.agy_turn(text)
-                    if detail:
-                        row["details"].setdefault(state, detail)
-            row["states"].append(state)
             payload = (st or {}).get("state") or {}
+            running_cnt, running_roles, waiting_cnt, waiting_roles = _subagent_summary(payload)
+            row["agents"] += running_cnt
+            for wr in waiting_roles:
+                if wr and wr not in row["waiting_subagents"]:
+                    row["waiting_subagents"].append(wr)
+            turn = (r.get("turns") or {}).get(p["pane_id"], False)
+            turn_dict = turn if isinstance(turn, dict) else None
+            detail, substate = "", ""
+            pane_unwritten = False
+            if state == "waiting":
+                # at rest: done, or what it asks / errored / canceled (lib/turns.py). No
+                # transcript found → waiting, the reason unknown
+                if turn is not False:
+                    import turns
+                    state, detail = turns.agy_turn(turn)
+                    if state == "waiting":
+                        if turn_dict and turn_dict.get("ask_question"):
+                            substate = "question"
+                        elif turn_dict and str(turn_dict.get("status") or "").upper() in ("CANCELED", "CANCELLED"):
+                            substate = "canceled"
+                        elif detail.endswith("?"):
+                            substate = "question"
+                    elif state in ("error", "limit"):
+                        substate = state
+                    if turn_dict and turn_dict.get("pending_user"):
+                        pane_unwritten = True
+            elif state == "decision":
+                if (payload.get("agent_state") == "authenticating"
+                        and not payload.get("tool_confirmation_pending") and waiting_cnt == 0):
+                    substate = "authenticating"
+                    detail = "sign in required"
+                else:
+                    substate = "decision"
+                    pending_tool = (turn_dict.get("ask_question") or turn_dict.get("pending_tool")) if turn_dict else None
+                    if pending_tool:
+                        detail = str(pending_tool)
+                    elif waiting_roles:
+                        first_w = next((x for x in waiting_roles if x), "")
+                        detail = f"subagent waiting: {first_w}" if first_w else "subagent waiting for approval"
+                    elif waiting_cnt > 0:
+                        detail = "subagent waiting for approval"
+                    else:
+                        detail = "tool confirmation pending"
+            elif state == "error":
+                substate = "error"
+                if turn_dict:
+                    if turn_dict.get("error_msg") or str(turn_dict.get("status") or "").upper() == "ERROR":
+                        import turns
+                        t_state, t_detail = turns.agy_turn(turn_dict)
+                        if t_state in ("limit", "error"):
+                            state, substate, detail = t_state, t_state, t_detail
+                    elif turn_dict.get("text"):
+                        import turns
+                        detail = turns.last_line(turn_dict["text"])
+            elif state == "working":
+                if payload.get("agent_state") == "idle" and running_cnt > 0:
+                    substate = "subagents"
+                    first_r = next((x for x in running_roles if x), "")
+                    noun = "subagent" if running_cnt == 1 else "subagents"
+                    detail = f"{running_cnt} {noun} running" + (f": {first_r}" if first_r else "")
+            row["states"].append(state)
+            if detail:
+                row["details"].setdefault(state, detail)
+            if substate:
+                row["substates"].setdefault(state, substate)
             at = (st or {}).get("at")
             if at:
                 age = max(0, now - at)
                 row["since_s"] = age if row["since_s"] is None else min(row["since_s"], age)
-            cid = payload.get("conversation_id")
+            cid = payload.get("conversation_id") or None
             if cid and cid not in row["session_ids"]:
                 row["session_ids"].append(cid)
+            tpath = (turn_dict.get("transcript_path") if turn_dict else None) or _default_transcript(cid)
+            row["_panes_meta"].append((_rank(state), p["pane_id"], cid, tpath, pane_unwritten))
             m = payload.get("model") or {}
             row["model"] = row["model"] or (m.get("display_name") or m.get("id") if isinstance(m, dict) else None)
             cw = payload.get("context_window") or {}
@@ -328,9 +641,19 @@ def rows(now=None, reads=None):
         for row in by.values():
             if not row["agy"] and not row["tag"]:
                 continue                    # the host's other tmux sessions are not clanker's
-            from fleet import RANK          # "slots" stays [] for agy: it has no accounts
-            row["state"] = min(row["states"], key=lambda x: RANK.get(x, 9)) if row["states"] else "shell"
+            row["state"] = min(row["states"], key=_rank) if row["states"] else "shell"
             row["detail"] = row.pop("details").get(row["state"], "")
+            row["substate"] = row.pop("substates").get(row["state"], "")
+            meta = row.pop("_panes_meta")
+            if meta:
+                best = min(meta, key=lambda x: x[0])
+                row["pane_id"] = best[1]
+                row["conversation_id"] = best[2] or (row["session_ids"][0] if row["session_ids"] else None)
+                row["transcript_path"] = best[3] or _default_transcript(row["conversation_id"])
+                row["turn_unwritten"] = best[4]
+            else:
+                row["conversation_id"] = row["session_ids"][0] if row["session_ids"] else None
+                row["transcript_path"] = _default_transcript(row["conversation_id"])
             row["stuck"] = row["state"] == "working" and (row["since_s"] or 0) > STUCK_S
             del row["states"]
             out.append(row)
@@ -608,6 +931,28 @@ def attach_argv(host_name, name, user=None):
     return remote.ssh_argv(h, user, tty=True) + [f"tmux -u attach-session -t {remote.q('=' + name)}"]
 
 
+def attach_grouped_argv(host_name, name, user=None, group_session=None):
+    """ssh -t argv that attaches via a temporary remote grouped tmux session
+    (`clanker-web-<8hex>`) with `window-size largest` so a narrow WebUI client
+    does not shrink a desktop SSH client, cleaning up the grouped session on
+    exit. Falls back to direct attach if grouped session creation fails."""
+    h = remote.hosts()[host_name]
+    grp = group_session or f"clanker-web-{uuid.uuid4().hex[:8]}"
+    qt = remote.q("=" + name)
+    qtw = remote.q("=" + name + ":")
+    qg = remote.q(grp)
+    script = (
+        f"g={qg}; "
+        f"tmux has-session -t {qt} || exit 1; "
+        f"tmux set-option -t {qtw} window-size largest 2>/dev/null || true; "
+        f"if tmux -u new-session -d -t {qt} -s \"$g\" 2>/dev/null; then "
+        f"trap 'tmux kill-session -t \"=$g\" 2>/dev/null || true' EXIT HUP INT TERM; "
+        f"tmux -u attach-session -t \"=$g\"; "
+        f"else tmux -u attach-session -t {qt}; fi"
+    )
+    return remote.ssh_argv(h, user, tty=True) + [script]
+
+
 def attach(name, reads=None):
     """Put a person at a terminal inside the remote session (ssh -t … tmux attach).
     Replaces this process. Returns (ok, message) when it does not."""
@@ -636,7 +981,7 @@ def inspect(name, reads=None):
 
 def describe(row):
     what = {"working": "WORKING", "decision": "needs your decision", "waiting": "waiting for you",
-            "done": "done (its turn finished)",
+            "done": "done (its turn finished)", "error": "erroring", "limit": "hit usage limit",
             "starting": "starting", "unknown": "state unknown (no statusline payload)"}
     lines = [f"close '{row['name']}' on {row['host']}:"]
     if row["agy"]:

@@ -2,8 +2,10 @@
 
 import asyncio
 import base64
+import errno
 import hashlib
 import hmac
+import html as _html
 import json
 import logging
 import os
@@ -11,6 +13,7 @@ import pty
 import fcntl
 import re
 import secrets
+import signal
 import struct
 import subprocess
 import sys
@@ -26,7 +29,10 @@ from aiohttp import web, ClientSession
 
 log = logging.getLogger("clanker.serve")
 
-DATA_DIR = os.environ.get("CLANKER_DATA", "/data/clanker")
+
+def _data_dir():
+    """Resolve CLANKER_DATA at call time (Law 9)."""
+    return os.environ.get("CLANKER_DATA", "/data/clanker")
 
 # ─── Configuration ───
 PORT = int(os.environ.get("CLANKER_SERVE_PORT", "8899"))
@@ -93,19 +99,42 @@ HOST = os.environ.get("CLANKER_SERVE_HOST", "127.0.0.1")
 import webauth
 import accounts
 import claude_registry
+import vhost_proxy
 
-# Cookie secret — auto-generate and persist if not provided
-COOKIE_SECRET = os.environ.get("CLANKER_COOKIE_SECRET", "")
-if not COOKIE_SECRET:
-    _secret_path = os.path.join(DATA_DIR, ".cookie_secret")
-    if os.path.exists(_secret_path):
-        with open(_secret_path) as f:
-            COOKIE_SECRET = f.read().strip()
+# Cookie secret — resolved lazily at call time from CLANKER_COOKIE_SECRET or
+# $CLANKER_DATA/.cookie_secret (Law 9: never freeze CLANKER_DATA at import).
+_cookie_secret_cache = {}
+
+
+def _cookie_secret():
+    """Return the HMAC cookie secret, resolving CLANKER_DATA dynamically."""
+    if "COOKIE_SECRET" in globals() and globals()["COOKIE_SECRET"]:
+        return globals()["COOKIE_SECRET"]
+    env_sec = os.environ.get("CLANKER_COOKIE_SECRET", "")
+    if env_sec:
+        return env_sec
+    ddir = _data_dir()
+    if ddir in _cookie_secret_cache:
+        return _cookie_secret_cache[ddir]
+    secret_path = os.path.join(ddir, ".cookie_secret")
+    if os.path.exists(secret_path):
+        with open(secret_path) as f:
+            sec = f.read().strip()
     else:
-        COOKIE_SECRET = secrets.token_hex(32)
-        os.makedirs(os.path.dirname(_secret_path), exist_ok=True)
-        with open(_secret_path, "w") as f:
-            f.write(COOKIE_SECRET)
+        sec = secrets.token_hex(32)
+        os.makedirs(os.path.dirname(secret_path), exist_ok=True)
+        with open(secret_path, "w") as f:
+            f.write(sec)
+    _cookie_secret_cache[ddir] = sec
+    return sec
+
+
+def __getattr__(name):
+    if name == "DATA_DIR":
+        return _data_dir()
+    if name == "COOKIE_SECRET":
+        return _cookie_secret()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Claude Code progress indicators (in capture-pane content)
 PROGRESS_WORDS = [
@@ -129,7 +158,7 @@ def _sign_cookie(subject):
     """Create an HMAC-signed 7-day session cookie for an authenticated user."""
     expires = int(time.time()) + 86400 * 7  # 7 days
     payload = f"{subject}:{expires}"
-    sig = hmac.new(COOKIE_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    sig = hmac.new(_cookie_secret().encode(), payload.encode(), hashlib.sha256).hexdigest()
     return base64.urlsafe_b64encode(f"{payload}:{sig}".encode()).decode()
 
 
@@ -138,7 +167,7 @@ def _sign_setup(username, ttl=600):
     only after a correct password on a not-yet-activated account."""
     expires = int(time.time()) + ttl
     payload = f"setup:{username}:{expires}"
-    sig = hmac.new(COOKIE_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    sig = hmac.new(_cookie_secret().encode(), payload.encode(), hashlib.sha256).hexdigest()
     return base64.urlsafe_b64encode(f"{payload}:{sig}".encode()).decode()
 
 
@@ -147,7 +176,7 @@ def _verify_setup(cookie):
     try:
         decoded = base64.urlsafe_b64decode(cookie).decode()
         payload, sig = decoded.rsplit(":", 1)
-        expected = hmac.new(COOKIE_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+        expected = hmac.new(_cookie_secret().encode(), payload.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected):
             return None
         rest, expires_str = payload.rsplit(":", 1)
@@ -163,7 +192,7 @@ def _verify_cookie(cookie):
     try:
         decoded = base64.urlsafe_b64decode(cookie).decode()
         payload, sig = decoded.rsplit(":", 1)
-        expected = hmac.new(COOKIE_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+        expected = hmac.new(_cookie_secret().encode(), payload.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected):
             return None
         user, expires_str = payload.rsplit(":", 1)
@@ -182,9 +211,19 @@ def _is_https(request):
 
 
 async def handle_logout(request):
+    cookie = request.cookies.get("clanker_session")
+    if cookie:
+        user = _verify_cookie(cookie)
+        if user:
+            vhost_proxy.revoke_user(user)
     response = web.HTTPFound("/auth/login")
     response.del_cookie("clanker_session")
-    return response
+    raise response
+
+
+async def handle_go(request):
+    """GET /go/{slug} — mint single-use SSO ticket and redirect to proxied vhost."""
+    return await vhost_proxy.handle_go(request, _cookie_secret(), _is_https)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -196,7 +235,8 @@ async def auth_middleware(request, handler):
     """Only a valid signed session cookie grants access. The cookie is issued
     solely by handle_login_submit after a successful username + password + TOTP
     login. No token bypass, no OAuth, no trusted header."""
-    if (request.path == "/healthz" or request.path.startswith("/auth/")
+    if (request.path in ("/healthz", "/favicon.ico")
+            or request.path.startswith("/auth/")
             or request.path.startswith("/vendor/")):
         return await handler(request)
 
@@ -209,6 +249,11 @@ async def auth_middleware(request, handler):
 
     if request.path.startswith("/ws/") or request.path.startswith("/api/"):
         raise web.HTTPUnauthorized(text="Not authenticated")
+    if request.path.startswith("/go/"):
+        raw = getattr(request, "raw_path", request.path)
+        nxt = vhost_proxy.safe_clanker_next(raw)
+        if nxt != "/":
+            raise web.HTTPFound(f"/auth/login?next={quote(nxt, safe='')}")
     raise web.HTTPFound("/auth/login")
 
 
@@ -219,6 +264,24 @@ async def handle_healthz(request):
     (service active + healthz 200 + build advanced) had no real target.
     Returns the running BUILD_ID so a restart-after-deploy is provable."""
     return web.json_response({"ok": True, "build": BUILD_ID})
+
+
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="6" fill="#0C0A09"/>'
+    '<rect x="2" y="2" width="28" height="28" rx="5" fill="none" stroke="#C2410C" stroke-width="2"/>'
+    '<text x="16" y="22.5" text-anchor="middle" font-family="serif" font-size="20" fill="#FEF3C7">C</text>'
+    '</svg>'
+)
+
+
+async def handle_favicon(request):
+    """GET /favicon.ico — crisp inline SVG icon (unauthenticated, zero 404 console noise)."""
+    return web.Response(
+        text=_FAVICON_SVG,
+        content_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 # ── Login: username + password + TOTP (RFC 6238) ──
@@ -243,17 +306,27 @@ def _record_fail(username):
     _login_fails[username] = rec
 
 
-def _login_html(error="", info=""):
-    err = f'<div class="msg err">{error}</div>' if error else ""
-    nfo = f'<div class="msg info">{info}</div>' if info else ""
+def _login_html(error="", info="", next_path="", info_html=""):
+    err = f'<div class="msg err">{_html.escape(error, quote=True)}</div>' if error else ""
+    if info_html:
+        nfo = f'<div class="msg info">{info_html}</div>'
+    elif info:
+        nfo = f'<div class="msg info">{_html.escape(info, quote=True)}</div>'
+    else:
+        nfo = ""
+    nxt_input = (
+        f'<input type="hidden" name="next" value="{_html.escape(next_path, quote=True)}">'
+        if next_path and next_path != "/" else ""
+    )
     return f'''<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Clanker — Login</title>
+<link rel="stylesheet" href="/vendor/fonts.css">
 <style>
 body {{ background: #0C0A09; color: #FAFAF9; font-family: 'JetBrains Mono', monospace; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }}
 .login {{ background: #1C1917; padding: 40px; max-width: 380px; width: 90%; border-top: 3px solid #C2410C; }}
 h1 {{ font-family: 'Instrument Serif', Georgia, serif; color: #FEF3C7; margin: 0 0 24px; font-weight: 400; letter-spacing: 0.05em; }}
-label {{ display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: #78716C; margin-bottom: 6px; }}
+label {{ display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: #A39D94; margin-bottom: 6px; }}
 input {{ width: 100%; padding: 12px; background: #292524; border: 1px solid #57534E; color: #FAFAF9; font-family: inherit; font-size: 16px; margin-bottom: 16px; box-sizing: border-box; }}
 input:focus {{ border-color: #C2410C; outline: none; }}
 input#code {{ letter-spacing: 0.4em; text-align: center; }}
@@ -262,12 +335,13 @@ button:hover {{ background: #a33a0a; }}
 .msg {{ font-size: 12px; padding: 8px 10px; margin-bottom: 16px; }}
 .err {{ color: #FCA5A5; border-left: 2px solid #DC2626; background: rgba(220,38,38,0.08); }}
 .info {{ color: #FCD34D; border-left: 2px solid #C2410C; background: rgba(194,65,12,0.08); }}
-.hint {{ color: #57534E; font-size: 10px; margin-top: 14px; line-height: 1.5; }}
+.hint {{ color: #A39D94; font-size: 10px; margin-top: 14px; line-height: 1.5; }}
 </style></head><body>
 <div class="login">
   <h1>CL<span style="color:#C2410C">A</span>NKER</h1>
   {err}{nfo}
   <form method="POST" action="/auth/login" autocomplete="on">
+    {nxt_input}
     <label>Username</label>
     <input type="text" name="username" autocomplete="username" autofocus required>
     <label>Password</label>
@@ -286,12 +360,25 @@ async def handle_login(request):
     """GET /auth/login — show the login form."""
     if webauth.user_count() == 0:
         return web.Response(
-            text=_login_html(info="No account yet. Open the one-time setup link printed when the "
-                                  "server started (it contains a token), or run "
-                                  "<code>clanker serve-user add &lt;name&gt;</code> on the host."),
+            text=_login_html(
+                info_html="No account yet. Open the one-time setup link printed when the "
+                          "server started (it contains a token), or run "
+                          "<code>clanker serve-user add &lt;name&gt;</code> on the host."),
             content_type="text/html")
     err = "Invalid username, password, or code." if request.query.get("error") else ""
-    return web.Response(text=_login_html(error=err), content_type="text/html")
+    next_path = vhost_proxy.safe_clanker_next(request.query.get("next", ""))
+    return web.Response(text=_login_html(error=err, next_path=next_path), content_type="text/html")
+
+
+def _authenticate_login(username, password, code):
+    """Verify login off-loop with at most ONE PBKDF2 computation."""
+    if hasattr(webauth, "authenticate"):
+        return webauth.authenticate(username, password, code) or "fail"
+    if webauth.needs_totp_setup(username):
+        return "setup" if webauth.check_password(username, password) else "fail"
+    if webauth.verify_login(username, password, code):
+        return "ok"
+    return "fail"
 
 
 async def handle_login_submit(request):
@@ -300,47 +387,57 @@ async def handle_login_submit(request):
     username = (data.get("username") or "").strip()
     password = data.get("password") or ""
     code = (data.get("code") or "").strip().replace(" ", "")
+    next_path = vhost_proxy.safe_clanker_next(data.get("next", ""))
 
     wait = _lock_remaining(username)
     if wait:
         return web.Response(
-            text=_login_html(error=f"Too many attempts — wait {wait}s and retry."),
+            text=_login_html(error=f"Too many attempts — wait {wait}s and retry.", next_path=next_path),
             content_type="text/html", status=429)
 
+    outcome = await asyncio.to_thread(_authenticate_login, username, password, code)
+
     # Activated user: full three-factor login.
-    if webauth.verify_login(username, password, code):
+    if outcome == "ok":
         _login_fails.pop(username, None)
         log.info("Login OK: %s", username)
-        resp = web.HTTPFound("/")
+        resp = web.HTTPFound(next_path)
         resp.set_cookie(
             "clanker_session", _sign_cookie(username),
             max_age=86400 * 7, httponly=True, samesite="Lax",
             secure=_is_https(request))
-        return resp
+        raise resp
 
     # Password correct but authenticator not yet set up → first-time enrollment.
-    if webauth.check_password(username, password) and webauth.needs_totp_setup(username):
+    if outcome == "setup":
         _login_fails.pop(username, None)
         log.info("TOTP setup started: %s", username)
         resp = web.HTTPFound("/auth/setup")
         resp.set_cookie(
             "clanker_setup", _sign_setup(username),
             max_age=600, httponly=True, samesite="Lax", secure=_is_https(request))
-        return resp
+        raise resp
 
     _record_fail(username)
     log.warning("Login FAIL: user=%r", username or "(blank)")
-    raise web.HTTPFound("/auth/login?error=1")
+    fail_url = (f"/auth/login?error=1&next={quote(next_path, safe='')}"
+                if next_path != "/" else "/auth/login?error=1")
+    raise web.HTTPFound(fail_url)
 
 
 # ── First-time TOTP enrollment (scan QR in the browser, confirm a code) ──
 def _setup_html(username, secret, uri, error=""):
     import json as _json
-    err = f'<div class="msg err">{error}</div>' if error else ""
-    grouped = " ".join(secret[i:i + 4] for i in range(0, len(secret), 4))
+    err = f'<div class="msg err">{_html.escape(error, quote=True)}</div>' if error else ""
+    safe_user = _html.escape(str(username), quote=True)
+    grouped = _html.escape(
+        " ".join(secret[i:i + 4] for i in range(0, len(secret), 4)), quote=True
+    )
+    safe_uri_js = _json.dumps(uri).replace("</", "<\\/")
     return f'''<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Clanker — Set up 2FA</title>
+<link rel="stylesheet" href="/vendor/fonts.css">
 <script src="/vendor/qrcode.js"></script>
 <style>
 body {{ background: #0C0A09; color: #FAFAF9; font-family: 'JetBrains Mono', monospace; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }}
@@ -350,18 +447,18 @@ p {{ color: #A8A29E; font-size: 12px; line-height: 1.6; margin: 0 0 18px; }}
 .qr {{ background: #FAFAF9; padding: 12px; width: fit-content; margin: 0 auto 16px; }}
 .qr img {{ display: block; image-rendering: pixelated; }}
 .key {{ font-size: 12px; color: #FCD34D; text-align: center; letter-spacing: 0.15em; word-break: break-all; background: #292524; padding: 8px; margin-bottom: 18px; }}
-label {{ display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: #78716C; margin-bottom: 6px; }}
+label {{ display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: #A39D94; margin-bottom: 6px; }}
 input {{ width: 100%; padding: 12px; background: #292524; border: 1px solid #57534E; color: #FAFAF9; font: inherit; font-size: 16px; letter-spacing: 0.4em; text-align: center; margin-bottom: 16px; box-sizing: border-box; }}
 input:focus {{ border-color: #C2410C; outline: none; }}
 button {{ width: 100%; padding: 12px; background: #C2410C; color: #FEF3C7; border: none; font: inherit; font-size: 13px; cursor: pointer; text-transform: uppercase; letter-spacing: 0.1em; }}
 button:hover {{ background: #a33a0a; }}
 .msg {{ font-size: 12px; padding: 8px 10px; margin-bottom: 16px; }}
 .err {{ color: #FCA5A5; border-left: 2px solid #DC2626; background: rgba(220,38,38,0.08); }}
-.step {{ color: #78716C; font-size: 11px; }}
+.step {{ color: #A39D94; font-size: 11px; }}
 </style></head><body>
 <div class="box">
   <h1>Set up 2FA</h1>
-  <p class="step">Signed in as <b style="color:#FEF3C7">{username}</b>. One-time setup for your account.</p>
+  <p class="step">Signed in as <b style="color:#FEF3C7">{safe_user}</b>. One-time setup for your account.</p>
   {err}
   <p>1. Open <b>Google Authenticator</b> → add account → scan this QR (or enter the key below).</p>
   <div class="qr" id="qr"></div>
@@ -375,7 +472,7 @@ button:hover {{ background: #a33a0a; }}
 </div>
 <script>
   var qr = qrcode(0, 'M');
-  qr.addData({_json.dumps(uri)});
+  qr.addData({safe_uri_js});
   qr.make();
   document.getElementById('qr').innerHTML = qr.createImgTag(5, 0);
 </script>
@@ -391,11 +488,13 @@ async def handle_setup(request):
     return web.Response(text=_setup_html(username, secret, uri), content_type="text/html")
 
 
-def _recovery_codes_html(codes):
-    items = "".join(f"<code>{c}</code>" for c in codes)
+def _recovery_codes_html(codes, username=""):
+    items = "".join(f"<code>{_html.escape(str(c), quote=True)}</code>" for c in codes)
+    user_arg = _html.escape(str(username), quote=True) if username else "&lt;username&gt;"
     return f'''<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Clanker — Backup codes</title>
+<link rel="stylesheet" href="/vendor/fonts.css">
 <style>
 body {{ background: #0C0A09; color: #FAFAF9; font-family: 'JetBrains Mono', monospace; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }}
 .box {{ background: #1C1917; padding: 36px; max-width: 420px; width: 92%; border-top: 3px solid #65A30D; }}
@@ -411,7 +510,7 @@ a.btn:hover {{ background: #a33a0a; }}
   <h1>✓ 2FA enabled</h1>
   <p>Save these <b>backup codes</b> somewhere safe. Each works <b>once</b> in place of your authenticator code if you ever lose your phone.</p>
   <div class="codes">{items}</div>
-  <p class="warn">⚠ This is the only time they're shown. Regenerate anytime with <code>clanker serve-user recovery {""}</code>.</p>
+  <p class="warn">⚠ This is the only time they're shown. Regenerate anytime with <code>clanker serve-user recovery {user_arg}</code>.</p>
   <a class="btn" href="/">I've saved them — continue →</a>
 </div></body></html>'''
 
@@ -423,11 +522,13 @@ async def handle_setup_submit(request):
         raise web.HTTPFound("/auth/login")
     data = await request.post()
     code = (data.get("code") or "").strip().replace(" ", "")
-    recovery_codes = webauth.activate_totp(username, code)
+    recovery_codes = await asyncio.to_thread(webauth.activate_totp, username, code)
     if recovery_codes:
         log.info("TOTP activated: %s", username)
         # Log them in now, but show the one-time backup codes before the dashboard.
-        resp = web.Response(text=_recovery_codes_html(recovery_codes), content_type="text/html")
+        resp = web.Response(
+            text=_recovery_codes_html(recovery_codes, username=username),
+            content_type="text/html")
         resp.set_cookie(
             "clanker_session", _sign_cookie(username),
             max_age=86400 * 7, httponly=True, samesite="Lax", secure=_is_https(request))
@@ -454,30 +555,32 @@ def _bootstrap_open():
 
 
 def _register_html(token, error=""):
-    err = f'<div class="msg err">{error}</div>' if error else ""
+    err = f'<div class="msg err">{_html.escape(error, quote=True)}</div>' if error else ""
+    safe_token = _html.escape(str(token), quote=True)
     return f'''<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Clanker — Create account</title>
+<link rel="stylesheet" href="/vendor/fonts.css">
 <style>
 body {{ background: #0C0A09; color: #FAFAF9; font-family: 'JetBrains Mono', monospace; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }}
 .box {{ background: #1C1917; padding: 36px; max-width: 380px; width: 92%; border-top: 3px solid #C2410C; }}
 h1 {{ font-family: 'Instrument Serif', Georgia, serif; color: #FEF3C7; margin: 0 0 6px; font-weight: 400; }}
 .step {{ color: #C2410C; font-size: 10px; text-transform: uppercase; letter-spacing: 0.15em; margin-bottom: 20px; }}
-label {{ display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: #78716C; margin-bottom: 6px; }}
+label {{ display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: #A39D94; margin-bottom: 6px; }}
 input {{ width: 100%; padding: 12px; background: #292524; border: 1px solid #57534E; color: #FAFAF9; font: inherit; font-size: 16px; margin-bottom: 16px; box-sizing: border-box; }}
 input:focus {{ border-color: #C2410C; outline: none; }}
 button {{ width: 100%; padding: 12px; background: #C2410C; color: #FEF3C7; border: none; font: inherit; font-size: 13px; cursor: pointer; text-transform: uppercase; letter-spacing: 0.1em; }}
 button:hover {{ background: #a33a0a; }}
 .msg {{ font-size: 12px; padding: 8px 10px; margin-bottom: 16px; }}
 .err {{ color: #FCA5A5; border-left: 2px solid #DC2626; background: rgba(220,38,38,0.08); }}
-.hint {{ color: #57534E; font-size: 11px; margin-top: 14px; line-height: 1.5; }}
+.hint {{ color: #A39D94; font-size: 11px; margin-top: 14px; line-height: 1.5; }}
 </style></head><body>
 <div class="box">
   <h1>Create your account</h1>
-  <div class="step">Step 1 of 2 — account &nbsp;›&nbsp; <span style="color:#57534E">Step 2 — 2FA</span></div>
+  <div class="step">Step 1 of 2 — account &nbsp;›&nbsp; <span style="color:#A39D94">Step 2 — 2FA</span></div>
   {err}
   <form method="POST" action="/auth/register" autocomplete="on">
-    <input type="hidden" name="token" value="{token}">
+    <input type="hidden" name="token" value="{safe_token}">
     <label>Username</label>
     <input type="text" name="username" autocomplete="username" autofocus required>
     <label>Password (min 8 chars)</label>
@@ -492,7 +595,8 @@ button:hover {{ background: #a33a0a; }}
 
 def _bootstrap_closed_page():
     return ('<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Clanker</title>'
-            '<style>body{background:#0C0A09;color:#A8A29E;font-family:monospace;'
+            '<link rel="stylesheet" href="/vendor/fonts.css">'
+            '<style>body{background:#0C0A09;color:#A8A29E;font-family:\'JetBrains Mono\',monospace;'
             'display:flex;justify-content:center;align-items:center;min-height:100vh;text-align:center;padding:20px}'
             'a{color:#C2410C}</style></head><body><div>'
             'Account setup is closed (a user already exists, or no valid setup token).<br><br>'
@@ -526,7 +630,7 @@ async def handle_register_submit(request):
         return web.Response(text=_register_html(token, "Passwords do not match."),
                             content_type="text/html", status=400)
     try:
-        webauth.add_user(username, password)
+        await asyncio.to_thread(webauth.add_user, username, password)
     except ValueError as e:
         return web.Response(text=_register_html(token, str(e)),
                             content_type="text/html", status=400)
@@ -534,42 +638,36 @@ async def handle_register_submit(request):
     resp = web.HTTPFound("/auth/setup")
     resp.set_cookie("clanker_setup", _sign_setup(username),
                     max_age=600, httponly=True, samesite="Lax", secure=_is_https(request))
-    return resp
+    raise resp
 
 
 @web.middleware
 async def security_middleware(request, handler):
-    """Add security headers to all responses."""
-    response = await handler(request)
-    # WebSocket responses are already prepared by the time the handler returns;
-    # setting headers on them is a no-op at best, so skip.
-    if isinstance(response, web.WebSocketResponse):
-        return response
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    # The dashboard is a single live HTML doc with inline JS/CSS (no hashed asset
-    # filenames), and the JSON APIs return fresh data every poll. Without this,
-    # mobile browsers + the CDN cache the page heuristically and keep serving a
-    # STALE build — which is why new terminal features didn't appear after deploy.
-    # no-store forces a fresh fetch every load so a redeploy always takes effect.
-    # EXCEPT /vendor/: those libs change only with a repo update, and no-store
-    # made every phone page-load re-pull ~350KB of xterm.js through the tunnel
-    # (the single biggest "dashboard takes forever" cost, 2026-07-19).
-    if request.path.startswith("/vendor/"):
-        response.headers["Cache-Control"] = "public, max-age=604800"
-    elif request.path.startswith("/app/"):
-        # SPA assets change with every deploy (stable filenames), so no week-long
-        # /vendor/ cache — but no-store is wasteful too. no-cache lets the browser
-        # keep a copy and revalidate; the static handler answers with a cheap 304
-        # off Last-Modified/ETag when unchanged.
-        response.headers["Cache-Control"] = "no-cache"
-    else:
-        response.headers["Cache-Control"] = "no-store, must-revalidate"
-    # Build stamp so "did the deploy land?" is answerable with `curl -I`.
-    response.headers["X-Clanker-Build"] = BUILD_ID
-    if _is_https(request):
-        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    """Add security headers to all responses (including raised HTTP redirects)."""
+    def _apply_headers(resp):
+        # WebSocket responses are already prepared by the time the handler returns;
+        # setting headers on them is a no-op at best, so skip.
+        if isinstance(resp, web.WebSocketResponse):
+            return
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        if request.path.startswith("/vendor/"):
+            resp.headers["Cache-Control"] = "public, max-age=604800"
+        elif request.path.startswith("/app/"):
+            resp.headers["Cache-Control"] = "no-cache"
+        else:
+            resp.headers["Cache-Control"] = "no-store, must-revalidate"
+        resp.headers["X-Clanker-Build"] = BUILD_ID
+        if _is_https(request):
+            resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        _apply_headers(exc)
+        raise
+    _apply_headers(response)
     return response
 
 
@@ -615,7 +713,23 @@ class Cache:
 # TTL 300 > the refresher's 120s period: '/' serves warm cache always; the TTL
 # only matters as a staleness ceiling if the refresher task dies.
 _dashboard_cache = Cache(ttl=300)
-_status_cache = Cache(ttl=4)
+_status_cache = Cache(ttl=2)
+_status_locks = {}
+_panes_locks = {}
+_agy_locks = {}
+
+
+def _loop_lock(store):
+    """Per-event-loop asyncio.Lock for single-flight async caching (safe across
+    multiple asyncio.run() invocations in tests)."""
+    lid = id(asyncio.get_running_loop())
+    lock = store.get(lid)
+    if lock is None:
+        if len(store) > 8:
+            store.clear()
+        lock = asyncio.Lock()
+        store[lid] = lock
+    return lock
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -869,7 +983,8 @@ def _vocab_watch(registry, now, watch, alert=None):
     one clanker alert per REGISTRY_LOSS_REALERT_SECS naming the values. Returns
     the sorted unknown values (empty when the vocabulary is fully known)."""
     unknown = sorted({str(r.get("status")) for r in registry
-                      if r.get("status") not in REGISTRY_STATUS_TO_STATE})
+                      if r.get("status") not in (None, "")
+                      and r.get("status") not in REGISTRY_STATUS_TO_STATE})
     if not unknown:
         return unknown
     if (watch.get("alerted_at") is not None
@@ -1149,6 +1264,21 @@ def cleanup_web_sessions():
 # PTY Bridge
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _pty_preexec(slave_fd):
+    """Create a new session and acquire `slave_fd` as the child's controlling
+    terminal (TIOCSCTTY) so Linux delivers SIGWINCH on TIOCSWINSZ."""
+    def _preexec():
+        os.setsid()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except OSError:
+            try:
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            except OSError:
+                pass
+    return _preexec
+
+
 class PtyBridge:
     """Bridge between a WebSocket and a tmux session via a grouped session + PTY."""
 
@@ -1209,7 +1339,7 @@ class PtyBridge:
         self.proc = subprocess.Popen(
             ["tmux", "attach-session", "-t", self.web_session],
             stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
-            preexec_fn=os.setsid,
+            preexec_fn=_pty_preexec(slave_fd),
             env=env,
         )
         os.close(slave_fd)
@@ -1235,6 +1365,19 @@ class PtyBridge:
         if self.master_fd is not None:
             winsize = struct.pack("HHHH", rows, cols, 0, 0)
             fcntl.ioctl(self.master_fd, termios.TIOCSWINSZ, winsize)
+            # With TIOCSCTTY set, the kernel delivers SIGWINCH automatically to
+            # the foreground pgrp on TIOCSWINSZ. Fall back to killpg only if no
+            # foreground pgrp is attached.
+            if self.proc and self.proc.poll() is None:
+                try:
+                    pgrp = os.tcgetpgrp(self.master_fd)
+                except OSError:
+                    pgrp = 0
+                if pgrp <= 0:
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGWINCH)
+                    except OSError:
+                        pass
 
     def close(self):
         _active_bridges.discard(self.web_session)
@@ -1274,25 +1417,30 @@ class PtyBridge:
 
 
 class RemotePtyBridge(PtyBridge):
-    """An Antigravity session on a remote host (lib/agy.py): `ssh -t … tmux -u
-    attach-session -t =<name>` in a PTY. Nothing is created on this box's tmux and
-    nothing is left on the host: the attach ends with the ssh process. A resize of
-    the PTY reaches the remote tmux through ssh's window-change."""
+    """An Antigravity session on a remote host (lib/agy.py): grouped remote
+    tmux attach over `ssh -t` in a PTY with TIOCSCTTY so resize events reach
+    the remote tmux via ssh window-change without shrinking desktop clients."""
 
     def __init__(self, target_session, host, user, cols=120, rows=40):
         super().__init__(target_session, cols, rows)
         self.host, self.user = host, user
-        self.web_session = f"remote-{uuid.uuid4().hex[:8]}"   # never a local tmux session
+        # clanker-web-* prefix: ignored by remote agy.rows() AND never touched by local web-* reaper
+        self.web_session = f"clanker-web-{uuid.uuid4().hex[:8]}"
 
     def start(self):
         import agy
-        argv = agy.attach_argv(self.host, self.target, self.user)
+        if hasattr(agy, "attach_grouped_argv"):
+            argv = agy.attach_grouped_argv(
+                self.host, self.target, self.user, group_session=self.web_session
+            )
+        else:
+            argv = agy.attach_argv(self.host, self.target, self.user)
         master_fd, slave_fd = pty.openpty()
         fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
         env = os.environ.copy()
         env["TERM"] = "xterm-256color"
         self.proc = subprocess.Popen(argv, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
-                                     preexec_fn=os.setsid, env=env)
+                                     preexec_fn=_pty_preexec(slave_fd), env=env)
         os.close(slave_fd)
         self.master_fd = master_fd
         fcntl.fcntl(master_fd, fcntl.F_SETFL, fcntl.fcntl(master_fd, fcntl.F_GETFL) | os.O_NONBLOCK)
@@ -1322,15 +1470,29 @@ class RemotePtyBridge(PtyBridge):
 
 
 # ─── Antigravity (agy) sessions on remote hosts (lib/agy.py) ───
-# Read in an executor thread (ssh: ~20 ms on a kept connection, at most a few
-# seconds for a host that is down, then remembered down for 30 s) while the local
-# panes are read; a fault there never costs the local fleet its status.
-AGY_WEB_STATE = {"decision": ("waiting", "decision"), "waiting": ("waiting", ""), "done": ("done", ""),
-                 "working": ("working", ""), "starting": ("working", ""), "unknown": ("working", "")}
+# Shared 4s single-flight cache across handle_status, handle_panes,
+# handle_reader, handle_view, handle_terminal, and monitor_sessions. Zero SSH
+# when no agy hosts are configured.
+AGY_WEB_STATE = {
+    "decision": ("waiting", "decision"),
+    "error": ("waiting", "error"),
+    "limit": ("waiting", "limit"),
+    "waiting": ("waiting", ""),
+    "done": ("done", ""),
+    "working": ("working", ""),
+    "starting": ("working", ""),
+    "unknown": ("working", ""),
+}
+
+_agy_cache = {"rows": [], "usage": [], "down": [], "at": 0.0}
 
 
-def agy_status():
-    """(sessions, account_usage entries, unreachable) for /api/status."""
+def _invalidate_agy_cache():
+    _agy_cache["at"] = 0.0
+
+
+def _fetch_agy_raw():
+    """Sync fetch of all remote agy hosts -> (rows, usage, down). Zero SSH if none."""
     import agy
     try:
         if not agy.hosts():
@@ -1338,9 +1500,54 @@ def agy_status():
         reads = agy.read_all()
         rows, down = agy.rows(reads=reads)
         usage = agy.usage(reads, rows)
+        return rows, usage, down
     except Exception as e:                       # a malformed hosts: entry, a parse fault
         log.warning("agy status failed: %s", e)
         return [], [], [{"host": "?", "error": f"{type(e).__name__}: {e}"}]
+
+
+async def _agy_snapshot(max_age=4.0):
+    """Single-flight async snapshot of (rows, usage, down) cached for `max_age`s."""
+    now = time.monotonic()
+    if max_age > 0 and _agy_cache["at"] > 0 and (now - _agy_cache["at"]) < max_age:
+        return _agy_cache["rows"], _agy_cache["usage"], _agy_cache["down"]
+    lock = _loop_lock(_agy_locks)
+    async with lock:
+        now = time.monotonic()
+        if max_age > 0 and _agy_cache["at"] > 0 and (now - _agy_cache["at"]) < max_age:
+            return _agy_cache["rows"], _agy_cache["usage"], _agy_cache["down"]
+        rows, usage, down = await asyncio.to_thread(_fetch_agy_raw)
+        _agy_cache["rows"] = rows
+        _agy_cache["usage"] = usage
+        _agy_cache["down"] = down
+        _agy_cache["at"] = time.monotonic()
+        return rows, usage, down
+
+
+async def _find_agy_row(name, allow_refresh=True):
+    """Find a remote agy row by session name (following renames) via shared cache."""
+    import agy
+    rows, _usage, _down = await _agy_snapshot()
+    names = {r["name"]: r for r in rows if r.get("name")}
+    target = name if name in names else _renamed_to(name, names)
+    if target in names:
+        return names[target]
+    if allow_refresh and _agy_cache["at"] > 0:
+        try:
+            has_hosts = bool(agy.hosts())
+        except Exception:
+            has_hosts = False
+        if has_hosts:
+            rows, _usage, _down = await _agy_snapshot(max_age=0)
+            names = {r["name"]: r for r in rows if r.get("name")}
+            target = name if name in names else _renamed_to(name, names)
+            if target in names:
+                return names[target]
+    return None
+
+
+def _format_agy_status(rows, usage, down):
+    """Format raw (rows, usage, down) into /api/status (sessions, account_usage, down)."""
     by_host = {u["host"]: u for u in usage}     # agy has no accounts: one login per host
     keep = ("id", "status", "plan", "usable", "why", "warnings", "five_hour", "seven_day", "resets_at",
             "figure_at", "figure_source", "stale", "home", "sessions", "agent", "host", "email", "quota")
@@ -1349,15 +1556,23 @@ def agy_status():
         if not r.get("agy"):
             continue                             # agy exited: a shell on the host, not a session card
         state, sub = AGY_WEB_STATE.get(r["state"], ("working", ""))
-        if r["state"] == "waiting" and (r.get("detail") or "").endswith("?"):
+        row_sub = r.get("substate") or ""
+        if row_sub and not sub:
+            sub = row_sub
+        agents = int(r.get("agents") or 0)
+        if state == "working" and agents > 0 and not sub:
+            sub = "subagents"
+        if r["state"] == "waiting" and not sub and (r.get("detail") or "").endswith("?"):
             sub = "question"
         u = by_host.get(r["host"]) or {}
         pct = lambda v: round(v * 100) if isinstance(v, (int, float)) else None
+        cid = r.get("conversation_id") or ((r.get("session_ids") or [None])[0])
         out.append({
             "session": r["name"], "target": r["name"], "title": "", "command": "agy",
             "agent": "agy", "host": r["host"], "state": state, "substate": sub, "registered": True,
-            "agents": 0, "detail": r.get("detail") or "",
-            "preview": r.get("detail") or " · ".join(x for x in (r.get("model"), r["dir"]) if x),
+            "agents": agents, "detail": r.get("detail") or "",
+            "conversation_id": cid,
+            "preview": r.get("detail") or " · ".join(x for x in (r.get("model"), r.get("dir")) if x),
             "model": r.get("model"),
             "ctx": round(r["ctx"]) if isinstance(r.get("ctx"), (int, float)) else None,
             "b5h": pct(u.get("five_hour")), "b7d": pct(u.get("seven_day")), "size": "",
@@ -1367,6 +1582,15 @@ def agy_status():
             "lease": None, "managed": False, "project": r.get("project"),
             "since_s": r.get("since_s"), "stuck": r.get("stuck")})
     return out, [{k: u.get(k) for k in keep} for u in usage], down
+
+
+def agy_status():
+    """(sessions, account_usage entries, unreachable) for /api/status."""
+    rows, usage, down = _fetch_agy_raw()
+    return _format_agy_status(rows, usage, down)
+
+
+_DEFAULT_AGY_STATUS = agy_status
 
 
 def agy_session_target(name):
@@ -1379,22 +1603,28 @@ def agy_session_target(name):
         return None
 
 
+_DEFAULT_AGY_SESSION_TARGET = agy_session_target
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Routes
 # ══════════════════════════════════════════════════════════════════════════════
 
+_APP_ASSET_RE = re.compile(r"(/app/[A-Za-z0-9_./-]+\.(?:js|css))(?!\?v=)")
+
+
 def _stamp_assets(html):
-    """Version-stamp the /app/ asset URLs with the process BUILD_ID.
+    """Version-stamp all /app/*.js and /app/*.css URLs with the process BUILD_ID.
 
     The page itself is no-store, so every load carries current URLs; a build
     change forces every intermediary (browser heuristics, Cloudflare edge,
     bfcache-restored documents doing a late fetch) to refetch the assets.
     Without this, 'did the deploy land on the phone' was unanswerable
     (operator hit exactly that, 2026-07-19)."""
-    for asset in ("app/app.css", "app/app.js", "app/livewatch.js",
-                  "app/live.js", "app/reader.js"):
-        html = html.replace(f"/{asset}", f"/{asset}?v={BUILD_ID}")
-    return html
+    return _APP_ASSET_RE.sub(rf"\1?v={BUILD_ID}", html)
+
+
+_stamp_app_urls = _stamp_assets
 
 
 async def handle_index(request):
@@ -1423,22 +1653,56 @@ async def handle_index(request):
     return resp
 
 
-def account_fields(rec, sl, ls):
+def _read_proc_env(pid, env_cache=None):
+    """Read /proc/<pid>/environ at most once per PID per sweep. Returns (ok, env_dict)."""
+    if env_cache is not None and pid in env_cache:
+        return env_cache[pid]
+    try:
+        with open(f"/proc/{int(pid)}/environ", "rb") as f:
+            raw = f.read().split(b"\0")
+        parsed = {}
+        for item in raw:
+            if b"=" in item:
+                k, v = item.split(b"=", 1)
+                parsed[k.decode(errors="replace")] = v.decode(errors="replace")
+        res = (True, parsed)
+    except (OSError, ValueError, TypeError):
+        res = (False, {})
+    if env_cache is not None:
+        env_cache[pid] = res
+    return res
+
+
+def account_fields(rec, sl, ls, env_cache=None):
     """The account slot, lease and clanker marker of one session, read from its
     process (CLAUDE_CONFIG_DIR, CLANKER_SESSION) and the registry dir that holds
     its record — never from a state file (docs/SESSION-ACCOUNTS.md 5.4)."""
     if not rec:
         return {"account": None, "lease": None, "managed": False}
-    s = accounts.slot_of_pid(rec["pid"], sl)
+    pid = rec["pid"]
+    if env_cache is not None:
+        ok, env = _read_proc_env(pid, env_cache)
+        if ok:
+            cfg = env.get("CLAUDE_CONFIG_DIR") or None
+            s = accounts.slot_of_dir(cfg, sl)
+            if s is None:
+                s = {"id": "?", "real": accounts._real(cfg), "plan": None, "home": False,
+                     "usable": False, "why": f"config dir {cfg} is not a known slot", "warnings": []}
+            managed = "CLANKER_SESSION" in env
+        else:
+            s = None
+            managed = False
+    else:
+        s = accounts.slot_of_pid(pid, sl)
+        managed = accounts.proc_env_value(pid, "CLANKER_SESSION") is not None
     if s is None and rec.get("slot"):
         s = accounts.get(rec["slot"], sl)
     acct = None if s is None else {
         "slot": s["id"], "plan": s.get("plan"), "five_hour": s.get("five_hour"),
         "seven_day": s.get("seven_day"), "single": bool(s.get("single"))}
-    l = accounts.lease_of_pid(rec["pid"], ls)
+    l = accounts.lease_of_pid(pid, ls)
     lease = None if not l else {"id": l.get("id"), "kind": l.get("kind") or "job",
                                 "holder": l.get("holder"), "warnings": len(l.get("warnings") or [])}
-    managed = accounts.proc_env_value(rec["pid"], "CLANKER_SESSION") is not None
     return {"account": acct, "lease": lease, "managed": managed}
 
 
@@ -1465,28 +1729,23 @@ def _slots_and_leases():
     return sl, ls
 
 
-async def handle_status(request):
-    """Return current tmux session status (cached 2s)."""
-    cached = _status_cache.get()
-    if cached:
-        resp = web.json_response(cached)
-        resp.enable_compression()
-        return resp
-
-    # the remote hosts are read in a thread while the local panes are read below
-    agy_future = asyncio.get_running_loop().run_in_executor(None, agy_status)
+def _collect_local_status():
+    """Synchronous sweep of local tmux panes, registry, and accounts (runs off-loop)."""
     panes = list_panes()
     sl, ls = _slots_and_leases()
     registry = claude_registry.read_all(sl)
+    env_cache = {}
     sessions = []
     matched_pids = set()
+    now_ts = time.time()
     for p in panes:
         if p["command"] != "claude":
             continue
         rec = registry_record(p, registry)
         if rec is not None:
             matched_pids.add(rec.get("pid"))
-        state = detect_session_state(p, registry)
+        state = ("waiting" if rec is None
+                 else REGISTRY_STATUS_TO_STATE.get(rec.get("status"), UNKNOWN_STATUS_STATE))
         # 12 lines: enough to see a dialog/banner/agent-tree for substates,
         # not just the 3-line preview.
         preview = capture_pane_tail(p["target"], lines=12)
@@ -1498,17 +1757,10 @@ async def handle_status(request):
         elif state == "working":
             wsub, agents, _ = classify_working_state(preview)
             substate = "" if wsub == "working" else wsub
-        # what it is doing: Claude's newest action line (● Bash(…), ● Update(…)), never the
-        # chrome under the prompt box (the 2026-11-30 walk: every working card read
-        # "⏵⏵ bypass permissions on (shift+tab to cycle)")
-        preview_line = _last_activity_line(_SGR_RE.sub("", preview))[:120]
-        # Statusline chips (items 2+4): the pane bottom carries Claude Code's
-        # statusline — "<model> | ctx:NN%/1M | <branch> | … | 5h:NN% ↻ | 7d:NN% …".
-        # Parse it off the preview we already captured (no extra capture-pane).
+        plain_preview = _SGR_RE.sub("", preview)
+        preview_line = _last_activity_line(plain_preview)[:120]
         model = ctx = b5h = b7d = None
-        # bottom-up: the statusline is the pane's last line — prefer it over any
-        # coincidental "ctx:" text higher up in the captured conversation.
-        for line in reversed(_SGR_RE.sub("", preview).split("\n")):
+        for line in reversed(plain_preview.split("\n")):
             if "ctx:" not in line:
                 continue
             m = re.search(r"ctx:(\d+)%", line)
@@ -1531,10 +1783,8 @@ async def handle_status(request):
             "command": p["command"],
             "state": state,
             "substate": substate,
-            "detail": detail,                     # the question, the summary line or the error
-            "since_s": round(max(0, time.time() - changed)) if changed else None,
-            # False = claude pane with no live registry record: no REPL is
-            # running there (startup/trust dialog, `claude agents`, a -p run).
+            "detail": detail,
+            "since_s": round(max(0, now_ts - changed)) if changed else None,
             "registered": rec is not None,
             "agents": agents,
             "preview": detail or preview_line,
@@ -1543,25 +1793,58 @@ async def handle_status(request):
             "b5h": b5h,
             "b7d": b7d,
             "size": f"{p['width']}x{p['height']}",
-            **account_fields(rec, sl, ls),
+            **account_fields(rec, sl, ls, env_cache=env_cache),
         })
 
-    # The sessions no pane owns — `claude` background jobs. Without this the
-    # list is only as complete as tmux is, and a bg job is nowhere in tmux.
     sessions.extend(paneless_sessions(registry, matched_pids,
-                                      annotate=lambda r: account_fields(r, sl, ls)))
+                                      annotate=lambda r: account_fields(r, sl, ls, env_cache=env_cache)))
+    return sessions, sl, accounts.enabled()
 
-    try:
-        agy_sessions, agy_usage, agy_down = await asyncio.wait_for(agy_future, timeout=20)
-    except Exception as e:
-        log.warning("agy status: %s", e)
-        agy_sessions, agy_usage, agy_down = [], [], [{"host": "?", "error": str(e) or type(e).__name__}]
-    usage_rows = account_usage(sl, sessions) + agy_usage
-    sessions.extend(agy_sessions)
-    result = {"sessions": sessions, "ntfy_configured": bool(NTFY_TOPIC),
-              "accounts": accounts.enabled(), "account_usage": usage_rows,
-              "unreachable": agy_down}
-    _status_cache.set(result)
+
+async def handle_status(request):
+    """Return current tmux + remote agy session status (single-flight, cached 2s)."""
+    cached = _status_cache.get()
+    if cached:
+        resp = web.json_response(cached)
+        resp.enable_compression()
+        return resp
+
+    lock = _loop_lock(_status_locks)
+    async with lock:
+        cached = _status_cache.get()
+        if cached:
+            resp = web.json_response(cached)
+            resp.enable_compression()
+            return resp
+
+        async def _get_agy():
+            if agy_status is not _DEFAULT_AGY_STATUS:
+                return await asyncio.to_thread(agy_status)
+            rows, usage, down = await _agy_snapshot()
+            return _format_agy_status(rows, usage, down)
+
+        local_task = asyncio.to_thread(_collect_local_status)
+        agy_task = asyncio.wait_for(_get_agy(), timeout=20)
+        (sessions, sl, acct_enabled), agy_res = await asyncio.gather(
+            local_task, agy_task, return_exceptions=True
+        )
+        if isinstance(sessions, BaseException):
+            raise sessions
+        if isinstance(agy_res, BaseException):
+            log.warning("agy status: %s", agy_res)
+            agy_sessions, agy_usage, agy_down = (
+                [], [], [{"host": "?", "error": str(agy_res) or type(agy_res).__name__}]
+            )
+        else:
+            agy_sessions, agy_usage, agy_down = agy_res
+
+        usage_rows = account_usage(sl, sessions) + agy_usage
+        sessions.extend(agy_sessions)
+        result = {"sessions": sessions, "ntfy_configured": bool(NTFY_TOPIC),
+                  "accounts": acct_enabled, "account_usage": usage_rows,
+                  "unreachable": agy_down}
+        _status_cache.set(result)
+
     resp = web.json_response(result)
     resp.enable_compression()
     return resp
@@ -1569,8 +1852,8 @@ async def handle_status(request):
 
 async def handle_reader(request):
     """Reader mode (mobile flagship, 2026-07-19): the session transcript's tail
-    as message units — see lib/reader.py + docs/MOBILE-READER.md. Incremental
-    via ?offset=<byte>; resolution + parsing run off-loop (subprocess + file IO)."""
+    as message units — see lib/reader.py + docs/MOBILE-READER.md. Supports both
+    local Claude Code sessions and remote Antigravity (`agy`) sessions."""
     name = request.match_info["session"]
     if name.startswith("web-") or not _SESSION_NAME_RE.match(name):
         return web.json_response({"error": "invalid session name"}, status=400)
@@ -1580,38 +1863,68 @@ async def handle_reader(request):
     before = int(before_raw) if before_raw.isdigit() else None
     import reader as _reader
     path = await asyncio.to_thread(_reader.resolve_transcript, name)
-    if not path:
-        return web.json_response(
-            {"units": [], "offset": 0, "reset": True, "error": "no-transcript"})
-    if before is not None:
-        out = await asyncio.to_thread(_reader.parse_window, path, before)
-    else:
-        out = await asyncio.to_thread(_reader.parse_tail, path, offset)
-    out["session"] = name
-    resp = web.json_response(out)
-    resp.enable_compression()
-    return resp
+    if path:
+        if before is not None:
+            out = await asyncio.to_thread(_reader.parse_window, path, before)
+        else:
+            out = await asyncio.to_thread(_reader.parse_tail, path, offset)
+        out = dict(out)
+        out["session"] = name
+        out["agent"] = "cc"
+        resp = web.json_response(out)
+        resp.enable_compression()
+        return resp
+
+    # Remote Antigravity (agy) session lookup via shared _agy_snapshot()
+    agy_row = await _find_agy_row(name)
+    if agy_row is not None:
+        host_name = agy_row.get("host")
+        user = agy_row.get("user")
+        cid = agy_row.get("conversation_id") or ((agy_row.get("session_ids") or [None])[0])
+        remote_path = agy_row.get("transcript_path") or ""
+        if not remote_path and cid and hasattr(_reader, "resolve_remote_agy_transcript"):
+            remote_path = await asyncio.to_thread(
+                _reader.resolve_remote_agy_transcript,
+                host_name, user, cid=cid, fallback_path=agy_row.get("transcript_path"),
+            )
+        if not remote_path and cid and "/" not in str(cid) and ".." not in str(cid):
+            remote_path = f"~/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl"
+        if not remote_path:
+            return web.json_response(
+                {"units": [], "offset": 0, "reset": True, "error": "no-transcript",
+                 "session": agy_row.get("name") or name, "agent": "agy"})
+        if before is not None:
+            if not hasattr(_reader, "parse_remote_window"):
+                return web.json_response(
+                    {"units": [], "start": 0, "at_start": True, "error": "remote-reader-unavailable",
+                     "session": agy_row.get("name") or name, "agent": "agy"})
+            out = await asyncio.to_thread(
+                _reader.parse_remote_window, host_name, user, remote_path, before
+            )
+        else:
+            if not hasattr(_reader, "parse_remote_tail"):
+                return web.json_response(
+                    {"units": [], "offset": 0, "reset": True, "error": "remote-reader-unavailable",
+                     "session": agy_row.get("name") or name, "agent": "agy"})
+            out = await asyncio.to_thread(
+                _reader.parse_remote_tail, host_name, user, remote_path, offset
+            )
+        out = dict(out)
+        out["session"] = agy_row.get("name") or name
+        out["agent"] = "agy"
+        resp = web.json_response(out)
+        resp.enable_compression()
+        return resp
+
+    return web.json_response(
+        {"units": [], "offset": 0, "reset": True, "error": "no-transcript", "agent": "cc"})
 
 
 _panes_cache = Cache(ttl=4)
 
-async def handle_panes(request):
-    """Return per-Claude-pane state + captured content for the tiled monitor view.
 
-    ?sessions=a,b,c (the tiles the client is actually showing) restricts the
-    EXPENSIVE capture_pane_tail(40 lines) to those sessions — every claude pane is
-    still returned with its cheap state, so the tile switcher's session list stays
-    complete, but off-screen panes carry empty content instead of a 40-line grab.
-    The cache is keyed by the (normalized) selection so distinct views don't clobber."""
-    sel_raw = request.query.get("sessions", "")
-    sel = {s for s in sel_raw.split(",") if s} if sel_raw else None
-    cache_key = ",".join(sorted(sel)) if sel else ""
-    cached = _panes_cache.get(cache_key)
-    if cached:
-        resp = web.json_response(cached)
-        resp.enable_compression()
-        return resp
-
+def _collect_local_panes(sel):
+    """Sync sweep of local Claude panes for /api/panes (runs off-loop)."""
     panes = list_panes()
     registry = read_session_registry()
     result = []
@@ -1619,19 +1932,72 @@ async def handle_panes(request):
         if p["session"].startswith("web-") or p["command"] != "claude":
             continue
         state = detect_session_state(p, registry)
-        # Only pay the 40-line capture for panes the client is actually showing.
         content = (capture_pane_tail(p["target"], lines=40)
                    if sel is None or p["session"] in sel else "")
         result.append({
             "session": p["session"],
             "target": p["target"],
+            "command": p["command"],
+            "agent": "cc",
+            "remote": False,
             "state": state,
             "content": content,
             "width": p["width"],
             "height": p["height"],
         })
+    return result
 
-    _panes_cache.set(result, cache_key)
+
+async def handle_panes(request):
+    """Return per-pane state + captured content for the tiled monitor view,
+    including both local Claude Code panes and remote Antigravity (`agy`) sessions."""
+    sel_raw = request.query.get("sessions", "")
+    sel = {s for s in sel_raw.split(",") if s} if sel_raw else None
+    cache_key = ",".join(sorted(sel)) if sel else ""
+    cached = _panes_cache.get(cache_key)
+    if cached is not None:
+        resp = web.json_response(cached)
+        resp.enable_compression()
+        return resp
+
+    lock = _loop_lock(_panes_locks)
+    async with lock:
+        cached = _panes_cache.get(cache_key)
+        if cached is not None:
+            resp = web.json_response(cached)
+            resp.enable_compression()
+            return resp
+
+        local_task = asyncio.to_thread(_collect_local_panes, sel)
+        agy_task = _agy_snapshot()
+        result, agy_snap = await asyncio.gather(local_task, agy_task, return_exceptions=True)
+        if isinstance(result, BaseException):
+            raise result
+        if not isinstance(agy_snap, BaseException):
+            agy_rows, _usage, _down = agy_snap
+            for r in agy_rows:
+                if not r.get("agy"):
+                    continue
+                state, sub = AGY_WEB_STATE.get(r["state"], ("working", ""))
+                row_sub = r.get("substate") or ""
+                if row_sub and not sub:
+                    sub = row_sub
+                result.append({
+                    "session": r["name"],
+                    "target": r["name"],
+                    "command": "agy",
+                    "agent": "agy",
+                    "host": r["host"],
+                    "remote": True,
+                    "state": state,
+                    "substate": sub,
+                    "project": r.get("project"),
+                    "content": "",
+                    "width": 120,
+                    "height": 40,
+                })
+        _panes_cache.set(result, cache_key)
+
     resp = web.json_response(result)
     resp.enable_compression()
     return resp
@@ -1766,9 +2132,9 @@ def _ws_origin_ok(request):
     return host in allowed
 
 
-# New-session names: a leading alnum then alnum/_/- , <=32 chars. Rejects anything
+# New-session names: a leading alnum then alnum/_/- , <=64 chars. Rejects anything
 # that could flag-inject into `tmux new-session` (no leading '-', no spaces/specials).
-_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
 async def handle_session_new(request):
@@ -1899,6 +2265,7 @@ async def _session_new_agy(request, data):
 
     result = await asyncio.to_thread(_create)
     _status_cache.set(None)
+    _invalidate_agy_cache()
     if result.get("error"):
         return web.json_response(result, status=409 if "exists" in result["error"] else 400)
     log.info("New agy session %s (project %s, host %s) created by %s", result["session"], project,
@@ -2280,11 +2647,277 @@ async def handle_ws_sysmon(request):
     return ws
 
 
+_STREAM_ENDED = object()
+_pane_watchers = {}  # (loop_id, kind, key) -> _PaneWatcher
+
+
+def _pane_is_alternate(target):
+    """True when the local tmux pane sits on the alternate screen (TUI)."""
+    try:
+        alt = subprocess.run(["tmux", "display", "-p", "-t", target, "#{alternate_on}"],
+                             capture_output=True, text=True, timeout=3)
+        return alt.stdout.strip() == "1"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _remote_capture_pane(host_name, user, session_name):
+    """One remote tmux capture-pane check over SSH. Returns (alive, content_or_None)."""
+    import remote
+    h = remote.hosts().get(host_name)
+    if not h:
+        return False, ""
+    t_sess = remote.q("=" + session_name)
+    t_pane = remote.q("=" + session_name + ":")
+    script = (
+        f"tmux has-session -t {t_sess} 2>/dev/null || exit 3; "
+        f"tmux capture-pane -p -e -t {t_pane} 2>/dev/null"
+    )
+    try:
+        p = remote.run(h, script, user=user, timeout=8)
+    except remote.RemoteError:
+        return True, None
+    except Exception:
+        return True, None
+    if p.returncode == 3:
+        return False, ""
+    return True, p.stdout
+
+
+_DEFAULT_REMOTE_CAPTURE_PANE = _remote_capture_pane
+
+
+def _remote_tmux_input(host_name, user, session_name, argv, heal_mode=True):
+    """Deliver ONE send-keys burst to a remote agy tmux pane. Returns (ok, err)."""
+    import remote
+    h = remote.hosts().get(host_name)
+    if not h:
+        return False, f"unknown remote host '{host_name}'"
+    t = remote.q("=" + session_name + ":")
+    quoted_args = " ".join(remote.q(a) for a in argv)
+    if heal_mode:
+        script = (
+            f'if [ "$(tmux display -p -t {t} \'#{{pane_in_mode}}\' 2>/dev/null)" = "1" ]; then '
+            f"tmux send-keys -X -t {t} cancel 2>/dev/null; fi; "
+            f"tmux send-keys -t {t} {quoted_args}"
+        )
+    else:
+        script = f"tmux send-keys -t {t} {quoted_args}"
+    try:
+        p = remote.run(h, script, user=user, timeout=max(VIEW_INPUT_TIMEOUT + 3, 5), retry_down=True)
+    except remote.RemoteError as e:
+        return False, str(e)[:200]
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"[:200]
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout or "").strip()[:200] or f"rc={p.returncode}"
+    return True, ""
+
+
+class _PaneWatcher:
+    """Shared per-pane capture loop fanned out to all concurrent /ws/view viewers."""
+
+    def __init__(self, key, session_name, target=None, host=None, user=None):
+        self.key = key
+        self.session_name = session_name
+        self.target = target
+        self.host = host
+        self.user = user
+        self.is_remote = host is not None
+        self.subscribers = set()
+        self.last_content = ""
+        self.task = None
+
+    def subscribe(self):
+        q = asyncio.Queue(maxsize=4)
+        self.subscribers.add(q)
+        if self.last_content:
+            q.put_nowait(self.last_content)
+        if self.task is None or self.task.done():
+            coro = self._run_remote() if self.is_remote else self._run_local()
+            self.task = asyncio.create_task(coro)
+        return q
+
+    def unsubscribe(self, q):
+        self.subscribers.discard(q)
+        if not self.subscribers:
+            _pane_watchers.pop(self.key, None)
+            if self.task and not self.task.done():
+                self.task.cancel()
+
+    def _publish(self, item):
+        for q in list(self.subscribers):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
+    async def _run_local(self):
+        idle = 0
+        empties = 0
+        gone_rounds = 0
+        try:
+            while self.subscribers:
+                try:
+                    content = await asyncio.to_thread(capture_pane_ansi, self.target, False)
+                except Exception as e:
+                    log.warning("View capture failed for %s: %s", self.session_name, e)
+                    content = ""
+                if content:
+                    empties = 0
+                    gone_rounds = 0
+                else:
+                    empties += 1
+                    if empties >= VIEW_EMPTY_RECHECK:
+                        empties = 0
+                        try:
+                            panes = {p["session"]: p["target"]
+                                     for p in await asyncio.to_thread(list_panes)}
+                        except Exception:
+                            panes = {}
+                        if (self.session_name not in panes
+                                and _renamed_to(self.session_name, panes) in panes):
+                            new_name = _renamed_to(self.session_name, panes)
+                            log.info("View session renamed: %s -> %s", self.session_name, new_name)
+                            self.session_name = new_name
+                        if self.session_name in panes:
+                            gone_rounds = 0
+                            if panes[self.session_name] != self.target:
+                                log.info("View target moved for %s: %s -> %s",
+                                         self.session_name, self.target, panes[self.session_name])
+                                self.target = panes[self.session_name]
+                        else:
+                            gone_rounds += 1
+                            if gone_rounds >= 2:
+                                log.info("View stream ended for %s (session gone)", self.session_name)
+                                break
+                if content != self.last_content:
+                    self.last_content = content
+                    self._publish(content)
+                    idle = 0
+                else:
+                    idle += 1
+                await asyncio.sleep(0.05 if idle < 10 else 0.2)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            _pane_watchers.pop(self.key, None)
+            self._publish(_STREAM_ENDED)
+
+    async def _run_remote(self):
+        import remote
+        try:
+            # Prefer a single persistent SSH capture loop over per-tick SSH spawns.
+            if _remote_capture_pane is _DEFAULT_REMOTE_CAPTURE_PANE:
+                h = remote.hosts().get(self.host)
+                if h is not None:
+                    t_sess = remote.q("=" + self.session_name)
+                    t_pane = remote.q("=" + self.session_name + ":")
+                    script = (
+                        f"while tmux has-session -t {t_sess} 2>/dev/null; do "
+                        f"tmux capture-pane -p -e -t {t_pane} 2>/dev/null; "
+                        f"printf '\\036'; sleep 0.35; done"
+                    )
+                    proc = None
+                    try:
+                        argv = remote.ssh_argv(h, self.user) + [script]
+                        proc = await asyncio.create_subprocess_exec(
+                            *argv,
+                            stdin=asyncio.subprocess.DEVNULL,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        buf = b""
+                        got_frame = False
+                        while self.subscribers:
+                            chunk = await proc.stdout.read(65536)
+                            if not chunk:
+                                break
+                            buf += chunk
+                            while b"\x1e" in buf:
+                                raw, buf = buf.split(b"\x1e", 1)
+                                got_frame = True
+                                content = raw.decode("utf-8", "replace")
+                                if content != self.last_content:
+                                    self.last_content = content
+                                    self._publish(content)
+                            if len(buf) > 1024 * 1024:
+                                buf = buf[-262144:]
+                        rc = await proc.wait()
+                        if got_frame and rc == 0:
+                            log.info("Remote view stream ended for %s (session gone)", self.session_name)
+                            return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        log.debug("Remote persistent view for %s fell back to polling: %s",
+                                  self.session_name, e)
+                    finally:
+                        if proc and proc.returncode is None:
+                            try:
+                                proc.terminate()
+                                await asyncio.wait_for(proc.wait(), timeout=2)
+                            except Exception:
+                                try:
+                                    proc.kill()
+                                except ProcessLookupError:
+                                    pass
+
+            # Throttled remote.run fallback (also used when _remote_capture_pane is stubbed)
+            idle = 0
+            gone_rounds = 0
+            while self.subscribers:
+                alive, content = await asyncio.to_thread(
+                    _remote_capture_pane, self.host, self.user, self.session_name
+                )
+                if not alive:
+                    gone_rounds += 1
+                    if gone_rounds >= 2:
+                        log.info("Remote view stream ended for %s (session gone)", self.session_name)
+                        break
+                else:
+                    gone_rounds = 0
+                    if content is not None and content != self.last_content:
+                        self.last_content = content
+                        self._publish(content)
+                        idle = 0
+                    else:
+                        idle += 1
+                await asyncio.sleep(0.35 if idle < 10 else 0.6)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            _pane_watchers.pop(self.key, None)
+            self._publish(_STREAM_ENDED)
+
+
+def _get_pane_watcher(session_name, target=None, host=None, user=None):
+    lid = id(asyncio.get_running_loop())
+    key = (lid, "remote", host, session_name) if host else (lid, "local", session_name)
+    watcher = _pane_watchers.get(key)
+    if watcher is None:
+        watcher = _PaneWatcher(key, session_name, target=target, host=host, user=user)
+        _pane_watchers[key] = watcher
+    return watcher
+
+
+def _parse_dim(raw, default, lo, hi):
+    try:
+        return max(lo, min(hi, int(raw)))
+    except (TypeError, ValueError):
+        return default
+
+
 async def handle_view(request):
     """WebSocket handler for non-invasive terminal viewing via capture-pane + send-keys.
 
-    No grouped sessions. No PTY bridge. Zero impact on original terminal sizing.
-    Streams ANSI content every 200ms, accepts input as send-keys.
+    Supports both local Claude Code panes and remote Antigravity (`agy`) sessions,
+    sharing one capture poller per pane across concurrent viewers.
     """
     global _view_count
     if not _ws_origin_ok(request):
@@ -2295,120 +2928,82 @@ async def handle_view(request):
 
     session_name = request.match_info["session"]
 
-    valid_sessions = {p["session"]: p["target"] for p in list_panes() if not p["session"].startswith("web-")}
+    panes = await asyncio.to_thread(list_panes)
+    valid_sessions = {p["session"]: p["target"] for p in panes if not p["session"].startswith("web-")}
     if session_name not in valid_sessions:
         session_name = _renamed_to(session_name, valid_sessions)
-    if session_name not in valid_sessions:
+
+    remote_row = None
+    if session_name not in valid_sessions and not session_name.startswith("web-") \
+            and _SESSION_NAME_RE.match(session_name):
+        remote_row = await _find_agy_row(session_name)
+
+    if session_name not in valid_sessions and remote_row is None:
         await ws.close(message=b"Invalid session")
         return ws
     if _view_count >= MAX_VIEWS:
         await ws.close(message=b"Too many active viewers")
         return ws
 
-    target = valid_sessions[session_name]
-    log.info("View opened: %s (capture-pane mode)", session_name)
+    is_remote = remote_row is not None
+    if is_remote:
+        session_name = remote_row.get("name") or session_name
+        remote_host = remote_row["host"]
+        remote_user = remote_row.get("user")
+        target = session_name
+        is_tui = True
+        log.info("View opened: %s (remote agy on %s)", session_name, remote_host)
+    else:
+        remote_host = None
+        remote_user = None
+        target = valid_sessions[session_name]
+        is_tui = await asyncio.to_thread(_pane_is_alternate, target)
+        log.info("View opened: %s (capture-pane mode)", session_name)
 
-    # Tell the client whether this pane is a full-screen TUI (on the alternate
-    # screen — Claude, vim, btop…). Only those handle mouse-wheel scrolling, so the
-    # client uses wheel events (smooth, line-granular) for them and plain native
-    # scroll for a shell — a shell never receives stray mouse bytes.
+    # `ack: True` advertises the verified-input protocol so a client can tell a
+    # server that confirms delivery from one that cannot.
     try:
-        _alt = subprocess.run(["tmux", "display", "-p", "-t", target, "#{alternate_on}"],
-                              capture_output=True, text=True, timeout=3)
-        is_tui = _alt.stdout.strip() == "1"
-    except (OSError, subprocess.SubprocessError):
-        is_tui = False
-    # `ack: True` advertises the verified-input protocol (below) so a client can
-    # tell a server that confirms delivery from one that cannot. Old clients
-    # ignore the field; a new client against an old server sees it absent and
-    # falls back to fire-and-forget instead of red-flagging every send.
-    try:
-        await ws.send_str(json.dumps({"type": "meta", "tui": is_tui, "ack": True}))
+        await ws.send_str(json.dumps({
+            "type": "meta",
+            "tui": is_tui,
+            "ack": True,
+            "agent": "agy" if is_remote else "cc",
+        }))
     except Exception:
         pass
 
-    # Counted only once the socket is genuinely in service, and released in the
-    # finally below. Incrementing before the frames above could leak a slot on a
-    # send failure, and MAX_VIEWS leaked slots lock every viewer out until restart.
+    # Counted only once the socket is genuinely in service, and released in finally.
     _view_count += 1
-
-    last_content = ""
+    watcher = _get_pane_watcher(
+        session_name,
+        target=None if is_remote else target,
+        host=remote_host,
+        user=remote_user,
+    )
+    sub_q = watcher.subscribe()
 
     async def capture_reader():
-        # Live stream is the VISIBLE screen only (small + frequent). Adaptive cadence:
-        # ~20 fps while the pane is actively changing (scrolling / generating) so
-        # motion is smooth, backing off to ~5 fps once it's been still — light on
-        # CPU + battery when idle.
-        #
-        # Failure discipline (2026-08-15): a capture failure is TRANSIENT — log it
-        # and keep streaming. Only a send failure is fatal, and it ends the stream
-        # LOUDLY (log + close the socket) so the client gets an onclose to act on.
-        # The previous `except Exception: break` killed output permanently on any
-        # error while the input loop stayed alive and nothing was ever logged.
-        nonlocal last_content, target, session_name
-        loop = asyncio.get_event_loop()
-        idle = 0
-        empties = 0
-        gone_rounds = 0
-        last_hb = time.monotonic()
         ended = None
-        while not ws.closed:
-            try:
-                content = await loop.run_in_executor(None, capture_pane_ansi, target, False)
-            except Exception as e:
-                log.warning("View capture failed for %s: %s", session_name, e)
-                content = ""
-            if content:
-                empties = 0
-                gone_rounds = 0
-            else:
-                empties += 1
-                if empties >= VIEW_EMPTY_RECHECK:
-                    empties = 0
-                    try:
-                        panes = {p["session"]: p["target"]
-                                 for p in await loop.run_in_executor(None, list_panes)}
-                    except Exception:
-                        panes = {}
-                    if session_name not in panes and _renamed_to(session_name, panes) in panes:
-                        # renamed in place (session_flow.rename_local): follow it
-                        log.info("View session renamed: %s -> %s", session_name, _renamed_to(session_name, panes))
-                        session_name = _renamed_to(session_name, panes)
-                    if session_name in panes:
-                        gone_rounds = 0
-                        if panes[session_name] != target:
-                            log.info("View target moved for %s: %s -> %s",
-                                     session_name, target, panes[session_name])
-                            target = panes[session_name]
-                    else:
-                        # Absent can mean "session ended" OR "tmux momentarily
-                        # unavailable" (list_panes returns [] for both). Require
-                        # two consecutive rounds before ending the stream, so a
-                        # hiccup costs a blank frame instead of the connection.
-                        gone_rounds += 1
-                        if gone_rounds >= 2:
-                            ended = "session gone"
-                            break
-            try:
-                now = time.monotonic()
-                if content != last_content:
-                    last_content = content
-                    await ws.send_str(json.dumps({"type": "content", "data": content}))
-                    last_hb = now
-                    idle = 0
-                else:
-                    idle += 1
-                    if now - last_hb >= VIEW_HEARTBEAT_SECS:
-                        await ws.send_str(json.dumps({"type": "hb"}))
-                        last_hb = now
-            except Exception as e:
-                ended = f"send failed: {e}"
-                break
-            await asyncio.sleep(0.05 if idle < 10 else 0.2)
-        # Never die silently: without a close frame the browser keeps showing a
-        # frozen pane on a socket it believes is healthy.
+        last_sent = None
+        try:
+            while not ws.closed:
+                try:
+                    item = await asyncio.wait_for(sub_q.get(), timeout=VIEW_HEARTBEAT_SECS)
+                except asyncio.TimeoutError:
+                    await ws.send_str(json.dumps({"type": "hb"}))
+                    continue
+                if item is _STREAM_ENDED:
+                    ended = "session gone"
+                    break
+                if item != last_sent:
+                    last_sent = item
+                    await ws.send_str(json.dumps({"type": "content", "data": item}))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            ended = f"send failed: {e}"
         if ended and not ws.closed:
-            log.info("View stream ended for %s (%s) — closing", session_name, ended)
+            log.info("View stream ended for %s (%s) — closing", watcher.session_name, ended)
             try:
                 await ws.close()
             except Exception:
@@ -2417,8 +3012,7 @@ async def handle_view(request):
     read_task = asyncio.create_task(capture_reader())
 
     async def reply(frame):
-        """Best-effort control frame back to the client. A dead socket ends the
-        stream on its own (capture_reader); never let it break the input loop."""
+        """Best-effort control frame back to the client."""
         try:
             await ws.send_str(json.dumps(frame))
             return True
@@ -2426,19 +3020,21 @@ async def handle_view(request):
             return False
 
     def _seq_of(data):
-        """The client's optional delivery receipt id. Absent -> fire-and-forget
-        (wheel/scroll telemetry, and any older client)."""
         seq = data.get("seq")
         return seq if isinstance(seq, int) else None
 
     async def deliver(argv, seq, label):
-        """Run one send-keys off the event loop, then tell the client the TRUTH
-        about it. Verification lives INSIDE the action, not in a watcher of it."""
-        ok, err = await loop_run(_tmux_input, target, argv)
+        """Run one send-keys off the event loop, then tell the client the truth."""
+        if is_remote:
+            ok, err = await asyncio.to_thread(
+                _remote_tmux_input, remote_host, remote_user, watcher.session_name, argv
+            )
+        else:
+            ok, err = await loop_run(_tmux_input, watcher.target, argv)
         if not ok:
-            log.warning("View input FAILED for %s (%s): %s", session_name, label, err)
+            log.warning("View input FAILED for %s (%s): %s", watcher.session_name, label, err)
         elif err:
-            log.info("View input for %s (%s): %s", session_name, label, err)
+            log.info("View input for %s (%s): %s", watcher.session_name, label, err)
         if seq is not None:
             frame = {"type": "ack", "seq": seq, "ok": ok}
             if not ok:
@@ -2450,12 +3046,6 @@ async def handle_view(request):
         async for msg in ws:
             if msg.type != web.WSMsgType.TEXT:
                 continue
-            # One malformed or unlucky frame must never take the socket down
-            # with it: before 2026-09-10 a TimeoutExpired out of send-keys
-            # escaped this loop and silently ended every later keystroke.
-            # `seq` is hoisted so that even an UNEXPECTED failure answers the
-            # client — a tracked frame that is never answered is the exact
-            # silence this whole protocol exists to abolish.
             seq = None
             try:
                 data = json.loads(msg.data)
@@ -2464,8 +3054,6 @@ async def handle_view(request):
                 kind = data.get("type")
                 seq = _seq_of(data)
                 if kind == "keys":
-                    # Literal text. -l makes it literal; -- ends option parsing so
-                    # text starting with '-' can never be read as a flag.
                     keys = data.get("data", "")
                     if not isinstance(keys, str) or not keys:
                         if seq is not None:
@@ -2473,47 +3061,49 @@ async def handle_view(request):
                                          "err": "empty or non-string keys"})
                     elif len(keys) > VIEW_MAX_KEYS:
                         log.warning("View input rejected for %s: %d bytes over cap",
-                                    session_name, len(keys))
+                                    watcher.session_name, len(keys))
                         if seq is not None:
                             await reply({"type": "ack", "seq": seq, "ok": False,
                                          "err": "burst too large"})
                     else:
                         await deliver(["-l", "--", keys], seq, "keys")
                 elif kind == "key":
-                    # Named key — MUST be on the allowlist (else it's flag injection).
                     key = data.get("data", "")
                     if key in _ALLOWED_KEYS:
                         await deliver(["--", key], seq, f"key:{key}")
                     else:
                         log.warning("View input rejected for %s: key %r not allowed",
-                                    session_name, key)
+                                    watcher.session_name, key)
                         if seq is not None:
                             await reply({"type": "ack", "seq": seq, "ok": False,
                                          "err": "key not allowed"})
                 elif kind == "ping":
-                    # Client keepalive — answer it, so the browser can prove
-                    # the round trip even while the pane is idle. Echoing seq
-                    # turns the keepalive into an UPLINK proof: silence here
-                    # means our frames are not arriving, which a downstream-only
-                    # liveness check can never see.
                     pong = {"type": "pong"}
                     if seq is not None:
                         pong["seq"] = seq
                     await reply(pong)
             except Exception as e:
                 log.warning("View input frame dropped for %s: %s: %s",
-                            session_name, type(e).__name__, e)
+                            watcher.session_name, type(e).__name__, e)
                 if seq is not None:
                     await reply({"type": "ack", "seq": seq, "ok": False,
                                  "err": f"{type(e).__name__}: {e}"[:200]})
     except Exception as e:
-        log.warning("View WebSocket error for %s: %s", session_name, e)
+        log.warning("View WebSocket error for %s: %s", watcher.session_name, e)
     finally:
         _view_count -= 1
         read_task.cancel()
-        log.info("View closed: %s", session_name)
+        try:
+            await read_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        watcher.unsubscribe(sub_q)
+        log.info("View closed: %s", watcher.session_name)
 
     return ws
+
+
+_PTY_EOF = object()
 
 
 async def handle_terminal(request):
@@ -2525,16 +3115,25 @@ async def handle_terminal(request):
     await ws.prepare(request)
 
     session_name = request.match_info["session"]
+    cols = _parse_dim(request.query.get("cols"), 120, 20, 500)
+    rows = _parse_dim(request.query.get("rows"), 40, 5, 200)
 
     # Validate session exists and isn't a web-* session; an Antigravity session on a
     # remote host (lib/agy.py) is attached over ssh instead
-    valid_sessions = {p["session"] for p in list_panes()}
+    panes = await asyncio.to_thread(list_panes)
+    valid_sessions = {p["session"] for p in panes}
     remote_target = None
     if session_name not in valid_sessions and not session_name.startswith("web-"):
         session_name = _renamed_to(session_name)      # renamed in place: the new name
     if session_name not in valid_sessions and _SESSION_NAME_RE.match(session_name) \
             and not session_name.startswith("web-"):
-        remote_target = await asyncio.get_running_loop().run_in_executor(None, agy_session_target, session_name)
+        if agy_session_target is not _DEFAULT_AGY_SESSION_TARGET:
+            remote_target = await asyncio.to_thread(agy_session_target, session_name)
+        else:
+            row = await _find_agy_row(session_name)
+            if row is not None:
+                session_name = row.get("name") or session_name
+                remote_target = (row["host"], row.get("user"))
     if (session_name not in valid_sessions and not remote_target) or session_name.startswith("web-"):
         await ws.close(message=b"Invalid session")
         return ws
@@ -2544,24 +3143,145 @@ async def handle_terminal(request):
         await ws.close(message=b"Too many active terminals")
         return ws
 
-    log.info("Terminal opened: %s%s", session_name, f" (on {remote_target[0]})" if remote_target else "")
-    bridge = (RemotePtyBridge(session_name, remote_target[0], remote_target[1], cols=120, rows=40)
-              if remote_target else PtyBridge(session_name, cols=120, rows=40))
+    log.info("Terminal opened: %s%s (%dx%d)",
+             session_name, f" (on {remote_target[0]})" if remote_target else "", cols, rows)
+    bridge = (RemotePtyBridge(session_name, remote_target[0], remote_target[1], cols=cols, rows=rows)
+              if remote_target else PtyBridge(session_name, cols=cols, rows=rows))
     try:
-        bridge.start()
+        await asyncio.to_thread(bridge.start)
     except Exception as e:
         log.error("PTY bridge failed: %s", e)
-        bridge.close()                   # reap any partially-created tmux session / PTY
+        await asyncio.to_thread(bridge.close)    # reap any partially-created tmux session / PTY
         await ws.close(message=str(e).encode())
         return ws
 
+    try:
+        await ws.send_str(json.dumps({
+            "type": "meta",
+            "ack": True,
+            "agent": "agy" if remote_target else "cc",
+        }))
+    except Exception:
+        pass
+
     async def pty_reader():
-        # Same failure discipline as capture_reader (2026-08-15): end loudly with
-        # a close frame instead of silently breaking, and heartbeat an idle shell
-        # so the client can tell "quiet" from "dead".
-        loop = asyncio.get_event_loop()
-        last_hb = time.monotonic()
+        # Event-driven PTY reader using loop.add_reader(master_fd, ...) +
+        # bounded asyncio.Queue (replaces 50 Hz busy-polling). Falls back to
+        # executor polling if a test/mock bridge has no selectable int master_fd.
+        loop = asyncio.get_running_loop()
+        fd = getattr(bridge, "master_fd", None)
         ended = None
+
+        if isinstance(fd, int) and fd >= 0:
+            q = asyncio.Queue(maxsize=64)
+            reader_active = [False]
+            closed_flag = [False]
+
+            def _arm():
+                if not closed_flag[0] and not reader_active[0]:
+                    loop.add_reader(fd, _on_readable)
+                    reader_active[0] = True
+
+            def _disarm():
+                if reader_active[0]:
+                    try:
+                        loop.remove_reader(fd)
+                    except Exception:
+                        pass
+                    reader_active[0] = False
+
+            def _enqueue_end(sentinel):
+                _disarm()
+                closed_flag[0] = True
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    q.put_nowait(sentinel)
+                except asyncio.QueueFull:
+                    pass
+
+            def _on_readable():
+                if closed_flag[0]:
+                    _disarm()
+                    return
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    return
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        return
+                    _enqueue_end(e)
+                    return
+                if not chunk:
+                    _enqueue_end(_PTY_EOF)
+                    return
+                try:
+                    q.put_nowait(chunk)
+                except asyncio.QueueFull:
+                    _disarm()
+                    return
+                if q.full():
+                    _disarm()
+
+            use_event_reader = True
+            try:
+                _arm()
+            except (OSError, NotImplementedError, ValueError):
+                use_event_reader = False
+
+            if use_event_reader:
+                try:
+                    while not ws.closed:
+                        try:
+                            item = await asyncio.wait_for(q.get(), timeout=VIEW_HEARTBEAT_SECS)
+                        except asyncio.TimeoutError:
+                            await ws.send_str(json.dumps({"type": "hb"}))
+                            continue
+                        if item is _PTY_EOF:
+                            ended = "pty eof"
+                            break
+                        if isinstance(item, BaseException):
+                            ended = f"pty read failed: {item}"
+                            break
+                        chunks = [item]
+                        total = len(item)
+                        end_item = None
+                        while total < 131072 and not q.empty():
+                            nxt = q.get_nowait()
+                            if nxt is _PTY_EOF or isinstance(nxt, BaseException):
+                                end_item = nxt
+                                break
+                            chunks.append(nxt)
+                            total += len(nxt)
+                        if not closed_flag[0] and not reader_active[0] and not q.full():
+                            _arm()
+                        await ws.send_bytes(b"".join(chunks))
+                        if end_item is not None:
+                            ended = ("pty eof" if end_item is _PTY_EOF
+                                     else f"pty read failed: {end_item}")
+                            break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    ended = f"send failed: {e}"
+                finally:
+                    closed_flag[0] = True
+                    _disarm()
+
+                if ended and not ws.closed:
+                    log.info("Terminal stream ended for %s (%s) — closing", session_name, ended)
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+                return
+
+        # Fallback for mock/non-selectable bridges
+        last_hb = time.monotonic()
         while not ws.closed:
             try:
                 data = await loop.run_in_executor(None, bridge.read)
@@ -2575,9 +3295,6 @@ async def handle_terminal(request):
                     last_hb = now
                 else:
                     if now - last_hb >= VIEW_HEARTBEAT_SECS:
-                        # TEXT frame = control. PTY payload is always BINARY, so
-                        # the client can separate liveness from terminal bytes
-                        # (lib/web/live.js connectPty drops text frames).
                         await ws.send_str(json.dumps({"type": "hb"}))
                         last_hb = now
                     await asyncio.sleep(0.02)
@@ -2596,25 +3313,65 @@ async def handle_terminal(request):
     try:
         async for msg in ws:
             if msg.type == web.WSMsgType.BINARY:
-                bridge.write(msg.data)
+                try:
+                    bridge.write(msg.data)
+                except OSError as e:
+                    log.debug("PTY binary write failed for %s: %s", session_name, e)
             elif msg.type == web.WSMsgType.TEXT:
                 try:
                     data = json.loads(msg.data)
-                    if data.get("type") == "resize":
-                        cols = max(1, min(1000, int(data["cols"])))
-                        rows = max(1, min(1000, int(data["rows"])))
-                        bridge.resize(cols, rows)
-                    elif data.get("type") == "input":
-                        bridge.write(data["data"].encode("utf-8"))
-                    elif data.get("type") == "ping":
-                        await ws.send_str(json.dumps({"type": "pong"}))
-                except (json.JSONDecodeError, KeyError, ValueError, struct.error):
-                    bridge.write(msg.data.encode("utf-8"))
+                    if not isinstance(data, dict):
+                        bridge.write(msg.data.encode("utf-8"))
+                        continue
+                    kind = data.get("type")
+                    if kind == "resize":
+                        rcols = max(1, min(1000, int(data["cols"])))
+                        rrows = max(1, min(1000, int(data["rows"])))
+                        bridge.resize(rcols, rrows)
+                    elif kind == "input":
+                        seq = data.get("seq") if isinstance(data.get("seq"), int) else None
+                        text = data.get("data", "")
+                        if not isinstance(text, str):
+                            if seq is not None:
+                                await ws.send_str(json.dumps({
+                                    "type": "ack", "seq": seq, "ok": False, "err": "non-string input",
+                                }))
+                            continue
+                        try:
+                            bridge.write(text.encode("utf-8"))
+                            if seq is not None:
+                                await ws.send_str(json.dumps({"type": "ack", "seq": seq, "ok": True}))
+                        except OSError as e:
+                            if seq is not None:
+                                await ws.send_str(json.dumps({
+                                    "type": "ack", "seq": seq, "ok": False, "err": str(e)[:200],
+                                }))
+                    elif kind == "ping":
+                        pong = {"type": "pong"}
+                        if isinstance(data.get("seq"), int):
+                            pong["seq"] = data["seq"]
+                        await ws.send_str(json.dumps(pong))
+                except (json.JSONDecodeError, KeyError, ValueError, struct.error, OSError):
+                    try:
+                        bridge.write(msg.data.encode("utf-8"))
+                    except OSError:
+                        pass
     except Exception as e:
         log.warning("WebSocket error for %s: %s", session_name, e)
     finally:
         read_task.cancel()
-        bridge.close()
+        try:
+            await read_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        try:
+            await asyncio.shield(asyncio.to_thread(bridge.close))
+        except asyncio.CancelledError:
+            try:
+                bridge.close()
+            except Exception:
+                pass
+            raise
         log.info("Terminal closed: %s", session_name)
 
     return ws
@@ -2640,20 +3397,56 @@ NOTIFY_STABLE_SECS = 12
 NOTIFY_COOLDOWN_SECS = int(os.environ.get("CLANKER_NTFY_COOLDOWN", "0"))
 
 
-async def _post_ntfy(http, title, priority, tags, body, now, muted_until):
+_NTFY_TOKEN_TTL_OK = 300.0
+_NTFY_TOKEN_TTL_ERR = 30.0
+_ntfy_token_cache = {}  # cmd -> (token, fetched_at, ok)
+
+
+def _ntfy_muted(title, agent="cc"):
+    """True when the mute regex matches `title` (read at call time, Law 9).
+    For agent='agy', honors CLANKER_AGY_NTFY_MUTE when present in env (even
+    empty string = explicitly unmuted), falling back to CLANKER_NTFY_MUTE."""
+    if agent == "agy" and "CLANKER_AGY_NTFY_MUTE" in os.environ:
+        rx = os.environ.get("CLANKER_AGY_NTFY_MUTE", "")
+    else:
+        rx = os.environ.get("CLANKER_NTFY_MUTE", "")
+    if not rx:
+        return False
+    try:
+        return re.search(rx, title) is not None
+    except re.error:
+        return False
+
+
+async def _get_ntfy_token():
+    """Return the ntfy Bearer token off-loop with TTL caching (Law 9)."""
+    direct = os.environ.get("CLANKER_NTFY_TOKEN", "")
+    if direct:
+        return direct
+    cmd = (os.environ.get("CLANKER_NTFY_TOKEN_CMD") or "").strip()
+    if not cmd:
+        return ""
+    now = time.monotonic()
+    hit = _ntfy_token_cache.get(cmd)
+    if hit is not None:
+        tok, fetched_at, ok = hit
+        ttl = _NTFY_TOKEN_TTL_OK if ok else _NTFY_TOKEN_TTL_ERR
+        if now - fetched_at < ttl:
+            return tok
+    from alerts import ntfy_token
+    tok = await asyncio.to_thread(ntfy_token)
+    _ntfy_token_cache[cmd] = (tok, time.monotonic(), bool(tok))
+    return tok
+
+
+async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, agent="cc"):
     """POST one ntfy message. Returns (delivered, muted_until) — 'delivered'
     only on a 200 (evidence, never assumption); a 429 arms the 30-min mute."""
-    # Opt-in mute (2026-11-18, operator: "I still keep getting spammed"): titles matching the CLANKER_NTFY_MUTE regex are
-    # logged, not published. Empty/unset = every ping goes out, as before.
-    mute = os.environ.get("CLANKER_NTFY_MUTE", "")
-    if mute:
-        import re
-        if re.search(mute, title):
-            log.info("Muted (CLANKER_NTFY_MUTE): %s", title)
-            return False, muted_until
+    if _ntfy_muted(title, agent=agent):
+        log.info("Muted (%s): %s", agent, title)
+        return False, muted_until
     headers = {"Title": title, "Priority": priority, "Tags": tags}
-    from alerts import ntfy_token
-    token = ntfy_token()                 # env, or CLANKER_NTFY_TOKEN_CMD (a secret store)
+    token = await _get_ntfy_token()      # env, or cached off-loop CLANKER_NTFY_TOKEN_CMD
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
@@ -2671,6 +3464,19 @@ async def _post_ntfy(http, title, priority, tags, body, now, muted_until):
     except Exception as e:
         log.warning("ntfy failed: %s", e)
     return False, muted_until
+
+
+_DEFAULT_POST_NTFY = _post_ntfy
+
+
+async def _send_ntfy(http, title, priority, tags, body, now, muted_until, agent="cc"):
+    """Check agent-aware mute and dispatch to _post_ntfy (7-arg mock safe)."""
+    if _ntfy_muted(title, agent=agent):
+        log.info("Muted (%s): %s", agent, title)
+        return False, muted_until
+    if _post_ntfy is _DEFAULT_POST_NTFY:
+        return await _post_ntfy(http, title, priority, tags, body, now, muted_until, agent=agent)
+    return await _post_ntfy(http, title, priority, tags, body, now, muted_until)
 
 
 # A settled session's last message can reach its transcript a moment after Claude's
@@ -2701,7 +3507,57 @@ def _session_ping(sid, tail, rec):
         return _craft_notification(sid, tail)
 
 
-async def _gate_send(gate, http, members, now, muted_until, last_ping, ping=None):
+def _craft_agy_notification(row):
+    """Build (title, priority, tags, body) for a remote Antigravity (`agy`)
+    session row at rest or needing attention. Pure function for unit tests."""
+    name = row.get("name") or row.get("session") or "agy"
+    state = row.get("state") or "waiting"
+    sub = row.get("substate") or ""
+    detail = (row.get("detail") or "").strip()
+
+    if state == "decision" or sub == "decision":
+        body = detail or (
+            "sign in required" if sub in ("auth", "authenticating")
+            else "tool confirmation pending"
+        )
+        return (f"{name}: decision needed", "high", "warning", body)
+    if state == "limit" or sub == "limit":
+        return (f"{name}: usage limit hit", "high", "hourglass",
+                detail or "quota/rate limit reached")
+    if state == "error" or sub == "error":
+        return (f"{name}: erroring", "high", "rotating_light",
+                detail or "agent error")
+    if state == "waiting" and (sub == "question" or detail.endswith("?")):
+        return (f"{name}: asks you", "high", "question",
+                detail or "agy is asking a question")
+    if state == "waiting" and sub == "canceled":
+        return (f"{name}: interrupted", "default", "stop_sign",
+                detail or "turn canceled")
+    return (f"{name}: finished — your turn", "default", "white_check_mark",
+            detail or "ready for next prompt")
+
+
+def _gate_offer(gate, sid, ping, now, agent="cc"):
+    """Offer one ping to PingGate while honoring agent-specific mute override."""
+    if _ntfy_muted(ping[0], agent=agent):
+        return "muted"
+    if agent == "agy" and "CLANKER_AGY_NTFY_MUTE" in os.environ:
+        # CLANKER_AGY_NTFY_MUTE explicitly allowed this title; run PingGate's
+        # dedupe + burst logic without CLANKER_NTFY_MUTE overriding it.
+        title, _prio, _tags, body = ping
+        seen = gate.last.get(sid, {}).get((title, body))
+        if seen is not None and now - seen < gate.dedupe_s:
+            return "duplicate"
+        gate.recent = [t for t in gate.recent if now - t < gate.window_s]
+        if len(gate.recent) >= gate.burst:
+            gate.held[sid] = ping
+            gate.held_since = gate.held_since or now
+            return "held"
+        return "send"
+    return gate.offer(sid, ping, now)
+
+
+async def _gate_send(gate, http, members, now, muted_until, last_ping, ping=None, agent="cc"):
     """Offer a due ping to the gate (lib/pings.py) and deliver it: a muted or duplicate
     one is dropped, a burst is held for one aggregate, a failure or a quota mute is
     retried. members = {sid: its ping}; `ping` is the aggregate when there are several.
@@ -2710,14 +3566,16 @@ async def _gate_send(gate, http, members, now, muted_until, last_ping, ping=None
     sid0, own = next(iter(members.items()))
     ping = ping or own
     if single and ping is own:
-        verdict = gate.offer(sid0, ping, now)
+        verdict = _gate_offer(gate, sid0, ping, now, agent=agent)
         if verdict != "send":
             log.info("ping %s: %s (%s)", verdict, ping[0], sid0)
             return muted_until
     if now < muted_until:
         gate.undelivered(members, now, not_before=muted_until)
         return muted_until
-    delivered, muted_until = await _post_ntfy(http, ping[0], ping[1], ping[2], ping[3], now, muted_until)
+    delivered, muted_until = await _send_ntfy(
+        http, ping[0], ping[1], ping[2], ping[3], now, muted_until, agent=agent
+    )
     if delivered:
         gate.delivered(members, now)
         for sid in members:
@@ -2727,29 +3585,166 @@ async def _gate_send(gate, http, members, now, muted_until, last_ping, ping=None
     return muted_until
 
 
+_AGY_URGENT_STATES = frozenset({"decision", "error", "limit"})
+_AGY_REST_STATES = frozenset({"done", "waiting", "decision", "error", "limit"})
+
+
+def _new_agy_monitor_state():
+    """Mutable bookkeeping container for remote Antigravity (`agy`) ntfy tracking."""
+    return {
+        "prev_state": {},     # name -> last observed raw agy state
+        "hosts": {},          # name -> host name (for unreachable-host freeze)
+        "waiting_since": {},  # name -> ts it entered the current rest episode
+        "notified": set(),    # names already pinged for their current rest episode
+        "notified_kind": {},  # name -> state/kind last notified
+        "agents_pinged": set(),  # names already pinged for subagent fan-out
+        "last_ping": {},      # name -> ts of last delivered ping (cooldown)
+    }
+
+
+async def _monitor_agy_step(agy_rows, agy_down, now, state, gate, http, muted_until):
+    """Run one deterministic monitoring tick for remote `agy` sessions.
+
+    Handles unreachable-host freeze, in-place rename rekeying, reachable
+    mid-work vanish detection, restart seeding, subagent fan-out, 12s debounce
+    for normal done/waiting, 45s unwritten-turn flush hold, and immediate
+    urgent notifications (decision/error/limit) including mid-idle escalation.
+    Returns updated `muted_until`."""
+    prev_state = state["prev_state"]
+    hosts = state["hosts"]
+    waiting_since = state["waiting_since"]
+    notified = state["notified"]
+    notified_kind = state["notified_kind"]
+    agents_pinged = state["agents_pinged"]
+    last_ping = state["last_ping"]
+
+    down_hosts = {
+        d.get("host") for d in (agy_down or [])
+        if isinstance(d, dict) and d.get("host")
+    }
+    active_rows = [r for r in (agy_rows or []) if r.get("agy")]
+    live = {r["name"] for r in active_rows if r.get("name")}
+
+    # 1. Missing sessions: FREEZE sessions on unreachable hosts; rekey renames;
+    #    alert mid-work vanishes only on reachable hosts.
+    missing = [s for s in list(prev_state) if s not in live]
+    gone = [s for s in missing if hosts.get(s) not in down_hosts]
+    if gone:
+        for old_name in list(gone):
+            new_name = _renamed_to(old_name, live)
+            if new_name != old_name and new_name in live:
+                _rekey(old_name, new_name,
+                       prev_state, hosts, waiting_since, notified, notified_kind,
+                       agents_pinged, last_ping)
+                gate.forget(old_name)
+        gone = [s for s in gone if s in prev_state and s not in live]
+
+    crashed = sorted(s for s in gone if prev_state.get(s) == "working")
+    for sid in gone:
+        prev_state.pop(sid, None)
+        hosts.pop(sid, None)
+        waiting_since.pop(sid, None)
+        notified.discard(sid)
+        notified_kind.pop(sid, None)
+        agents_pinged.discard(sid)
+        last_ping.pop(sid, None)
+        gate.forget(sid)
+    if crashed and NTFY_TOPIC and now >= muted_until:
+        names = ", ".join(crashed[:6])
+        title = (f"{crashed[0]} vanished mid-work" if len(crashed) == 1
+                 else f"{len(crashed)} agy sessions vanished mid-work")
+        _, muted_until = await _send_ntfy(
+            http, title, "high", "skull",
+            f"agy session(s) disappeared while working: {names}",
+            now, muted_until, agent="agy",
+        )
+
+    # 2. Live agy sessions
+    for r in active_rows:
+        sid = r.get("name")
+        if not sid:
+            continue
+        st = r.get("state") or "unknown"
+        sub = r.get("substate") or ""
+        agents = int(r.get("agents") or 0)
+        was = prev_state.get(sid)
+        prev_state[sid] = st
+        if r.get("host"):
+            hosts[sid] = r["host"]
+
+        if st not in _AGY_REST_STATES:
+            # Working / starting / unknown: reset rest episode so next settle notifies.
+            if was is None and st == "working":
+                agents_pinged.add(sid)
+            waiting_since.pop(sid, None)
+            notified.discard(sid)
+            notified_kind.pop(sid, None)
+            gate.settle(sid)
+            if (st == "working" and (sub == "subagents" or agents > 0)
+                    and sid not in agents_pinged):
+                agents_pinged.add(sid)
+                if NTFY_TOPIC and now >= muted_until:
+                    n_ag = agents or 1
+                    _, muted_until = await _send_ntfy(
+                        http, f"{sid}: {n_ag} agent(s) fanned out",
+                        "low", "gear",
+                        r.get("detail") or "subagents working",
+                        now, muted_until, agent="agy",
+                    )
+            continue
+
+        is_urgent = (st in _AGY_URGENT_STATES) or (sub in _AGY_URGENT_STATES)
+        kind = st if st in _AGY_URGENT_STATES else (sub if sub in _AGY_URGENT_STATES else st)
+
+        if sid not in waiting_since:
+            waiting_since[sid] = now
+            if was is None:
+                # Restart seeding: never spam alerts for sessions already at rest.
+                notified.add(sid)
+                notified_kind[sid] = kind
+
+        # Mid-idle escalation: already notified (or seeded) at rest, now hit an
+        # urgent decision / error / limit (e.g. subagent asks for approval).
+        if sid in notified and is_urgent and notified_kind.get(sid) != kind:
+            notified.discard(sid)
+            waiting_since[sid] = now
+            gate.settle(sid)
+
+        if sid in notified:
+            continue
+
+        if not is_urgent:
+            if now - waiting_since[sid] < NOTIFY_STABLE_SECS:
+                continue
+            if r.get("turn_unwritten") and now - waiting_since[sid] < NOTIFY_FLUSH_SECS:
+                continue
+
+        notified.add(sid)
+        notified_kind[sid] = kind
+        agents_pinged.discard(sid)
+
+        if not NTFY_TOPIC:
+            continue
+        if not is_urgent and now - last_ping.get(sid, 0.0) < NOTIFY_COOLDOWN_SECS:
+            continue
+        ping = _craft_agy_notification(r)
+        muted_until = await _gate_send(
+            gate, http, {sid: ping}, now, muted_until, last_ping, agent="agy",
+        )
+
+    return muted_until
+
+
+def _monitor_local_snapshot():
+    """Sync read of local claude panes + registry (offloaded to a thread)."""
+    panes = [p for p in list_panes() if p["command"] == "claude"]
+    registry = read_session_registry()
+    return panes, registry
+
+
 async def monitor_sessions(app):
-    """Poll Claude sessions and ntfy on every state worth the operator's attention.
-
-    State source (2026-09-07): Claude Code's own session registry
-    (`read_session_registry`), not the pane title — see REGISTRY_STATUS_TO_STATE.
-
-    Signals (exhaustive-states pass, 2026-07-19):
-      - working→waiting settle, classified: decision (max prio, the question) /
-        limit (the reset line) / error / finished (last ⏺ activity line)
-      - subagent fan-out: first sight of agent activity per working episode
-        (low prio, informational, says what fanned out)
-      - vanished-mid-work: pane gone while last seen working (crash/kill)
-    (The subagent limit-kill ping read ~/.claude/agent_resume_queue.jsonl. Its
-    producer, the SubagentStop resume hook, was retired on 2026-09-24 and the
-    queue had been empty since 2026-07-22, so the read is gone.)
-
-    Three gates kill the false-firing:
-      1. TRANSITION — only an observed working→waiting edge arms a notification.
-         Sessions already waiting when the monitor starts are seeded as handled, so
-         a dashboard restart never bursts a ping for every idle session.
-      2. DEBOUNCE — the session must stay waiting NOTIFY_STABLE_SECS before the ping,
-         so a brief non-spinner frame between tool calls never fires.
-      3. ONCE-PER-EPISODE — one ping per wait; it re-arms only after it works again."""
+    """Poll Claude Code and remote Antigravity (`agy`) sessions and ntfy on
+    every state worth the operator's attention."""
     prev_state = {}        # session -> last observed state
     waiting_since = {}     # session -> ts it entered the current waiting episode
     notified = set()       # sessions already pinged for their current episode
@@ -2762,43 +3757,37 @@ async def monitor_sessions(app):
     parked = set()         # claude panes showing the workspace-trust dialog (no REPL)
     parked_check = {}      # sid -> ts of last parked check (throttle: 1/30s per pane)
     parked_pending = {}    # sid -> ts first seen parked, awaiting the aggregate ping
+    agy_state = _new_agy_monitor_state()
     announced = False
     from pings import PingGate
-    gate = PingGate()      # mute / duplicate / burst / retry for the at-rest pings (lib/pings.py)
+    gate = PingGate()      # mute / duplicate / burst / retry for at-rest pings (lib/pings.py)
     monitor_err_at = [0.0]
 
     async with ClientSession() as http:
         while True:
             await asyncio.sleep(5)
             try:
-                panes = [p for p in list_panes() if p["command"] == "claude"]
+                panes, registry = await asyncio.to_thread(_monitor_local_snapshot)
                 live = {p["session"] for p in panes}
                 now = time.time()
-                registry = read_session_registry()
                 covered, total = _registry_watch(panes, registry, now, reg_watch)
                 _vocab_watch(registry, now, vocab_watch)
                 if not announced:
                     announced = True
+                    dirs_lbl = await asyncio.to_thread(_sessions_dirs_label)
                     log.info("session-state source: %d/%d claude panes have a live "
                              "Claude Code registry record (%s)",
-                             covered, total, _sessions_dirs_label())
+                             covered, total, dirs_lbl)
 
-                # Drop bookkeeping for sessions that disappeared. A session that
-                # vanishes while last observed WORKING likely crashed / was
-                # OOM-killed / hit a hard limit — that used to become silence
-                # (state naivety fix, 2026-07-19). One aggregate ping when
-                # several vanish together (tmux server restart) instead of a burst.
                 gone = [s for s in prev_state if s not in live]
                 if gone:
-                    # renamed in place (session_flow.rename_local): move its bookkeeping
-                    # to the new name; it did not vanish
                     for old_name in [s for s in gone if _renamed_to(s, live) in live]:
                         _rekey(old_name, _renamed_to(old_name, live),
                                prev_state, waiting_since, last_ping, notified, fanout_check,
                                parked, parked_check, parked_pending, agents_pinged)
                         gate.forget(old_name)
                     gone = [s for s in prev_state if s not in live]
-                crashed = [s for s in gone if prev_state.get(s) == "working"]
+                crashed = sorted(s for s in gone if prev_state.get(s) == "working")
                 for sid in gone:
                     prev_state.pop(sid, None)
                     waiting_since.pop(sid, None)
@@ -2809,10 +3798,10 @@ async def monitor_sessions(app):
                     parked_check.pop(sid, None)
                     parked_pending.pop(sid, None)
                 if crashed and NTFY_TOPIC and now >= muted_until:
-                    names = ", ".join(sorted(crashed)[:6])
+                    names = ", ".join(crashed[:6])
                     title = (f"{crashed[0]} vanished mid-work" if len(crashed) == 1
                              else f"{len(crashed)} sessions vanished mid-work")
-                    _, muted_until = await _post_ntfy(
+                    _, muted_until = await _send_ntfy(
                         http, title, "high", "skull",
                         f"tmux pane(s) disappeared while working: {names}",
                         now, muted_until)
@@ -2822,26 +3811,19 @@ async def monitor_sessions(app):
 
                 for p in panes:
                     sid = p["session"]
-                    state = detect_session_state(p, registry)
+                    rec = registry_record(p, registry)
+                    state = ("waiting" if rec is None
+                             else REGISTRY_STATUS_TO_STATE.get(rec.get("status"), UNKNOWN_STATUS_STATE))
                     was = prev_state.get(sid)
                     prev_state[sid] = state
                     if was is None and state == "working":
-                        # Already working when this monitor first saw it (a dashboard
-                        # restart): its fan-out was announced before. 2026-10-29: each
-                        # restart re-sent "maintainence: 1 agent(s) fanned out".
                         agents_pinged.add(sid)
 
-                    # A claude pane with NO registry record has no REPL behind
-                    # it. If it shows the workspace-trust dialog it is parked —
-                    # nothing will ever happen there (2026-09-06: 37 of 63 fleet
-                    # panes, for a day, unseen). Checked at most every 30 s per
-                    # pane; panes already parked when the monitor starts are
-                    # seeded silently, ones that park later earn ONE aggregate
-                    # ping per PARKED_AGGREGATE_SECS window.
-                    if registry_record(p, registry) is None:
+                    if rec is None:
                         if now - parked_check.get(sid, 0.0) >= 30:
                             parked_check[sid] = now
-                            if is_trust_dialog(capture_pane_tail(p["target"], lines=20)):
+                            ptail = await asyncio.to_thread(capture_pane_tail, p["target"], 20)
+                            if is_trust_dialog(ptail):
                                 if sid not in parked:
                                     parked.add(sid)
                                     if was is not None:
@@ -2853,27 +3835,18 @@ async def monitor_sessions(app):
                         parked_pending.pop(sid, None)
 
                     if state != "waiting":
-                        # working/idle ends the episode: reset so the NEXT genuine
-                        # wait can notify again.
                         waiting_since.pop(sid, None)
                         notified.discard(sid)
                         gate.settle(sid)
-                        # Fan-out visibility: first sight of subagent activity in
-                        # this working episode -> one informational ping saying
-                        # what fanned out (exhaustive-states request, 2026-07-19).
-                        # Throttle the fan-out capture to at most once per 30s per
-                        # session (S2): a pane with no subagents never sets
-                        # agents_pinged, so without this the capture would run every
-                        # 5s loop for the whole working episode.
                         if (state == "working" and sid not in agents_pinged
                                 and NTFY_TOPIC and now >= muted_until
                                 and now - fanout_check.get(sid, 0.0) >= 30):
                             fanout_check[sid] = now
-                            wtail = capture_pane_tail(p["target"], lines=12)
+                            wtail = await asyncio.to_thread(capture_pane_tail, p["target"], 12)
                             wsub, agents, detail = classify_working_state(wtail)
                             if wsub == "subagents":
                                 agents_pinged.add(sid)
-                                _, muted_until = await _post_ntfy(
+                                _, muted_until = await _send_ntfy(
                                     http, f"{sid}: {agents} agent(s) fanned out",
                                     "low", "gear",
                                     detail or "subagents working", now, muted_until)
@@ -2881,47 +3854,48 @@ async def monitor_sessions(app):
 
                     if sid not in waiting_since:
                         waiting_since[sid] = now
-                        # First time we ever see this session and it's ALREADY
-                        # waiting (monitor just started / session just appeared):
-                        # suppress — we never witnessed it working, so this isn't a
-                        # fresh "done" event worth a ping.
                         if was is None:
                             notified.add(sid)
 
                     if sid in notified or now - waiting_since[sid] < NOTIFY_STABLE_SECS:
                         continue
-                    rec = registry_record(p, registry)
                     if (rec is not None and rec.get("status") == "idle"
-                            and now - waiting_since[sid] < NOTIFY_FLUSH_SECS and _turn_unwritten(rec)):
-                        continue          # its last message may not be on disk yet: look again next loop
+                            and now - waiting_since[sid] < NOTIFY_FLUSH_SECS
+                            and await asyncio.to_thread(_turn_unwritten, rec)):
+                        continue
                     notified.add(sid)
-                    # a stable wait closes the working episode: next fan-out pings again
                     agents_pinged.discard(sid)
 
                     if not NTFY_TOPIC:
                         continue
-                    # One ping per session per cooldown window — ntfy.sh's daily
-                    # per-IP quota can't absorb a ping for every work→wait cycle.
                     if now - last_ping.get(sid, 0.0) < NOTIFY_COOLDOWN_SECS:
                         continue
-                    # 15 lines so a permission dialog / limit banner / error
-                    # banner above the prompt is visible to the classifier —
-                    # the ping now says WHAT the session is waiting on.
-                    tail = capture_pane_tail(p["target"], lines=15)
-                    ping = _session_ping(sid, tail, rec)
+                    tail = await asyncio.to_thread(capture_pane_tail, p["target"], 15)
+                    ping = await asyncio.to_thread(_session_ping, sid, tail, rec)
                     muted_until = await _gate_send(gate, http, {sid: ping}, now, muted_until, last_ping)
 
+                # Remote Antigravity (`agy`) sessions via shared 4s single-flight cache
+                agy_rows, _agy_usage, agy_down = await _agy_snapshot()
+                muted_until = await _monitor_agy_step(
+                    agy_rows, agy_down, now, agy_state, gate, http, muted_until,
+                )
+
                 if NTFY_TOPIC:
+                    agy_sids = set(agy_state["prev_state"])
                     for ping, members in gate.due(now):
-                        muted_until = await _gate_send(gate, http, members, now, muted_until, last_ping,
-                                                       ping=ping)
+                        mem_agent = "agy" if members and all(m in agy_sids for m in members) else "cc"
+                        mem_last = agy_state["last_ping"] if mem_agent == "agy" else last_ping
+                        muted_until = await _gate_send(
+                            gate, http, members, now, muted_until, mem_last,
+                            ping=ping, agent=mem_agent,
+                        )
                 if (parked_pending and NTFY_TOPIC and now >= muted_until
                         and now - min(parked_pending.values()) >= PARKED_AGGREGATE_SECS):
                     names = sorted(parked_pending)
                     parked_pending.clear()
                     title = (f"{names[0]} parked at Claude's trust dialog" if len(names) == 1
                              else f"{len(names)} sessions parked at Claude's trust dialog")
-                    _, muted_until = await _post_ntfy(
+                    _, muted_until = await _send_ntfy(
                         http, title, "high", "lock",
                         "no Claude running there — answer Yes in the pane, or run: "
                         f"clanker tmux accept-trust  ({', '.join(names[:8])}"
@@ -2938,7 +3912,7 @@ async def session_reaper(app):
     while True:
         await asyncio.sleep(120)
         try:
-            cleanup_web_sessions()
+            await asyncio.to_thread(cleanup_web_sessions)
         except Exception:
             pass
 
@@ -3058,19 +4032,25 @@ async def dashboard_refresher(app):
         await asyncio.sleep(120)
 
 
+_BG_TASK_KEYS = {
+    name: web.AppKey(name, asyncio.Task)
+    for name in ("monitor_task", "reaper_task", "orch_task", "dashboard_task",
+                 "sysmon_task", "lease_task")
+}
+
+
 async def start_background(app):
-    cleanup_web_sessions()
-    app["monitor_task"] = asyncio.create_task(monitor_sessions(app))
-    app["reaper_task"] = asyncio.create_task(session_reaper(app))
-    app["orch_task"] = asyncio.create_task(orch_supervise(app))
-    app["dashboard_task"] = asyncio.create_task(dashboard_refresher(app))
-    app["sysmon_task"] = asyncio.create_task(sysmon_warmer(app))
-    app["lease_task"] = asyncio.create_task(lease_reconciler(app))
+    await asyncio.to_thread(cleanup_web_sessions)
+    app[_BG_TASK_KEYS["monitor_task"]] = asyncio.create_task(monitor_sessions(app))
+    app[_BG_TASK_KEYS["reaper_task"]] = asyncio.create_task(session_reaper(app))
+    app[_BG_TASK_KEYS["orch_task"]] = asyncio.create_task(orch_supervise(app))
+    app[_BG_TASK_KEYS["dashboard_task"]] = asyncio.create_task(dashboard_refresher(app))
+    app[_BG_TASK_KEYS["sysmon_task"]] = asyncio.create_task(sysmon_warmer(app))
+    app[_BG_TASK_KEYS["lease_task"]] = asyncio.create_task(lease_reconciler(app))
 
 
 async def stop_background(app):
-    for key in ("monitor_task", "reaper_task", "orch_task", "dashboard_task",
-                "sysmon_task", "lease_task"):
+    for key in _BG_TASK_KEYS.values():
         task = app.get(key)
         if task:
             task.cancel()
@@ -3078,20 +4058,16 @@ async def stop_background(app):
                 await task
             except asyncio.CancelledError:
                 pass
-    cleanup_web_sessions()
+    await asyncio.to_thread(cleanup_web_sessions)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Live features HTML injection
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _live_features_html():
-    """Markup appended before </body> for the live features (terminal, sysmon,
-    tiled view, orchestration). The CSS/JS now live in lib/web/app.css +
-    lib/web/live.js (served at /app/); this returns only the vendor <script>
-    tags, the static overlay markup, and the deferred /app/live.js include —
-    which runs after app.js (defer preserves document order)."""
-    return '''
+_LIVE_HTML_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "live.html")
+
+_LIVE_FEATURES_FALLBACK_HTML = '''
 <!-- ─── Live Features: xterm.js + terminal + notifications ─── -->
 <link rel="stylesheet" href="/vendor/xterm.min.css">
 <!-- A8: xterm.min.js + addon-webgl/fit/web-links are loaded lazily by live.js's
@@ -3262,16 +4238,32 @@ def _live_features_html():
 '''
 
 
+def _live_features_html():
+    """Markup appended before </body> for the live features (terminal, sysmon,
+    tiled view, orchestration). Reads lib/web/live.html when present, falling
+    back to the built-in template."""
+    try:
+        if os.path.isfile(_LIVE_HTML_PATH):
+            with open(_LIVE_HTML_PATH, encoding="utf-8") as f:
+                return f.read()
+    except OSError as e:
+        log.warning("Could not read %s: %s — using fallback", _LIVE_HTML_PATH, e)
+    return _LIVE_FEATURES_FALLBACK_HTML
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # App setup
 # ══════════════════════════════════════════════════════════════════════════════
 
 def create_app():
-    middlewares = [security_middleware, auth_middleware]
+    vhost_mw = vhost_proxy.make_vhost_middleware(_cookie_secret, _is_https, BUILD_ID)
+    middlewares = [vhost_mw, security_middleware, auth_middleware]
 
     app = web.Application(middlewares=middlewares)
     app.router.add_get("/", handle_index)
+    app.router.add_get("/go/{slug}", handle_go)
     app.router.add_get("/healthz", handle_healthz)   # unauthenticated (see auth_middleware)
+    app.router.add_get("/favicon.ico", handle_favicon)  # unauthenticated SVG icon
     app.router.add_get("/api/status", handle_status)
     app.router.add_get("/api/panes", handle_panes)
     app.router.add_get("/api/reader/{session}", handle_reader)
@@ -3312,6 +4304,7 @@ def create_app():
 
     app.on_startup.append(start_background)
     app.on_cleanup.append(stop_background)
+    vhost_proxy.init_app(app)
     return app
 
 

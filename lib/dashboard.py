@@ -81,6 +81,9 @@ def _dir_hash(path):
 
 
 def _build_html(data_json):
+    import vhost_proxy
+    extra_links = vhost_proxy.nav_shortcuts_html()
+    extra_block = f"\n    {extra_links}" if extra_links else ""
     return f'''<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -91,20 +94,30 @@ def _build_html(data_json):
      visualViewport handler in serve.py covers it there). -->
 <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
 <title>CLANKER — Harness Dashboard</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@300;400;500;700&family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<link rel="icon" type="image/svg+xml" href="/favicon.ico">
+<link rel="stylesheet" href="/vendor/fonts.css">
 <link rel="stylesheet" href="/app/app.css">
 </head>
 <body>
 <div class="dashboard">
 
 <header class="header">
-  <h1>CL<span>A</span>NKER</h1>
-  <a href="/wyc/" title="Spectate — watch Claude Code work live across every session (watchyourclankers)"
-     style="align-self:center;margin-left:18px;color:#C2410C;text-decoration:none;font-size:11px;text-transform:uppercase;letter-spacing:0.12em;border:1px solid #57534E;padding:6px 12px">&#128065; Spectate</a>
-  <div class="header-meta" id="meta" style="margin-left:auto"></div>
+  <div class="header-brand">
+    <h1>CL<span>A</span>NKER</h1>
+    <nav class="header-links" aria-label="Shortcuts">
+      <a class="header-link" href="/wyc/" title="Spectate — watch Claude Code work live across every session (watchyourclankers)"><svg class="ic-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg> Spectate</a>{extra_block}
+    </nav>
+  </div>
+  <div class="header-right">
+    <div id="header-notif-slot" class="header-notif-slot"></div>
+    <div class="header-meta" id="meta"></div>
+  </div>
 </header>
 
+<div id="live-nav-slot" class="live-nav-slot"></div>
+<div id="live-slot" class="live-slot"></div>
+
+<section id="analytics-section" class="analytics-section" aria-label="Historical analytics">
 <div class="filter-bar">
   <div class="filter-group">
     <span class="filter-label">Range</span>
@@ -115,7 +128,7 @@ def _build_html(data_json):
   </div>
   <div class="filter-tag" id="project-filter">
     <span id="filter-name"></span>
-    <span class="close" onclick="setProject(null)">&times;</span>
+    <span class="close" onclick="setProject(null)" role="button" tabindex="0" aria-label="Clear project filter">&times;</span>
   </div>
 </div>
 
@@ -123,7 +136,8 @@ def _build_html(data_json):
 
 <div class="grid">
   <div class="panel" data-label="PROJECTS">
-    <h2>Projects</h2>
+    <h2>Projects <span class="sub" id="projects-range"></span></h2>
+    <div class="table-wrap">
     <table><thead><tr id="project-header">
       <th data-col="name" data-label="Name" onclick="sortProjects('name')" style="cursor:pointer">Name</th>
       <th data-col="archetype" data-label="Arch" onclick="sortProjects('archetype')" style="cursor:pointer">Arch</th>
@@ -132,9 +146,10 @@ def _build_html(data_json):
       <th data-col="hours" data-label="Hours" class="num" onclick="sortProjects('hours')" style="cursor:pointer">Hours</th>
       <th data-col="cost" data-label="Cost" class="num" onclick="sortProjects('cost')" style="cursor:pointer">Cost</th>
     </tr></thead><tbody id="projects"></tbody></table>
+    </div>
   </div>
   <div class="panel" data-label="TOOLS">
-    <h2>Tool Usage</h2>
+    <h2>Tool Usage <span class="sub" id="tools-range"></span></h2>
     <div id="tools"></div>
   </div>
 </div>
@@ -145,7 +160,7 @@ def _build_html(data_json):
     <div id="error-trend"></div>
   </div>
   <div class="panel" data-label="COST">
-    <h2>Cost by Project</h2>
+    <h2>Cost by Project <span class="sub" id="cost-range"></span></h2>
     <div id="cost-chart"></div>
   </div>
 </div>
@@ -164,24 +179,26 @@ def _build_html(data_json):
     <div id="proposals"></div>
   </div>
   <div class="panel" data-label="RECENT">
-    <h2>Recent Sessions</h2>
+    <h2>Recent Sessions <span class="sub" id="recent-range"></span></h2>
+    <div class="table-wrap">
     <table><thead><tr>
       <th>Time</th><th>Project</th><th class="num">Dur</th><th class="num">Err</th><th>Out</th>
     </tr></thead><tbody id="recent"></tbody></table>
+    </div>
   </div>
   <div class="panel" data-label="TEMPORAL">
-    <h2>By Hour <span class="sub">(UTC)</span></h2>
+    <h2>By Hour <span class="sub" id="temporal-range">(UTC)</span></h2>
     <div id="temporal"></div>
   </div>
 </div>
 
 <div class="grid-3">
   <div class="panel" data-label="TOKENS">
-    <h2>Token Breakdown</h2>
+    <h2>Token Breakdown <span class="sub" id="tokens-range"></span></h2>
     <div id="tokens"></div>
   </div>
   <div class="panel" data-label="VERSIONS">
-    <h2>Claude Versions</h2>
+    <h2>Claude Versions <span class="sub" id="versions-range"></span></h2>
     <div id="versions"></div>
   </div>
   <div class="panel" data-label="WIKI">
@@ -189,6 +206,7 @@ def _build_html(data_json):
     <div id="wiki"></div>
   </div>
 </div>
+</section>
 
 </div>
 

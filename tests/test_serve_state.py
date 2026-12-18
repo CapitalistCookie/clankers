@@ -386,3 +386,103 @@ def test_the_gpu_card_has_figures_or_says_why(monkeypatch):
     assert calls == [False, True]
     monkeypatch.setattr(serve, "SYSMON_GPU_SSH", "")
     assert serve._gpu_fields()["gpu_configured"] is False
+
+
+# ── Track 2B regressions: _vocab_watch None, auth templates, agy_status, Law 9 ──
+
+def test_vocab_watch_ignores_none_and_empty_status():
+    import serve
+
+    sent = []
+    watch = {"alerted_at": None}
+    registry = [
+        {"pid": 1},
+        {"pid": 2, "status": None},
+        {"pid": 3, "status": ""},
+        {"pid": 4, "status": "idle"},
+    ]
+    assert serve._vocab_watch(registry, 1000.0, watch, alert=lambda **kw: sent.append(kw)) == []
+    assert sent == []
+    # Genuine unknown status still alerts
+    assert serve._vocab_watch(
+        [{"pid": 5, "status": "compacting"}], 1000.0, watch, alert=lambda **kw: sent.append(kw)
+    ) == ["compacting"]
+    assert len(sent) == 1
+
+
+def test_recovery_codes_html_and_auth_pages_escape_and_load_fonts():
+    import serve
+
+    rec_html = serve._recovery_codes_html(["abcde-12345", "<b>x</b>"], username='alice<script>"')
+    assert '/vendor/fonts.css' in rec_html
+    assert 'clanker serve-user recovery alice&lt;script&gt;&quot;' in rec_html
+    assert '<script>' not in rec_html
+    assert '&lt;b&gt;x&lt;/b&gt;' in rec_html
+
+    # Default (no username) renders escaped placeholder instead of empty quotes
+    rec_anon = serve._recovery_codes_html(["abcde-12345"])
+    assert 'clanker serve-user recovery &lt;username&gt;' in rec_anon
+
+    login_html = serve._login_html(error='<img src=x onerror=alert(1)>', info='<b>hi</b>', next_path='/"')
+    assert '/vendor/fonts.css' in login_html
+    assert '<img src=x' not in login_html
+    assert '&lt;img src=x onerror=alert(1)&gt;' in login_html
+    assert '&lt;b&gt;hi&lt;/b&gt;' in login_html
+
+    setup_html = serve._setup_html('bob<x>', 'ABCD1234', 'otpauth://totp/test</script>', error='<i>err</i>')
+    assert '/vendor/fonts.css' in setup_html
+    assert 'bob&lt;x&gt;' in setup_html
+    assert '&lt;i&gt;err&lt;/i&gt;' in setup_html
+    assert '</script>' not in setup_html.split('<script>')[1].split('</script>')[0]
+
+    reg_html = serve._register_html('tok"onload="x', error='<svg/onload=1>')
+    assert '/vendor/fonts.css' in reg_html
+    assert 'tok&quot;onload=&quot;x' in reg_html
+    assert '&lt;svg/onload=1&gt;' in reg_html
+
+
+def test_agy_status_exposes_error_limit_subagents_and_agents():
+    import serve
+
+    rows = [
+        {"name": "e-agy", "host": "h1", "agy": 1, "state": "error", "substate": "error",
+         "detail": "503 overloaded", "dir": "/p/e", "conversation_id": "cid-e"},
+        {"name": "l-agy", "host": "h1", "agy": 1, "state": "limit", "substate": "limit",
+         "detail": "quota reached", "dir": "/p/l", "conversation_id": "cid-l"},
+        {"name": "d-agy", "host": "h1", "agy": 1, "state": "decision", "substate": "decision",
+         "detail": "run_command: ls", "dir": "/p/d"},
+        {"name": "s-agy", "host": "h1", "agy": 1, "state": "working", "substate": "subagents",
+         "agents": 3, "detail": "3 subagents running", "dir": "/p/s"},
+        {"name": "q-agy", "host": "h1", "agy": 1, "state": "waiting",
+         "detail": "Deploy now?", "dir": "/p/q"},
+        {"name": "ok-agy", "host": "h1", "agy": 1, "state": "done",
+         "detail": "All green.", "dir": "/p/ok"},
+    ]
+    sessions, _usage, down = serve._format_agy_status(rows, [], [])
+    assert down == []
+    by = {s["session"]: s for s in sessions}
+    assert (by["e-agy"]["state"], by["e-agy"]["substate"], by["e-agy"]["conversation_id"]) == ("waiting", "error", "cid-e")
+    assert (by["l-agy"]["state"], by["l-agy"]["substate"]) == ("waiting", "limit")
+    assert (by["d-agy"]["state"], by["d-agy"]["substate"]) == ("waiting", "decision")
+    assert (by["s-agy"]["state"], by["s-agy"]["substate"], by["s-agy"]["agents"]) == ("working", "subagents", 3)
+    assert (by["q-agy"]["state"], by["q-agy"]["substate"]) == ("waiting", "question")
+    assert (by["ok-agy"]["state"], by["ok-agy"]["substate"]) == ("done", "")
+
+
+def test_law9_dynamic_clanker_data_and_stamp_assets(monkeypatch, tmp_path):
+    import serve
+
+    d1 = str(tmp_path / "d1")
+    d2 = str(tmp_path / "d2")
+    monkeypatch.setenv("CLANKER_DATA", d1)
+    assert serve._data_dir() == d1 and serve.DATA_DIR == d1
+    monkeypatch.setenv("CLANKER_DATA", d2)
+    assert serve._data_dir() == d2 and serve.DATA_DIR == d2
+
+    sample = '<link href="/app/app.css"><script src="/app/utils.js"></script><script src="/app/live.js"></script>'
+    stamped = serve._stamp_assets(sample)
+    assert f'/app/app.css?v={serve.BUILD_ID}' in stamped
+    assert f'/app/utils.js?v={serve.BUILD_ID}' in stamped
+    assert f'/app/live.js?v={serve.BUILD_ID}' in stamped
+    # Idempotent: does not double-stamp
+    assert serve._stamp_assets(stamped) == stamped

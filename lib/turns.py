@@ -28,7 +28,10 @@ TAIL_BYTES = 256 * 1024
 _CACHE = {}                      # path -> ((size, mtime), result)
 _CACHE_MAX = 512
 
-LIMIT_RX = re.compile(r"rate.?limit|usage limit|limit reached|5-hour limit|weekly limit|quota", re.I)
+LIMIT_RX = re.compile(
+    r"rate.?limit|usage limit|limit reached|5-hour limit|weekly limit|quota|resource.?exhausted|too many requests|\b429\b",
+    re.I,
+)
 _CODE_FENCE = re.compile(r"```.*?(```|\Z)", re.S)
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
 _URL = re.compile(r"https?://\S+")
@@ -208,7 +211,24 @@ def pending_dialog(rec):
 
 # ─── agy transcripts (lines read on the host by lib/agy.py) ────────────────
 
-def agy_turn(text):
-    """(state, detail) of an agy session at rest whose last PLANNER_RESPONSE said
-    `text` (None: no response yet)."""
-    return classify_text(text)
+def agy_turn(turn_info):
+    """(state, detail) of an agy session at rest from its turn info: either a
+    legacy last-PLANNER_RESPONSE text (str or None) or a rich transcript dict
+    from lib/agy.py."""
+    if isinstance(turn_info, dict):
+        ask_q = turn_info.get("ask_question")
+        if ask_q:
+            return "waiting", str(ask_q)[:300]
+        err = turn_info.get("error_msg")
+        status = str(turn_info.get("status") or "").upper()
+        if err or status == "ERROR":
+            msg = str(err or turn_info.get("text") or "")
+            if LIMIT_RX.search(msg):
+                return "limit", last_line(msg) or "usage limit reached"
+            return "error", last_line(msg) or "agent error"
+        if status in ("CANCELED", "CANCELLED"):
+            return "waiting", "interrupted: turn canceled"
+        if turn_info.get("pending_user"):
+            return "waiting", "your message has no reply yet"
+        return classify_text(turn_info.get("text"))
+    return classify_text(turn_info)

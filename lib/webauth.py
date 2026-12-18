@@ -23,33 +23,57 @@ import struct
 import time
 from datetime import datetime, timezone
 
-DATA_DIR = os.environ.get("CLANKER_DATA", "/data/clanker")
-USERS_PATH = os.path.join(DATA_DIR, ".users.json")
+_INIT_DATA_DIR = os.environ.get("CLANKER_DATA", "/data/clanker")
+_INIT_USERS_PATH = os.path.join(_INIT_DATA_DIR, ".users.json")
+DATA_DIR = _INIT_DATA_DIR
+USERS_PATH = _INIT_USERS_PATH
+AUTH_FILE = _INIT_USERS_PATH
 
 PBKDF2_ITERATIONS = 200_000
 TOTP_STEP = 30
 TOTP_DIGITS = 6
 ISSUER = "Clanker"
 
+# Precomputed dummy hex values used to match PBKDF2 cost on unknown usernames
+# without leaking user existence via timing side-channels.
+_DUMMY_SALT = "00" * 16
+_DUMMY_HASH = "00" * 32
 
-# ── store ──────────────────────────────────────────────────────────────────
+
+# ── store (Law 9: read CLANKER_DATA at call time) ──────────────────────────
+def _data_dir():
+    if DATA_DIR != _INIT_DATA_DIR:
+        return DATA_DIR
+    return os.environ.get("CLANKER_DATA", "/data/clanker")
+
+
+def _auth_file():
+    if USERS_PATH != _INIT_USERS_PATH:
+        return USERS_PATH
+    if AUTH_FILE != _INIT_USERS_PATH:
+        return AUTH_FILE
+    return os.path.join(_data_dir(), ".users.json")
+
+
 def _load():
-    if not os.path.exists(USERS_PATH):
+    path = _auth_file()
+    if not os.path.exists(path):
         return {}
     try:
-        with open(USERS_PATH) as f:
+        with open(path) as f:
             return json.load(f).get("users", {})
     except (OSError, json.JSONDecodeError):
         return {}
 
 
 def _save(users):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    tmp = USERS_PATH + ".tmp"
+    path = _auth_file()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     with open(tmp, "w") as f:
         json.dump({"users": users}, f, indent=2)
     os.chmod(tmp, 0o600)
-    os.replace(tmp, USERS_PATH)
+    os.replace(tmp, path)
 
 
 def user_count():
@@ -68,6 +92,8 @@ def hash_password(password, iterations=PBKDF2_ITERATIONS):
 
 
 def verify_password(password, salt_hex, hash_hex, iterations=PBKDF2_ITERATIONS):
+    if not isinstance(password, str) or not isinstance(salt_hex, str) or not isinstance(hash_hex, str):
+        return False
     try:
         dk = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt_hex), iterations)
     except (ValueError, TypeError):
@@ -271,9 +297,17 @@ def verify_login(username, password, code):
     """Verify all three factors for an ACTIVATED user. Returns True only if the
     user exists, has completed TOTP setup, and password + code both check out.
     A user that hasn't finished setup returns False here — route them to setup
-    via check_password() + needs_totp_setup()."""
+    via check_password() + needs_totp_setup().
+
+    Runs one dummy PBKDF2 when the user does not exist so timing matches a real
+    password check without incurring a second PBKDF2 if callers follow up with
+    check_password()."""
     u = _load().get((username or "").strip())
-    if not u or not u.get("totp_activated"):
+    if not u:
+        verify_password(password if isinstance(password, str) else "",
+                        _DUMMY_SALT, _DUMMY_HASH, PBKDF2_ITERATIONS)
+        return False
+    if not u.get("totp_activated"):
         return False
     if not verify_password(password, u["pw_salt"], u["pw_hash"], u.get("pw_iter", PBKDF2_ITERATIONS)):
         return False
@@ -281,3 +315,27 @@ def verify_login(username, password, code):
     if verify_totp(u["totp_secret"], code):
         return True
     return use_recovery_code(username, code)
+
+
+def authenticate(username, password, code):
+    """Single-pass login check suitable for asyncio.to_thread() in serve.py.
+
+    Runs at most ONE PBKDF2 regardless of whether the user exists, is activated,
+    or needs first-time TOTP setup. Returns:
+      "ok"    — activated user, password + TOTP/recovery code valid
+      "setup" — unactivated user, password valid (route to TOTP enrollment)
+      None    — authentication failed
+    """
+    uname = (username or "").strip()
+    u = _load().get(uname)
+    if not u:
+        verify_password(password if isinstance(password, str) else "",
+                        _DUMMY_SALT, _DUMMY_HASH, PBKDF2_ITERATIONS)
+        return None
+    if not verify_password(password, u["pw_salt"], u["pw_hash"], u.get("pw_iter", PBKDF2_ITERATIONS)):
+        return None
+    if not u.get("totp_activated"):
+        return "setup"
+    if verify_totp(u["totp_secret"], code) or use_recovery_code(uname, code):
+        return "ok"
+    return None

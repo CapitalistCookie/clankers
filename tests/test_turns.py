@@ -96,3 +96,25 @@ def test_agy_turn():
     assert turns.agy_turn("Shipped it.\nAll checks pass.") == ("done", "All checks pass.")
     assert turns.agy_turn("Which port should it use?") == ("waiting", "Which port should it use?")
     assert turns.agy_turn(None) == ("waiting", "no turn yet")
+
+
+@pytest.mark.parametrize("info,want", [
+    ({"ask_question": "Deploy to prod? (+1 more)", "text": "Done."}, ("waiting", "Deploy to prod? (+1 more)")),
+    ({"error_msg": "API error: 429 rate limit exceeded", "status": "ERROR"},
+     ("limit", "API error: 429 rate limit exceeded")),
+    ({"error_msg": "RESOURCE_EXHAUSTED: daily quota reached", "status": "ERROR"},
+     ("limit", "RESOURCE_EXHAUSTED: daily quota reached")),
+    ({"error_msg": "stream reading error: connection reset by peer", "status": "ERROR"},
+     ("error", "stream reading error: connection reset by peer")),
+    ({"error_msg": None, "status": "ERROR", "text": None}, ("error", "agent error")),
+    ({"error_msg": "```\nrate limit\n```", "status": "ERROR"}, ("limit", "usage limit reached")),
+    ({"status": "CANCELED", "text": "Earlier reply."}, ("waiting", "interrupted: turn canceled")),
+    ({"status": "CANCELLED", "text": None}, ("waiting", "interrupted: turn canceled")),
+    ({"pending_user": True, "text": None}, ("waiting", "your message has no reply yet")),
+    ({"pending_user": True, "text": "Earlier done reply."}, ("waiting", "your message has no reply yet")),
+    ({"status": "DONE", "text": "All checks green."}, ("done", "All checks green.")),
+    ({"status": "DONE", "text": "Should I push this?"}, ("waiting", "Should I push this?")),
+    ({"status": None, "text": None}, ("waiting", "no turn yet")),
+])
+def test_agy_turn_rich_dict(info, want):
+    assert turns.agy_turn(info) == want

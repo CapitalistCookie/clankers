@@ -540,3 +540,430 @@ def test_view_slot_is_released_on_every_exit(monkeypatch):
     assert _run(scenario, monkeypatch, hb=30) is True
     assert serve._view_count == before, (
         f"view slot leaked: {serve._view_count} != {before}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Track 2B regressions: TIOCSCTTY + SIGWINCH, frame-1 ?cols=&rows=, PTY seq
+# ack + event-driven loop.add_reader, grouped remote PTY, 64-char session
+# names, per-pane fan-out sharing, and first-class remote agy Reader/View/Panes
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_pty_preexec_sets_tiocsctty_and_delivers_sigwinch():
+    """Prove empirically that _pty_preexec acquires the PTY slave as the child's
+    controlling terminal (TIOCSCTTY) so PtyBridge.resize() causes the Linux
+    kernel to deliver SIGWINCH with the updated TIOCGWINSZ dimensions."""
+    import fcntl
+    import pty
+    import struct
+    import subprocess
+    import termios
+
+    master_fd, slave_fd = pty.openpty()
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    child_code = (
+        "import fcntl, signal, struct, sys, termios, time\n"
+        "got = []\n"
+        "def on_winch(signum, frame):\n"
+        "    rows, cols, _, _ = struct.unpack('HHHH', fcntl.ioctl(0, termios.TIOCGWINSZ, b'\\0'*8))\n"
+        "    got.append((cols, rows))\n"
+        "    sys.stdout.write(f'WINCH:{cols}x{rows}\\n')\n"
+        "    sys.stdout.flush()\n"
+        "signal.signal(signal.SIGWINCH, on_winch)\n"
+        "sys.stdout.write('READY\\n')\n"
+        "sys.stdout.flush()\n"
+        "t0 = time.time()\n"
+        "while not got and time.time() - t0 < 4.0:\n"
+        "    time.sleep(0.02)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+        preexec_fn=serve._pty_preexec(slave_fd),
+    )
+    os.close(slave_fd)
+    bridge = serve.PtyBridge("sigwinch-test", cols=120, rows=40)
+    bridge.master_fd = master_fd
+    bridge.proc = proc
+    try:
+        buf = b""
+        deadline = time.time() + 4.0
+        while b"READY" not in buf and time.time() < deadline:
+            buf += os.read(master_fd, 4096)
+        assert b"READY" in buf
+        # Controlling TTY proof: foreground pgrp on the PTY master is the child!
+        assert os.tcgetpgrp(master_fd) == proc.pid
+        # Resize must deliver kernel SIGWINCH with new geometry
+        bridge.resize(137, 49)
+        while b"WINCH:" not in buf and time.time() < deadline:
+            buf += os.read(master_fd, 4096)
+        assert b"WINCH:137x49" in buf, f"SIGWINCH not delivered: {buf!r}"
+    finally:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+
+
+def test_terminal_query_dims_meta_seq_ack_and_event_reader(monkeypatch):
+    """Verify /ws/terminal/{session}?cols=&rows= passes clamped frame-1 sizing,
+    sends initial meta frame, streams binary PTY bytes via loop.add_reader,
+    acks input frames with seq (and nacks OSError), echoes ping seq, and closes
+    on PTY EOF."""
+    monkeypatch.setattr(serve, "list_panes", lambda: _panes())
+    monkeypatch.setattr(serve, "VIEW_HEARTBEAT_SECS", 30)
+
+    created = []
+
+    class _PipeBridge:
+        def __init__(self, target, cols=120, rows=40):
+            self.target = target
+            self.cols = cols
+            self.rows = rows
+            self.web_session = f"web-fake-{len(created)}"
+            self.r_fd, self.w_fd = os.pipe()
+            self.master_fd = None
+            self.written = []
+            self.resized = []
+            self.fail_write = False
+            self.closed = False
+            created.append(self)
+
+        def start(self):
+            import fcntl
+            flags = fcntl.fcntl(self.r_fd, fcntl.F_GETFL)
+            fcntl.fcntl(self.r_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            self.master_fd = self.r_fd
+            serve._active_bridges.add(self.web_session)
+
+        def write(self, data):
+            if self.fail_write:
+                raise OSError("broken pipe")
+            self.written.append(data)
+
+        def resize(self, cols, rows):
+            self.cols, self.rows = cols, rows
+            self.resized.append((cols, rows))
+
+        def close_writer(self):
+            if self.w_fd is not None:
+                fd, self.w_fd = self.w_fd, None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        def close(self):
+            serve._active_bridges.discard(self.web_session)
+            self.closed = True
+            self.close_writer()
+            if self.r_fd is not None:
+                fd, self.r_fd = self.r_fd, None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.master_fd = None
+
+    monkeypatch.setattr(serve, "PtyBridge", _PipeBridge)
+
+    async def main():
+        app = web.Application()
+        app.router.add_get("/ws/terminal/{session}", serve.handle_terminal)
+        server = TestServer(app)
+        client = TestClient(server)
+        await client.start_server()
+        try:
+            origin = f"http://{server.host}:{server.port}"
+            ws = await client.ws_connect(
+                f"/ws/terminal/{SESSION}?cols=160&rows=48",
+                headers={"Origin": origin},
+            )
+            # 1. Initial meta text frame
+            meta, _ = await _collect(ws, lambda f: f.get("type") == "meta")
+            assert meta == {"type": "meta", "ack": True, "agent": "cc"}
+            b = created[-1]
+            assert (b.cols, b.rows) == (160, 48)
+
+            # 2. Event-driven binary output from pipe fd
+            os.write(b.w_fd, b"hello-pty\r\n")
+            msg = await ws.receive(timeout=3.0)
+            assert msg.type == WSMsgType.BINARY and msg.data == b"hello-pty\r\n"
+
+            # 3. Compose input with seq -> ack ok=True
+            await ws.send_str(json.dumps({"type": "input", "data": "echo hi\r", "seq": 11}))
+            ack1, _ = await _collect(ws, lambda f: f.get("type") == "ack" and f.get("seq") == 11)
+            assert ack1 == {"type": "ack", "seq": 11, "ok": True}
+            assert b.written == [b"echo hi\r"]
+
+            # 4. Write failure with seq -> ack ok=False with err
+            b.fail_write = True
+            await ws.send_str(json.dumps({"type": "input", "data": "fail", "seq": 12}))
+            ack2, _ = await _collect(ws, lambda f: f.get("type") == "ack" and f.get("seq") == 12)
+            assert ack2 and ack2["ok"] is False and "broken pipe" in ack2["err"]
+
+            # 5. Resize & ping seq echo
+            await ws.send_str(json.dumps({"type": "resize", "cols": 90, "rows": 30}))
+            await ws.send_str(json.dumps({"type": "ping", "seq": 99}))
+            pong, _ = await _collect(ws, lambda f: f.get("type") == "pong")
+            assert pong == {"type": "pong", "seq": 99}
+            assert b.resized == [(90, 30)]
+
+            # 6. EOF on PTY fd cleanly closes the socket
+            b.close_writer()
+            closed, _ = await _collect(ws, lambda f: f.get("type") == "__closed__")
+            assert closed is not None
+            await ws.close()
+
+            # 7. Clamping of out-of-range ?cols=&rows= query params
+            ws2 = await client.ws_connect(
+                f"/ws/terminal/{SESSION}?cols=9999&rows=1",
+                headers={"Origin": origin},
+            )
+            await _collect(ws2, lambda f: f.get("type") == "meta")
+            assert (created[-1].cols, created[-1].rows) == (500, 5)
+            await ws2.close()
+            for _ in range(100):
+                if all(b.closed for b in created):
+                    break
+                await asyncio.sleep(0.02)
+        finally:
+            await client.close()
+
+    asyncio.run(main())
+    assert all(b.closed for b in created)
+
+
+def test_remote_pty_bridge_uses_attach_grouped_argv(monkeypatch):
+    import agy
+
+    called = {}
+
+    def fake_grouped(host, name, user=None, group_session=None):
+        called.update(host=host, name=name, user=user, group_session=group_session)
+        return [sys.executable, "-c", "import time; time.sleep(0.5)"]
+
+    monkeypatch.setattr(agy, "attach_grouped_argv", fake_grouped)
+    bridge = serve.RemotePtyBridge("proj-agy", "agybox", "dev", cols=110, rows=35)
+    assert bridge.web_session.startswith("clanker-web-")
+    try:
+        bridge.start()
+        assert called == {
+            "host": "agybox",
+            "name": "proj-agy",
+            "user": "dev",
+            "group_session": bridge.web_session,
+        }
+        assert bridge.master_fd is not None
+    finally:
+        bridge.close()
+
+
+def test_session_name_re_allows_64_chars_and_rejects_injection():
+    assert serve._SESSION_NAME_RE.match("a" * 48)
+    assert serve._SESSION_NAME_RE.match("a" * 64)
+    assert serve._SESSION_NAME_RE.match("proj_long-session-name-2026-12-18-feature-branch-agy")
+    assert serve._SESSION_NAME_RE.match("a" * 65) is None
+    for bad in ("", "-flag", "has space", "a;rm", "$(id)", "../etc", "a/b", "a.b"):
+        assert serve._SESSION_NAME_RE.match(bad) is None, f"should reject {bad!r}"
+
+
+def test_handle_reader_routes_remote_agy_and_local_cc(monkeypatch, tmp_path):
+    import reader as _reader
+
+    # Local cc transcript
+    tr = tmp_path / "local.jsonl"
+    tr.write_text(json.dumps({
+        "type": "assistant",
+        "timestamp": "2026-12-18T00:00:00Z",
+        "message": {"content": [{"type": "text", "text": "local reply"}]},
+    }) + "\n")
+
+    monkeypatch.setattr(_reader, "resolve_transcript",
+                        lambda name: str(tr) if name == "local-cc" else None)
+
+    agy_row = {
+        "name": "remote-agy", "host": "agybox", "user": "dev", "agy": 1,
+        "state": "done", "conversation_id": "cid-42",
+        "transcript_path": "~/.gemini/antigravity-cli/brain/cid-42/.system_generated/logs/transcript.jsonl",
+    }
+    monkeypatch.setattr(serve, "_fetch_agy_raw", lambda: ([agy_row], [], []))
+    serve._invalidate_agy_cache()
+
+    remote_calls = []
+
+    def fake_tail(host, user, remote_path, offset=None):
+        remote_calls.append(("tail", host, user, remote_path, offset))
+        return {"units": [{"role": "assistant", "text": "agy reply", "tools": [], "ts": ""}],
+                "offset": 128, "start": 0, "size": 128, "reset": True}
+
+    def fake_window(host, user, remote_path, before):
+        remote_calls.append(("window", host, user, remote_path, before))
+        return {"units": [{"role": "user", "text": "older prompt", "tools": [], "ts": ""}],
+                "start": 0, "at_start": True}
+
+    monkeypatch.setattr(_reader, "parse_remote_tail", fake_tail)
+    monkeypatch.setattr(_reader, "parse_remote_window", fake_window)
+
+    async def main():
+        app = web.Application()
+        app.router.add_get("/api/reader/{session}", serve.handle_reader)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            r_cc = await client.get("/api/reader/local-cc")
+            assert r_cc.status == 200
+            d_cc = await r_cc.json()
+            assert d_cc["agent"] == "cc" and d_cc["session"] == "local-cc"
+            assert d_cc["units"][0]["text"] == "local reply"
+
+            r_tail = await client.get("/api/reader/remote-agy?offset=64")
+            assert r_tail.status == 200
+            d_tail = await r_tail.json()
+            assert d_tail["agent"] == "agy" and d_tail["session"] == "remote-agy"
+            assert d_tail["units"][0]["text"] == "agy reply"
+
+            r_win = await client.get("/api/reader/remote-agy?before=500")
+            assert r_win.status == 200
+            d_win = await r_win.json()
+            assert d_win["agent"] == "agy" and d_win["at_start"] is True
+            assert d_win["units"][0]["text"] == "older prompt"
+        finally:
+            await client.close()
+
+    asyncio.run(main())
+    assert remote_calls[0][:3] == ("tail", "agybox", "dev") and remote_calls[0][4] == 64
+    assert remote_calls[1][:3] == ("window", "agybox", "dev") and remote_calls[1][4] == 500
+
+
+def test_handle_view_remote_agy_streams_and_acks_input(monkeypatch):
+    import remote
+
+    monkeypatch.setattr(serve, "list_panes", lambda: [])
+    monkeypatch.setattr(serve, "VIEW_HEARTBEAT_SECS", 30)
+    agy_row = {"name": "proj-agy", "host": "agybox", "user": "dev", "agy": 1, "state": "working"}
+    monkeypatch.setattr(serve, "_fetch_agy_raw", lambda: ([agy_row], [], []))
+    serve._invalidate_agy_cache()
+
+    monkeypatch.setattr(serve, "_remote_capture_pane",
+                        lambda host, user, name: (True, f"remote capture for {name} on {host}\n"))
+    monkeypatch.setattr(remote, "hosts",
+                        lambda: {"agybox": {"name": "agybox", "address": "127.0.0.1", "user": "dev"}})
+    ssh_cmds = []
+
+    def fake_remote_run(host, script, user=None, **kw):
+        ssh_cmds.append((host["name"], user, script))
+        return _FakeProc(0, "", "")
+
+    monkeypatch.setattr(remote, "run", fake_remote_run)
+
+    async def main():
+        app = web.Application()
+        app.router.add_get("/ws/view/{session}", serve.handle_view)
+        server = TestServer(app)
+        client = TestClient(server)
+        await client.start_server()
+        try:
+            origin = f"http://{server.host}:{server.port}"
+            ws = await client.ws_connect("/ws/view/proj-agy", headers={"Origin": origin})
+            meta, _ = await _collect(ws, lambda f: f.get("type") == "meta")
+            assert meta == {"type": "meta", "tui": True, "ack": True, "agent": "agy"}
+
+            frame, _ = await _collect(ws, lambda f: f.get("type") == "content")
+            assert frame and "remote capture for proj-agy on agybox" in frame["data"]
+
+            await ws.send_str(json.dumps({"type": "keys", "data": "hello agy", "seq": 5}))
+            ack5, _ = await _collect(ws, lambda f: f.get("type") == "ack" and f.get("seq") == 5)
+            assert ack5 == {"type": "ack", "seq": 5, "ok": True}
+
+            await ws.send_str(json.dumps({"type": "key", "data": "Enter", "seq": 6}))
+            ack6, _ = await _collect(ws, lambda f: f.get("type") == "ack" and f.get("seq") == 6)
+            assert ack6 == {"type": "ack", "seq": 6, "ok": True}
+
+            # Disallowed key must still be rejected before SSH
+            await ws.send_str(json.dumps({"type": "key", "data": "-X", "seq": 7}))
+            ack7, _ = await _collect(ws, lambda f: f.get("type") == "ack" and f.get("seq") == 7)
+            assert ack7 and ack7["ok"] is False and "not allowed" in ack7["err"]
+
+            await ws.close()
+        finally:
+            await client.close()
+
+    asyncio.run(main())
+    assert len(ssh_cmds) == 2
+    assert "send-keys" in ssh_cmds[0][2] and "hello agy" in ssh_cmds[0][2]
+    assert "Enter" in ssh_cmds[1][2]
+
+
+def test_view_fanout_shares_single_capture_poller(monkeypatch):
+    monkeypatch.setattr(serve, "list_panes", lambda: _panes())
+    monkeypatch.setattr(serve, "VIEW_HEARTBEAT_SECS", 30)
+    monkeypatch.setattr(serve, "capture_pane_ansi", lambda target, scrollback=False, **kw: "shared frame\n")
+
+    async def main():
+        app = web.Application()
+        app.router.add_get("/ws/view/{session}", serve.handle_view)
+        server = TestServer(app)
+        client = TestClient(server)
+        await client.start_server()
+        try:
+            origin = f"http://{server.host}:{server.port}"
+            ws1 = await client.ws_connect(f"/ws/view/{SESSION}", headers={"Origin": origin})
+            ws2 = await client.ws_connect(f"/ws/view/{SESSION}", headers={"Origin": origin})
+            f1, _ = await _collect(ws1, lambda f: f.get("type") == "content")
+            f2, _ = await _collect(ws2, lambda f: f.get("type") == "content")
+            assert f1["data"] == "shared frame\n" and f2["data"] == "shared frame\n"
+            # Both clients share ONE watcher entry in _pane_watchers
+            local_watchers = [w for w in serve._pane_watchers.values() if w.session_name == SESSION]
+            assert len(local_watchers) == 1 and len(local_watchers[0].subscribers) == 2
+            await ws1.close()
+            await ws2.close()
+            # Give server-side finally blocks a tick to unsubscribe
+            await asyncio.sleep(0.05)
+            assert not [w for w in serve._pane_watchers.values() if w.session_name == SESSION]
+        finally:
+            await client.close()
+
+    asyncio.run(main())
+
+
+def test_handle_panes_includes_remote_agy_sessions(monkeypatch):
+    monkeypatch.setattr(serve, "list_panes", lambda: [{
+        "session": "local-cc", "target": "local-cc:0.0", "command": "claude",
+        "width": 120, "height": 40, "pane_id": "%1", "pane_pid": 123,
+    }])
+    monkeypatch.setattr(serve, "read_session_registry", lambda: [])
+    monkeypatch.setattr(serve, "capture_pane_tail", lambda target, lines=40: "local tail")
+    agy_row = {
+        "name": "e3n-agy", "host": "agybox", "user": "dev", "agy": 1,
+        "state": "decision", "substate": "decision", "project": "e3n",
+    }
+    monkeypatch.setattr(serve, "_fetch_agy_raw", lambda: ([agy_row], [], []))
+    serve._invalidate_agy_cache()
+    serve._panes_cache._keyed.clear()
+
+    async def main():
+        app = web.Application()
+        app.router.add_get("/api/panes", serve.handle_panes)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            r = await client.get("/api/panes")
+            assert r.status == 200
+            rows = await r.json()
+            by = {x["session"]: x for x in rows}
+            assert "local-cc" in by and by["local-cc"]["agent"] == "cc"
+            assert "e3n-agy" in by
+            ag = by["e3n-agy"]
+            assert ag["agent"] == "agy" and ag["command"] == "agy"
+            assert ag["host"] == "agybox" and ag["remote"] is True
+            assert ag["project"] == "e3n" and ag["state"] == "waiting"
+            assert ag["substate"] == "decision"
+        finally:
+            await client.close()
+
+    asyncio.run(main())

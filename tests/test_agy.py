@@ -439,12 +439,13 @@ def test_pane_state_ignores_a_payload_from_an_older_pane_with_the_same_id():
     ({"agent_state": "reviewing"}, "working"),
     ({"agent_state": "initializing"}, "starting"),
     ({"agent_state": "authenticating"}, "decision"),
-    ({"agent_state": "error"}, "decision"),
+    ({"agent_state": "error"}, "error"),
     ({"agent_state": "tool_use", "tool_confirmation_pending": True}, "decision"),
     ({"agent_state": "a-new-word"}, "working"),       # unknown: never at rest
 ])
 def test_agent_state_maps_to_clanker_states(payload, want):
     p = {"pane_id": "%1", "created": 0, "command": "agy"}
+    assert agy.STATE["error"] == "error"
     assert agy.classify(p, {"pane": "%1", "at": 1, "state": payload}) == (want, True)
 
 
@@ -618,3 +619,371 @@ def test_the_forms_the_operator_typed(host):
     sessions = host.remote_tmux("list-sessions", "-F", "#{session_name}").stdout.split()
     assert sessions == ["pentest-agy"]
     assert host.clanker("close", "pentest", "-y").returncode == 0
+
+
+# ─── state compaction, rich agy classification & grouped remote attach ──────
+
+def _run_poll_py(home):
+    p = subprocess.run([sys.executable, "-c", agy._TURN_PY], capture_output=True, text=True,
+                       env=dict(os.environ, HOME=str(home)), timeout=15)
+    assert p.returncode == 0, p.stderr
+    out = f"{agy._MARK}\n{p.stdout}"
+    _panes, states = agy._parse(out)
+    turns = agy._parse_turns(out)
+    return states, turns, p.stdout
+
+
+def test_500kib_state_file_compacts_without_truncation(tmp_path):
+    st_dir = tmp_path / ".cache" / "agy-state"
+    st_dir.mkdir(parents=True)
+    # 60 subagents with 9 KiB role prompts each (~540 KiB total), including 2 running & 1 waiting at the end
+    subs = [
+        {"name": "worker", "type": "impl", "status": "completed", "conversation_id": f"c-{i}",
+         "model": "Gemini Test", "role": f"Completed task {i}: " + ("x" * 9000)}
+        for i in range(57)
+    ] + [
+        {"name": "worker", "type": "impl", "status": "running", "conversation_id": "c-r1",
+         "role": "Active runner 1: " + ("y" * 9000)},
+        {"name": "worker", "type": "impl", "status": "working", "conversation_id": "c-r2",
+         "role": "Active runner 2: " + ("z" * 9000)},
+        {"name": "worker", "type": "impl", "status": "waiting_for_approval", "conversation_id": "c-w1",
+         "role": "Needs approval: " + ("w" * 9000)},
+    ]
+    raw_rec = {"at": 2000, "pane": "%15", "slot": None, "user": "u",
+               "state": {"agent_state": "idle", "conversation_id": "conv-big", "subagents": subs}}
+    st_file = st_dir / "15.json"
+    st_file.write_text(json.dumps(raw_rec))
+    assert st_file.stat().st_size > 500_000
+
+    states, _turns, raw_out = _run_poll_py(tmp_path)
+    assert len(states) == 1
+    assert len(raw_out) < 12_000
+    st = states[0]["state"]
+    assert st["running_count"] == 2
+    assert st["waiting_count"] == 1
+    assert len(st["subagents"]) == 50
+    assert all(len(x.get("role", "")) <= 80 for x in st["subagents"])
+    # Active (running/waiting) subagents must never be evicted when capping at 50
+    statuses = [x["status"] for x in st["subagents"]]
+    assert "waiting_for_approval" in statuses and statuses.count("running") == 1 and statuses.count("working") == 1
+
+
+def test_statusline_write_state_compacts_subagents_without_mutating_caller(tmp_path, monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "agy_statusline_mod", os.path.join(REPO, "scripts", "agy-statusline.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "STATE_DIR", str(tmp_path / "agy-state"))
+    monkeypatch.setenv("TMUX_PANE", "%42")
+
+    long_role = "R" * 5000
+    subs = [
+        {"status": "completed", "type": "research", "conversation_id": f"cid-{i}", "role": f"done-{i} " + long_role}
+        for i in range(55)
+    ] + [
+        {"status": "running", "type": "impl", "conversation_id": "cid-live", "role": "live-task " + long_role},
+        {"status": "waiting", "type": "impl", "conversation_id": "cid-wait", "role": "wait-task " + long_role},
+    ]
+    data = {"agent_state": "idle", "subagents": subs}
+    mod.write_state(data, 1234.0)
+
+    # Caller dict and nested list were not mutated
+    assert len(data["subagents"]) == 57
+    assert len(data["subagents"][0]["role"]) > 1000
+    assert "running_count" not in data
+
+    out_file = tmp_path / "agy-state" / "42.json"
+    assert out_file.stat().st_size < 12_000
+    saved = json.loads(out_file.read_text())
+    st = saved["state"]
+    assert st["running_count"] == 1 and st["waiting_count"] == 1
+    assert len(st["subagents"]) == 50
+    assert all(len(x.get("role", "")) <= 120 for x in st["subagents"])
+    cids = {x.get("conversation_id") for x in st["subagents"]}
+    assert {"cid-live", "cid-wait"} <= cids
+
+
+def test_subagent_states_idle_running_and_waiting():
+    h = {"name": "gemini", "user": "user", "projects": {"p": "/p"}}
+    pane = {"session": "p-agy", "pane_id": "%1", "pane_pid": 10, "command": "agy",
+            "attached": False, "path": "/p", "created": 100, "tag": "agy", "start": "/p", "project": ""}
+
+    # Idle parent with 2 running subagents → working (substate="subagents", agents=2), NOT done
+    st_running = {"at": 200, "pane": "%1", "state": {
+        "agent_state": "idle", "conversation_id": "c-run",
+        "subagents": [
+            {"status": "running", "role": "Track 1 Builder"},
+            {"status": "in_progress", "role": "Track 2 Builder"},
+            {"status": "completed", "role": "Old Scout"},
+        ]}}
+    assert agy.classify(pane, st_running) == ("working", True)
+    rs, _ = agy.rows(now=210, reads=[{"host": h, "user": "user", "error": None, "projects": {},
+                                      "panes": [pane], "states": [st_running], "turns": {}}])
+    r = rs[0]
+    assert (r["state"], r["substate"], r["agents"]) == ("working", "subagents", 2)
+    assert "2 subagents running" in r["detail"] and "Track 1 Builder" in r["detail"]
+    assert r["pane_id"] == "%1" and r["conversation_id"] == "c-run"
+    assert r["transcript_path"] == "~/.gemini/antigravity-cli/brain/c-run/.system_generated/logs/transcript.jsonl"
+
+    # Idle parent with waiting subagent → decision, takes priority over running subagents
+    for wst in ("waiting", "waiting_for_approval", "needs_approval", "blocked"):
+        st_wait = {"at": 200, "pane": "%1", "state": {
+            "agent_state": "idle", "conversation_id": "c-wait",
+            "subagents": [
+                {"status": "running", "role": "Runner"},
+                {"status": wst, "role": "DB Migrator"},
+            ]}}
+        assert agy.classify(pane, st_wait) == ("decision", True)
+        rs, _ = agy.rows(now=210, reads=[{"host": h, "user": "user", "error": None, "projects": {},
+                                          "panes": [pane], "states": [st_wait], "turns": {}}])
+        assert (rs[0]["state"], rs[0]["substate"], rs[0]["agents"]) == ("decision", "decision", 1)
+        assert rs[0]["detail"] == "subagent waiting: DB Migrator"
+        assert rs[0]["waiting_subagents"] == ["DB Migrator"]
+
+
+def _write_agy_transcript(home, cid, entries):
+    tpath = home / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True, exist_ok=True)
+    tpath.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    return tpath
+
+
+def _write_agy_state(home, pane_num, state):
+    st_dir = home / ".cache" / "agy-state"
+    st_dir.mkdir(parents=True, exist_ok=True)
+    (st_dir / f"{pane_num}.json").write_text(json.dumps({"at": 200, "pane": f"%{pane_num}", "state": state}))
+
+
+def _row_from_poll(home, pane_num, session="p-agy"):
+    states, turns, _ = _run_poll_py(home)
+    h = {"name": "gemini", "user": "user", "projects": {"p": "/p"}}
+    pane = {"session": session, "pane_id": f"%{pane_num}", "pane_pid": 10, "command": "agy",
+            "attached": False, "path": "/p", "created": 100, "tag": "agy", "start": "/p", "project": ""}
+    rs, _ = agy.rows(now=210, reads=[{"host": h, "user": "user", "error": None, "projects": {},
+                                      "panes": [pane], "states": states, "turns": turns}])
+    return rs[0]
+
+
+def test_poll_py_tool_confirmation_pending_tool_detail(tmp_path):
+    # Real agy encodes tool_calls[].args values as JSON strings (e.g. '"pytest -q"')
+    tpath = _write_agy_transcript(tmp_path, "c-confirm", [
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "run tests"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+            {"name": "run_command", "args": {"CommandLine": '"pytest tests/test_agy.py -q"'}},
+        ]},
+    ])
+    _write_agy_state(tmp_path, 5, {
+        "agent_state": "tool_use", "tool_confirmation_pending": True, "conversation_id": "c-confirm",
+    })
+    r = _row_from_poll(tmp_path, 5)
+    assert (r["state"], r["substate"]) == ("decision", "decision")
+    assert r["detail"] == "run_command: pytest tests/test_agy.py -q"
+    assert r["transcript_path"] == str(tpath)
+
+    # Also handles JSON-stringified args dict
+    _write_agy_transcript(tmp_path, "c-confirm2", [
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+            {"name": "edit_file", "args": json.dumps({"Path": "/srv/app/main.py"})},
+        ]},
+    ])
+    _write_agy_state(tmp_path, 6, {
+        "agent_state": "working", "tool_confirmation_pending": True, "conversation_id": "c-confirm2",
+    })
+    r2 = _row_from_poll(tmp_path, 6)
+    assert r2["state"] == "decision" and r2["detail"] == "edit_file: /srv/app/main.py"
+
+
+def test_poll_py_ask_question_tool_call(tmp_path):
+    _write_agy_transcript(tmp_path, "c-ask", [
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "help"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+            {"name": "ask_question", "args": {
+                "questions": json.dumps([
+                    {"question": "Which branch should I push to?"},
+                    {"question": "Run migrations too?"},
+                ]),
+            }},
+        ]},
+    ])
+    _write_agy_state(tmp_path, 7, {"agent_state": "idle", "conversation_id": "c-ask"})
+    r = _row_from_poll(tmp_path, 7)
+    assert (r["state"], r["substate"]) == ("waiting", "question")
+    assert r["detail"] == "Which branch should I push to? (+1 more)"
+
+
+def test_poll_py_errors_rate_limit_vs_general_and_recovery(tmp_path):
+    # Rate limit via SYSTEM ERROR_MESSAGE
+    _write_agy_transcript(tmp_path, "c-lim", [
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "go"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "ERROR", "error": "429 quota exceeded"},
+        {"source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+         "content": "API error: 429 rate limit reached"},
+    ])
+    _write_agy_state(tmp_path, 8, {"agent_state": "error", "conversation_id": "c-lim"})
+    r_lim = _row_from_poll(tmp_path, 8)
+    assert (r_lim["state"], r_lim["substate"]) == ("limit", "limit")
+    assert "429 rate limit reached" in r_lim["detail"]
+
+    # General error via PLANNER_RESPONSE status="ERROR" when agent_state returned to idle
+    _write_agy_transcript(tmp_path, "c-err", [
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "go"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "ERROR",
+         "error": "stream reading error: connection reset by peer"},
+    ])
+    _write_agy_state(tmp_path, 9, {"agent_state": "idle", "conversation_id": "c-err"})
+    r_err = _row_from_poll(tmp_path, 9)
+    assert (r_err["state"], r_err["substate"]) == ("error", "error")
+    assert "connection reset by peer" in r_err["detail"]
+
+    # Recovered turn: earlier ERROR followed by DONE → done, NOT error!
+    _write_agy_transcript(tmp_path, "c-ok", [
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "go"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "ERROR", "error": "transient error"},
+        {"source": "SYSTEM", "type": "ERROR_MESSAGE", "error": "API error (attempt 1)"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "All green after retry."},
+    ])
+    _write_agy_state(tmp_path, 10, {"agent_state": "idle", "conversation_id": "c-ok"})
+    r_ok = _row_from_poll(tmp_path, 10)
+    assert (r_ok["state"], r_ok["substate"], r_ok["detail"]) == ("done", "", "All green after retry.")
+
+
+def test_poll_py_canceled_and_trailing_user_input(tmp_path):
+    # Canceled turn
+    _write_agy_transcript(tmp_path, "c-can", [
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "go"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "CANCELED", "thinking": "halfway..."},
+    ])
+    _write_agy_state(tmp_path, 11, {"agent_state": "idle", "conversation_id": "c-can"})
+    r_can = _row_from_poll(tmp_path, 11)
+    assert (r_can["state"], r_can["substate"]) == ("waiting", "canceled")
+    assert r_can["detail"] == "interrupted: turn canceled"
+    assert r_can["turn_unwritten"] is False
+
+    # Trailing USER_INPUT (with SYSTEM_MESSAGE metadata after it) → turn_unwritten=True
+    _write_agy_transcript(tmp_path, "c-unw", [
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "first"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "First done."},
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "second question"},
+        {"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "meta notice"},
+    ])
+    _write_agy_state(tmp_path, 12, {"agent_state": "idle", "conversation_id": "c-unw"})
+    r_unw = _row_from_poll(tmp_path, 12)
+    assert r_unw["state"] == "waiting"
+    assert r_unw["turn_unwritten"] is True
+    assert r_unw["detail"] == "your message has no reply yet"
+
+
+def test_clanker_web_grouped_sessions_are_filtered_out():
+    h = {"name": "gemini", "user": "user", "projects": {"p": "/p"}}
+    real_pane = {"session": "p-agy", "pane_id": "%1", "pane_pid": 10, "command": "agy",
+                 "attached": False, "path": "/p", "created": 100, "tag": "agy", "start": "/p", "project": ""}
+    # In tmux, a grouped session shares the exact same pane_id and command as its target!
+    grp_pane = dict(real_pane, session="clanker-web-deadbeef", attached=True, tag="")
+    st = {"at": 200, "pane": "%1", "state": {"agent_state": "working", "conversation_id": "c-1"}}
+    rs, _ = agy.rows(now=210, reads=[{"host": h, "user": "user", "error": None, "projects": {},
+                                      "panes": [real_pane, grp_pane], "states": [st], "turns": {}}])
+    assert [r["name"] for r in rs] == ["p-agy"]
+
+
+def test_attach_grouped_argv_structure_and_attach_argv_preserved(tmp_path, monkeypatch):
+    reg = tmp_path / "r.yaml"
+    reg.write_text("hosts:\n  gemini:\n    address: 192.0.2.132\n    user: dev\n    agent: agy\n")
+    monkeypatch.setenv("CLANKER_REGISTRY", str(reg))
+    monkeypatch.setenv("CLANKER_DATA", str(tmp_path / "data"))
+
+    # Legacy attach_argv remains unchanged
+    plain = agy.attach_argv("gemini", "model4301-agy")
+    assert "-t" in plain and plain[-1] == "tmux -u attach-session -t =model4301-agy"
+
+    # Grouped attach with explicit group_session
+    grouped = agy.attach_grouped_argv("gemini", "model4301-agy", group_session="clanker-web-1234abcd")
+    assert "-t" in grouped and "dev@192.0.2.132" in grouped
+    cmd = grouped[-1]
+    assert "g=clanker-web-1234abcd;" in cmd
+    assert "tmux has-session -t =model4301-agy || exit 1;" in cmd
+    assert "tmux set-option -t =model4301-agy: window-size largest 2>/dev/null || true;" in cmd
+    assert 'tmux -u new-session -d -t =model4301-agy -s "$g"' in cmd
+    assert 'trap \'tmux kill-session -t "=$g" 2>/dev/null || true\' EXIT HUP INT TERM' in cmd
+    assert 'tmux -u attach-session -t "=$g"' in cmd
+    assert "else tmux -u attach-session -t =model4301-agy; fi" in cmd
+
+    # Auto-generated group_session name matches clanker-web-<8hex>
+    auto = agy.attach_grouped_argv("gemini", "model4301-agy")
+    assert fleet.re.search(r"g=clanker-web-[0-9a-f]{8};", auto[-1])
+
+
+def test_parse_turns_supports_legacy_and_rich_and_both_marker_orders():
+    rich = {"pane": "%1", "found": True, "transcript_path": "/t.jsonl", "text": "ok.",
+            "status": "DONE", "error_msg": None, "pending_tool": None,
+            "ask_question": None, "pending_user": False}
+    missing_rich = dict(rich, pane="%2", found=False)
+    legacy = {"pane": "%3", "text": "legacy done.", "found": True}
+    out = (f"s|:|%1|:|1|:|agy|:|0|:|/p|:|100|:|agy|:|/p|:|\n"
+           f"{agy._PMARK}\n/h/projects/a\n"
+           f"{agy._MARK}\n100\t" + json.dumps({"at": 100, "pane": "%1", "state": {"agent_state": "idle"}}) + "\n"
+           f"{agy._TMARK}\n" + json.dumps(rich) + "\n" + json.dumps(missing_rich) + "\n" + json.dumps(legacy) + "\n")
+    panes, states = agy._parse(out)
+    assert len(panes) == 1 and len(states) == 1
+    assert agy._parse_projects(out) == {"a": "/h/projects/a"}
+    parsed_turns = agy._parse_turns(out)
+    assert parsed_turns["%1"] == rich
+    assert parsed_turns["%2"] is False
+    assert parsed_turns["%3"] == "legacy done."
+
+
+def test_authenticating_and_confirm_fallback_and_tail_boundary(tmp_path):
+    h = {"name": "gemini", "user": "user", "projects": {"p": "/p"}}
+    pane = {"session": "p-agy", "pane_id": "%1", "pane_pid": 10, "command": "agy",
+            "attached": False, "path": "/p", "created": 100, "tag": "agy", "start": "/p", "project": ""}
+    # authenticating → decision / authenticating / "sign in required"
+    st_auth = {"at": 200, "pane": "%1", "state": {"agent_state": "authenticating"}}
+    rs, _ = agy.rows(now=210, reads=[{"host": h, "user": "user", "error": None, "projects": {},
+                                      "panes": [pane], "states": [st_auth], "turns": {}}])
+    assert (rs[0]["state"], rs[0]["substate"], rs[0]["detail"]) == ("decision", "authenticating", "sign in required")
+
+    # tool_confirmation_pending without transcript → fallback detail
+    st_conf = {"at": 200, "pane": "%1", "state": {"agent_state": "working", "tool_confirmation_pending": True}}
+    rs, _ = agy.rows(now=210, reads=[{"host": h, "user": "user", "error": None, "projects": {},
+                                      "panes": [pane], "states": [st_conf], "turns": {}}])
+    assert (rs[0]["state"], rs[0]["substate"], rs[0]["detail"]) == ("decision", "decision", "tool confirmation pending")
+
+    # Transcript > 256 KiB: drops partial first line cleanly and reads newest entry
+    big_filler = {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "X" * 50000}
+    entries = [big_filler] * 7 + [
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "wrap up"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Tail entry parsed cleanly."},
+    ]
+    tpath = _write_agy_transcript(tmp_path, "c-big", entries)
+    assert tpath.stat().st_size > 262144
+    _write_agy_state(tmp_path, 20, {"agent_state": "idle", "conversation_id": "c-big"})
+    r = _row_from_poll(tmp_path, 20)
+    assert (r["state"], r["detail"]) == ("done", "Tail entry parsed cleanly.")
+
+
+def test_attach_grouped_script_runs_and_cleans_up_on_real_tmux(host):
+    # Start a real target session on the private fake-host tmux server
+    env = dict(host.env, TMUX_TMPDIR=host.tmux)
+    assert subprocess.run(["tmux", "new-session", "-d", "-s", "demo-agy", "sleep 30"],
+                          capture_output=True, text=True, env=env, timeout=10).returncode == 0
+    assert host.remote_tmux("has-session", "-t", "=demo-agy").returncode == 0
+    # Execute the exact remote script built by attach_grouped_argv, replacing attach with an immediate detach check
+    reg_bak = os.environ.get("CLANKER_REGISTRY")
+    os.environ["CLANKER_REGISTRY"] = host.reg
+    try:
+        argv = agy.attach_grouped_argv("gemini", "demo-agy", group_session="clanker-web-cafebabe")
+    finally:
+        if reg_bak is None:
+            os.environ.pop("CLANKER_REGISTRY", None)
+        else:
+            os.environ["CLANKER_REGISTRY"] = reg_bak
+    # Verify inside a real private tmux server: swap attach-session for has-session so it exits non-interactively
+    script = argv[-1].replace('tmux -u attach-session -t "=$g"',
+                              'tmux has-session -t "=$g" && echo ATTACHED_OK')
+    p = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env, timeout=10)
+    assert p.returncode == 0 and "ATTACHED_OK" in p.stdout, p.stderr
+    # EXIT trap removed the grouped session while keeping demo-agy alive and window-size=largest set
+    assert host.remote_tmux("has-session", "-t", "=clanker-web-cafebabe").returncode != 0
+    assert host.remote_tmux("has-session", "-t", "=demo-agy").returncode == 0
+    opt = host.remote_tmux("show-options", "-w", "-t", "=demo-agy:", "window-size").stdout.strip()
+    assert opt == "window-size largest"

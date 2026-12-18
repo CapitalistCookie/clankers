@@ -43,13 +43,49 @@ AGENT = {"idle": (DIM, "idle"), "working": (GREEN, "working"), "tool_use": (GREE
 
 
 # ── state file: what clanker reads ─────────────────────────────────────────────
+_WAITING_SUB = ("waiting", "waiting_for_approval", "needs_approval", "blocked")
+_RUNNING_SUB = ("running", "working", "in_progress")
+_SUBAGENT_CAP = 50
+_SUBAGENT_ROLE_MAX = 120
+
+
+def _compact_subagents(subs, role_max=_SUBAGENT_ROLE_MAX, cap=_SUBAGENT_CAP):
+    """Trim subagents so huge role prompts never bloat ~/.cache/agy-state/*.json.
+    Prioritizes active (waiting/running) entries when capping."""
+    items = [x for x in subs if isinstance(x, dict)]
+    running = sum(1 for x in items if x.get("status") in _RUNNING_SUB)
+    waiting = sum(1 for x in items if x.get("status") in _WAITING_SUB)
+    if len(items) > cap:
+        active = [x for x in items if x.get("status") in _WAITING_SUB or x.get("status") in _RUNNING_SUB]
+        rest = [x for x in items if x.get("status") not in _WAITING_SUB and x.get("status") not in _RUNNING_SUB]
+        tail_n = max(0, cap - len(active))
+        items = active[:cap] + (rest[-tail_n:] if tail_n else [])
+    out = []
+    for x in items:
+        c = {}
+        for k in ("status", "type", "name", "conversation_id"):
+            if x.get(k) is not None:
+                c[k] = x[k]
+        if x.get("role") is not None:
+            c["role"] = str(x["role"])[:role_max]
+        out.append(c)
+    return out, running, waiting
+
+
 def write_state(data, now):
     pane = os.environ.get("TMUX_PANE") or ""
     key = pane.lstrip("%") if pane.startswith("%") and pane[1:].isdigit() else f"pid-{os.getppid()}"
     os.makedirs(STATE_DIR, exist_ok=True)
     path = os.path.join(STATE_DIR, key + ".json")
+    state_data = data
+    if isinstance(data, dict) and isinstance(data.get("subagents"), list):
+        state_data = dict(data)
+        comp, rc, wc = _compact_subagents(data["subagents"])
+        state_data["subagents"] = comp
+        state_data["running_count"] = rc
+        state_data["waiting_count"] = wc
     rec = {"at": now, "pane": pane or None, "slot": os.environ.get("CLANKER_SLOT") or None,
-           "user": os.environ.get("USER") or os.environ.get("LOGNAME"), "state": data}
+           "user": os.environ.get("USER") or os.environ.get("LOGNAME"), "state": state_data}
     tmp = f"{path}.{os.getpid()}"
     with open(tmp, "w") as f:
         f.write(json.dumps(rec, separators=(",", ":")) + "\n")

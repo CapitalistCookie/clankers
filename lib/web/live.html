@@ -1,0 +1,181 @@
+<!-- ─── Live Features: terminal, reader, sysmon, tiled view, orchestration ─── -->
+<!-- Vendor bundles (xterm, marked, DOMPurify) are lazy-loaded on demand by utils.js. -->
+<script defer src="/app/utils.js"></script>
+<script defer src="/app/livewatch.js"></script>
+<script defer src="/app/reader.js"></script>
+<script defer src="/app/sysmon.js"></script>
+<script defer src="/app/tiled.js"></script>
+<script defer src="/app/orch.js"></script>
+<script defer src="/app/live.js"></script>
+
+<div class="notif-badge" id="notif-badge" onclick="openWaitingSession()" role="button" tabindex="0"></div>
+<button class="fab-btop" id="fab-btop" onclick="openSysmon()" title="System monitor — hypervisor" aria-label="Open System Monitor">
+  <span class="ic" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 15v-3"/><path d="M12 15V9"/><path d="M17 15v-5"/></svg></span>
+  <span>sys</span>
+</button>
+
+<!-- Native System Monitor overlay -->
+<div class="sysmon-overlay" id="sysmon-overlay" role="dialog" aria-label="System Monitor">
+  <div class="sysmon-header">
+    <h3>System Monitor</h3>
+    <span class="sm-host" id="sm-host">—</span>
+    <span class="sm-age" id="sm-age"></span>
+    <button type="button" class="sysmon-close" onclick="closeSysmon()" aria-label="Close System Monitor">&times;</button>
+  </div>
+  <div class="sysmon-body" id="sysmon-body">
+    <div class="sm-card wide"><div class="no-data">Loading…</div></div>
+  </div>
+</div>
+
+<div class="terminal-overlay" id="terminal-overlay" role="dialog" aria-label="Session Terminal">
+  <div class="terminal-header">
+    <h3 id="terminal-title"></h3>
+    <div class="hdr-actions">
+      <span class="terminal-account" id="terminal-account" title="account slot of this session"></span>
+      <button type="button" class="terminal-hdr-btn" id="terminal-acct-btn" onclick="openAccountSwitch()" title="Move this session to another account" aria-label="Switch account" style="display:none">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 16V4m0 0L3 8m4-4 4 4"/><path d="M17 8v12m0 0 4-4m-4 4-4-4"/></svg>
+      </button>
+      <span class="session-state" id="terminal-state"></span>
+      <div class="term-mode-seg" id="terminal-mode-seg" role="group" aria-label="Display mode">
+        <button type="button" class="term-seg-btn" data-term-mode="reader" onclick="setTerminalMode('reader')" title="Reader mode — reflowed markdown transcript">Reader</button>
+        <button type="button" class="term-seg-btn" data-term-mode="view" onclick="setTerminalMode('view')" title="Capture view — read-only wrapped pane">View</button>
+        <button type="button" class="term-seg-btn" data-term-mode="pty" onclick="setTerminalMode('pty')" title="Interactive PTY terminal (xterm.js)">Term</button>
+      </div>
+      <button type="button" class="terminal-hdr-btn term-mode-mobile" id="terminal-mode-btn" onclick="toggleMobileMode()" title="Cycle Reader / View / Terminal">Reader</button>
+      <button type="button" class="terminal-hdr-btn term-split-btn" id="terminal-split-btn" onclick="toggleSplitView()" title="Toggle desktop split view beside Live Sessions" aria-label="Toggle split view">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1"/><line x1="10" y1="4" x2="10" y2="20"/></svg>
+        <span class="split-lbl">Split</span>
+      </button>
+      <button type="button" class="terminal-hdr-btn" id="terminal-compose-btn" onclick="toggleComposeMode()" title="Compose bar (native autocorrect/glide typing; Enter sends)" aria-label="Toggle compose bar">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>
+      </button>
+      <button type="button" class="terminal-hdr-btn" onclick="openSysmon()" title="System monitor" aria-label="Open System Monitor">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 15v-3"/><path d="M12 15V9"/><path d="M17 15v-5"/></svg>
+      </button>
+      <button type="button" class="terminal-close" onclick="closeTerminal()" aria-label="Close terminal">&times;</button>
+    </div>
+  </div>
+  <div class="terminal-body" id="terminal-body"></div>
+  <div class="compose-bar" id="compose-bar">
+    <textarea id="compose-input" rows="1" placeholder="Message — Enter sends" enterkeyhint="send" autocomplete="on" autocapitalize="sentences" spellcheck="true"></textarea>
+    <button type="button" class="compose-send" id="compose-send" title="Send" aria-label="Send message">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+    </button>
+  </div>
+  <!-- Delivery verdict for the last composed message. A send that did not reach
+       the pane says so here instead of looking exactly like one that did. -->
+  <div class="compose-note" id="compose-note"></div>
+  <div class="mobile-input">
+    <button type="button" class="signal" id="key-esc" title="Escape · hold: hide/show todos">esc</button>
+    <button type="button" class="signal" onclick="sendNamed('Tab')" title="Tab">tab</button>
+    <button type="button" class="signal" onclick="viewScroll('up')" title="Scroll transcript up">PgUp</button>
+    <button type="button" class="signal" onclick="viewScroll('down')" title="Scroll transcript down">PgDn</button>
+    <button type="button" class="signal" onclick="sendNamed('Up')" title="Up">&uarr;</button>
+    <button type="button" class="signal" onclick="sendNamed('Down')" title="Down">&darr;</button>
+    <button type="button" class="signal" onclick="sendNamed('Left')" title="Left">&larr;</button>
+    <button type="button" class="signal" onclick="sendNamed('Right')" title="Right">&rarr;</button>
+    <button type="button" class="signal" onclick="sendNamed('Enter')" title="Enter">&crarr;</button>
+    <button type="button" class="signal" onclick="sendNamed('C-c')" title="Ctrl+C">^C</button>
+  </div>
+</div>
+
+<!-- New-session modal -->
+<div class="newsess-overlay" id="newsess-overlay" role="dialog" aria-label="New Session">
+  <div class="newsess-box">
+    <h3>New Session</h3>
+    <div id="newsess-agent-row">
+      <label class="row" for="newsess-agent">Agent</label>
+      <select id="newsess-agent" onchange="syncNewSessionAgent()">
+        <option value="cc">cc — Claude Code on this box</option>
+        <option value="agy">agy — Antigravity CLI on its host</option>
+      </select>
+    </div>
+    <div id="newsess-project-row">
+      <label class="row" for="newsess-project">Project</label>
+      <select id="newsess-project"><option value="">— choose a project —</option></select>
+    </div>
+    <label class="row" for="newsess-name">Name (optional)</label>
+    <input type="text" id="newsess-name" placeholder="the project's name" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <label class="chk" id="newsess-shell-row"><input type="checkbox" id="newsess-shell" onchange="syncNewSessionShell()"> Bare shell (no Claude)</label>
+    <div id="newsess-account-row">
+      <label class="row" for="newsess-account">Account</label>
+      <select id="newsess-account"><option value="">— choose an account —</option></select>
+      <div class="hint" id="newsess-account-note"></div>
+    </div>
+    <div class="hint" id="newsess-hint-cc">Launches <code>claude --dangerously-skip-permissions</code> with <code>CLAUDE_CODE_DISABLE_SANDBOX=1</code> on the account you choose, in the project's directory. Kept across reboots until <code>clanker close</code>.</div>
+    <div class="hint" id="newsess-hint-agy" style="display:none">Launches <code>agy --dangerously-skip-permissions</code> (tool permission and artifact review: always proceed) on the project's host, in its directory there. No account: agy runs on the host's own login. Ends with <code>clanker close</code>.</div>
+    <div class="newsess-actions">
+      <button type="button" class="cancel" onclick="closeNewSession()">Cancel</button>
+      <button type="button" class="go" id="newsess-go" onclick="createNewSession()">Create &amp; Open</button>
+    </div>
+  </div>
+</div>
+
+<!-- Account switch modal (lib/session_switch.py via /api/session/switch) -->
+<div class="newsess-overlay" id="acct-overlay" role="dialog" aria-label="Switch Account">
+  <div class="newsess-box">
+    <h3>Switch account</h3>
+    <div class="hint" id="acct-current"></div>
+    <div class="acct-list" id="acct-list"></div>
+    <div class="acct-result" id="acct-result"></div>
+    <div class="newsess-actions">
+      <button type="button" class="cancel" onclick="closeAccountSwitch()">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Tiled View Overlay -->
+<div class="tile-picker" id="tile-picker" role="dialog" aria-label="Select Tiled Sessions">
+  <div class="picker-panel">
+    <h3>Select Sessions</h3>
+    <div id="picker-list"></div>
+    <div class="picker-actions">
+      <button type="button" class="btn-secondary" onclick="closeTilePicker()">Cancel</button>
+      <button type="button" class="btn-primary" onclick="launchTiledView()">Open</button>
+    </div>
+  </div>
+</div>
+
+<div class="tiled-overlay" id="tiled-overlay" role="dialog" aria-label="Tiled View">
+  <div class="tiled-bar">
+    <h3>Tiled</h3>
+    <div class="layout-group">
+      <button type="button" class="layout-btn" data-layout="grid" onclick="setLayout('grid')">Grid</button>
+      <button type="button" class="layout-btn" data-layout="master" onclick="setLayout('master')">Master</button>
+      <button type="button" class="layout-btn" data-layout="columns" onclick="setLayout('columns')">Cols</button>
+      <button type="button" class="layout-btn" data-layout="rows" onclick="setLayout('rows')">Rows</button>
+      <button type="button" class="layout-btn" data-layout="focus" onclick="setLayout('focus')">Focus</button>
+    </div>
+    <div class="tiled-bar-actions">
+      <button type="button" onclick="connectAllTiles()">Connect All</button>
+      <button type="button" onclick="disconnectAllTiles()">Disconnect All</button>
+      <button type="button" class="close-btn" onclick="closeTiledView()" aria-label="Close Tiled View">&times;</button>
+    </div>
+  </div>
+  <div class="tiled-grid" id="tiled-grid"></div>
+</div>
+
+<div class="orch-overlay" id="orch-overlay" role="dialog" aria-label="Orchestration">
+  <div class="orch-bar">
+    <h3>Orchestration</h3>
+    <button type="button" class="orch-close" onclick="closeOrch()" aria-label="Close Orchestration">&times;</button>
+  </div>
+  <div class="orch-body">
+    <div class="orch-section">
+      <h4>Controls — off by default</h4>
+      <div class="orch-toggles" id="orch-toggles"></div>
+      <div class="orch-hint" id="orch-hint"></div>
+    </div>
+    <div class="orch-section">
+      <h4>Spawn a session</h4>
+      <div class="orch-form">
+        <input type="text" id="orch-task" placeholder="Task for the agent…" style="flex:1 1 280px">
+        <input type="text" id="orch-project" placeholder="project" style="flex:0 0 130px">
+        <label class="orch-chk"><input type="checkbox" id="orch-headless"> headless</label>
+        <button type="button" onclick="orchSpawn()">Spawn</button>
+      </div>
+    </div>
+    <div class="orch-section"><h4>Fleet</h4><div id="orch-fleet"></div></div>
+    <div class="orch-section"><h4>Backlog</h4><div id="orch-backlog"></div></div>
+  </div>
+</div>

@@ -1,14 +1,21 @@
 """Generate dashboard data from clanker's data stores."""
 
-import json
 import os
-import glob
-from collections import defaultdict, Counter
-from datetime import datetime, timedelta
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 
 from pricing import row_cost, row_tokens
 
-DATA_DIR = os.environ.get("CLANKER_DATA", "/data/clanker")
+_INIT_DATA_DIR = os.environ.get("CLANKER_DATA", "/data/clanker")
+DATA_DIR = _INIT_DATA_DIR
+
+
+def _data_dir():
+    """Resolve CLANKER_DATA dynamically at call time (Law 9), honoring explicit
+    monkeypatches to DATA_DIR."""
+    if DATA_DIR != _INIT_DATA_DIR:
+        return DATA_DIR
+    return os.environ.get("CLANKER_DATA", "/data/clanker")
 
 
 def _session_cost(s):
@@ -24,6 +31,34 @@ def _session_tokens(s):
     return row_tokens(s)
 
 
+def _new_rollup_proj():
+    return {
+        "sessions": 0,
+        "time": 0,
+        "errors": 0,
+        "cost": 0.0,
+        "tokens": 0,
+        "tools": Counter(),
+        "by_hour": defaultdict(int),
+        "token_types": Counter(),
+    }
+
+
+def _new_rollup_day():
+    return {
+        "sessions": 0,
+        "time": 0,
+        "errors": 0,
+        "cost": 0.0,
+        "tokens": 0,
+        "token_types": Counter(),
+        "tools": Counter(),
+        "by_hour": defaultdict(int),
+        "versions": Counter(),
+        "projects": defaultdict(_new_rollup_proj),
+    }
+
+
 def generate_dashboard_data():
     """Generate all data needed for the dashboard as a single JSON object."""
     from analyze import load_sessions, MAX_DURATION_S
@@ -34,23 +69,24 @@ def generate_dashboard_data():
 
     reg = Registry()
     sessions = load_sessions(last_days=90)
+
     # Re-attribute each session to its canonical project from the stored cwd, using
     # the same git-aware resolver the hook uses. This is what makes a session run
     # outside ~/projects (e.g. ~/yon) show as its own project instead of 'global',
     # and collapses worktree dirs into their parent repo — retroactively, from data
     # already on disk. resolve_project is memoized (~100 distinct cwds).
     try:
-        from projects import resolve_project
-        for s in sessions:
-            cwd = s.get("cwd")
-            if cwd:
-                s["project"] = resolve_project(cwd)
+        from projects import resolve_project as _resolve_project
     except Exception:
-        pass
+        _resolve_project = None
+
     proposals = _read_ledger()
+    now = datetime.now(timezone.utc)
+    week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%dT")
+    two_weeks_ago = (now - timedelta(days=14)).strftime("%Y-%m-%dT")
 
     data = {
-        "generated_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "summary": {},
         "projects": [],
         "sessions_timeline": [],
@@ -66,40 +102,159 @@ def generate_dashboard_data():
         "per_project_timeline": {},
         "per_project_tools": {},
         "per_project_temporal": {},
+        "daily_rollups": [],
     }
 
-    # Summary + prior period for deltas
-    now = datetime.utcnow()
-    week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%dT")
-    two_weeks_ago = (now - timedelta(days=14)).strftime("%Y-%m-%dT")
+    # Single-pass aggregation across all sessions.
+    total_duration = 0
+    total_errors = 0
+    total_tools = 0
+    total_cost = 0.0
+    total_tokens = 0
 
-    current_week = [s for s in sessions if s.get("timestamp", "") >= week_ago]
-    prior_week = [s for s in sessions if two_weeks_ago <= s.get("timestamp", "") < week_ago]
+    cur = {"sessions": 0, "time": 0, "errors": 0, "cost": 0.0, "tokens": 0}
+    prev = {"sessions": 0, "time": 0, "errors": 0, "cost": 0.0, "tokens": 0}
 
-    def _period_stats(sess):
-        return {
-            "sessions": len(sess),
-            "hours": round(sum(min(s.get("duration_s", 0), MAX_DURATION_S) for s in sess) / 3600, 1),
-            "errors": sum(s.get("errors", 0) for s in sess),
-            "cost": round(sum(_session_cost(s) for s in sess), 2),
-            "tokens_m": round(sum(sum(_session_tokens(s).values()) for s in sess) / 1e6, 1),
-        }
+    by_project = defaultdict(lambda: {
+        "sessions": 0, "errors": 0, "time": 0, "tools": 0, "cost": 0.0, "tokens": 0,
+    })
+    per_project_daily = defaultdict(lambda: defaultdict(lambda: {
+        "sessions": 0, "errors": 0, "hours": 0.0,
+    }))
+    per_project_tools = defaultdict(Counter)
+    per_project_temporal = defaultdict(lambda: defaultdict(int))
 
-    cur = _period_stats(current_week)
-    prev = _period_stats(prior_week)
+    daily = defaultdict(_new_rollup_day)
+    tools_global = Counter()
+    token_types_global = Counter()
+    by_hour_global = {}
+    by_dow_global = {}
+    versions_global = Counter()
+    recent_rows = []
+    dow_names = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
-    total_duration = sum(min(s.get("duration_s", 0), MAX_DURATION_S) for s in sessions)
-    total_errors = sum(s.get("errors", 0) for s in sessions)
-    total_tools = sum(sum(s.get("tool_uses", {}).values()) for s in sessions)
-    total_cost = sum(_session_cost(s) for s in sessions)
-    total_tokens = sum(
-        sum(_session_tokens(s).values()) for s in sessions
-    )
+    for s in sessions:
+        p = s.get("project", "global")
+        cwd = s.get("cwd")
+        if cwd and _resolve_project is not None:
+            try:
+                p = _resolve_project(cwd)
+            except Exception:
+                pass
+
+        ts = s.get("timestamp") or ""
+        date = ts[:10]
+        dur = min(s.get("duration_s") or 0, MAX_DURATION_S)
+        errs = s.get("errors") or 0
+        tool_uses = s.get("tool_uses") or {}
+        s_cost = _session_cost(s)
+        s_toks = _session_tokens(s)
+
+        # Sum tokens once per session and update global token_types.
+        s_tok_total = 0
+        for tok_type, count in s_toks.items():
+            s_tok_total += count
+            token_types_global[tok_type] += count
+
+        # Sum tools once per session and update global + per-project Counters.
+        tool_cnt = 0
+        p_tools = per_project_tools[p]
+        for tool, count in tool_uses.items():
+            tool_cnt += count
+            tools_global[tool] += count
+            p_tools[tool] += count
+
+        total_duration += dur
+        total_errors += errs
+        total_tools += tool_cnt
+        total_cost += s_cost
+        total_tokens += s_tok_total
+
+        if ts >= week_ago:
+            cur["sessions"] += 1
+            cur["time"] += dur
+            cur["errors"] += errs
+            cur["cost"] += s_cost
+            cur["tokens"] += s_tok_total
+        elif ts >= two_weeks_ago:
+            prev["sessions"] += 1
+            prev["time"] += dur
+            prev["errors"] += errs
+            prev["cost"] += s_cost
+            prev["tokens"] += s_tok_total
+
+        bp = by_project[p]
+        bp["sessions"] += 1
+        bp["errors"] += errs
+        bp["time"] += dur
+        bp["tools"] += tool_cnt
+        bp["cost"] += s_cost
+        bp["tokens"] += s_tok_total
+
+        ver = s.get("claude_version") or s.get("agent_version") or "unknown"
+        versions_global[ver] += 1
+
+        hour_str = None
+        if len(ts) >= 13:
+            try:
+                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                hour_str = str(dt.hour)
+                dow = dow_names[dt.weekday()]
+                by_hour_global[hour_str] = by_hour_global.get(hour_str, 0) + 1
+                by_dow_global[dow] = by_dow_global.get(dow, 0) + 1
+                per_project_temporal[p][hour_str] += 1
+            except Exception:
+                pass
+
+        if date:
+            dur_h = dur / 3600
+            ppd = per_project_daily[p][date]
+            ppd["sessions"] += 1
+            ppd["errors"] += errs
+            ppd["hours"] += dur_h
+
+            dd = daily[date]
+            dd["sessions"] += 1
+            dd["time"] += dur
+            dd["errors"] += errs
+            dd["cost"] += s_cost
+            dd["tokens"] += s_tok_total
+            dd["versions"][ver] += 1
+
+            dp = dd["projects"][p]
+            dp["sessions"] += 1
+            dp["time"] += dur
+            dp["errors"] += errs
+            dp["cost"] += s_cost
+            dp["tokens"] += s_tok_total
+
+            dd_toks = dd["token_types"]
+            dp_toks = dp["token_types"]
+            for tok_type, count in s_toks.items():
+                dd_toks[tok_type] += count
+                dp_toks[tok_type] += count
+
+            dd_tools = dd["tools"]
+            dp_tools = dp["tools"]
+            for tool, count in tool_uses.items():
+                dd_tools[tool] += count
+                dp_tools[tool] += count
+
+            if hour_str is not None:
+                dd["by_hour"][hour_str] += 1
+                dp["by_hour"][hour_str] += 1
+
+        recent_rows.append((ts, p, dur, errs, tool_cnt, s.get("outcome", "unknown")))
 
     def _delta(cur_val, prev_val):
         if prev_val == 0:
             return None
         return round((cur_val - prev_val) / prev_val * 100, 1)
+
+    cur_hours = round(cur["time"] / 3600, 1)
+    prev_hours = round(prev["time"] / 3600, 1)
+    cur_cost = round(cur["cost"], 2)
+    prev_cost = round(prev["cost"], 2)
 
     data["summary"] = {
         "total_sessions": len(sessions),
@@ -109,53 +264,19 @@ def generate_dashboard_data():
         "total_cost": round(total_cost, 2),
         "total_tokens_m": round(total_tokens / 1e6, 1),
         "projects": len(reg.projects),
-        "pending_proposals": sum(1 for p in proposals.values() if p.get("status") == "pending"),
+        "pending_proposals": sum(1 for pr in proposals.values() if pr.get("status") == "pending"),
         "deltas": {
             "sessions": _delta(cur["sessions"], prev["sessions"]),
-            "hours": _delta(cur["hours"], prev["hours"]),
+            "hours": _delta(cur_hours, prev_hours),
             "errors": _delta(cur["errors"], prev["errors"]),
-            "cost": _delta(cur["cost"], prev["cost"]),
+            "cost": _delta(cur_cost, prev_cost),
         },
     }
-
-    # Per-project breakdown
-    by_project = defaultdict(lambda: {"sessions": 0, "errors": 0, "time": 0, "tools": 0})
-    per_project_daily = defaultdict(lambda: defaultdict(lambda: {"sessions": 0, "errors": 0, "hours": 0}))
-    per_project_tools = defaultdict(Counter)
-    per_project_temporal = defaultdict(lambda: defaultdict(int))
-
-    for s in sessions:
-        p = s.get("project", "global")
-        by_project[p]["sessions"] += 1
-        by_project[p]["errors"] += s.get("errors", 0)
-        by_project[p]["time"] += min(s.get("duration_s", 0), MAX_DURATION_S)
-        by_project[p]["tools"] += sum(s.get("tool_uses", {}).values())
-
-        # Per-project tools
-        for tool, count in s.get("tool_uses", {}).items():
-            per_project_tools[p][tool] += count
-
-        # Per-project daily timeline
-        date = s.get("timestamp", "")[:10]
-        if date:
-            per_project_daily[p][date]["sessions"] += 1
-            per_project_daily[p][date]["errors"] += s.get("errors", 0)
-            per_project_daily[p][date]["hours"] += min(s.get("duration_s", 0), MAX_DURATION_S) / 3600
-
-        # Per-project temporal
-        ts = s.get("timestamp", "")
-        if len(ts) >= 13:
-            try:
-                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                per_project_temporal[p][str(dt.hour)] += 1
-            except Exception:
-                pass
 
     for proj, d in sorted(by_project.items(), key=lambda x: -x[1]["errors"]):
         arch = reg.get_archetype(proj)
         err_rate = d["errors"] / d["sessions"] if d["sessions"] > 0 else 0
         avg_h = d["time"] / d["sessions"] / 3600 if d["sessions"] > 0 else 0
-        cost = d["errors"] * avg_h
         data["projects"].append({
             "name": proj,
             "archetype": arch,
@@ -165,38 +286,60 @@ def generate_dashboard_data():
             "hours": round(d["time"] / 3600, 1),
             "avg_hours": round(avg_h, 1),
             "tools": d["tools"],
-            "cost": round(cost, 1),
+            "cost": round(d["cost"], 2),
+            "tokens_m": round(d["tokens"] / 1e6, 1),
         })
 
-    # Sessions timeline (all available, up to 90 days)
-    daily = defaultdict(lambda: {"sessions": 0, "errors": 0, "hours": 0})
-    for s in sessions:
-        date = s.get("timestamp", "")[:10]
-        if date:
-            daily[date]["sessions"] += 1
-            daily[date]["errors"] += s.get("errors", 0)
-            daily[date]["hours"] += min(s.get("duration_s", 0), MAX_DURATION_S) / 3600
-
-    for date in sorted(daily.keys()):
+    # Sessions timeline & honest daily rollups (sorted ascending, rollups capped at 90 days)
+    sorted_dates = sorted(daily.keys())
+    for date in sorted_dates:
         d = daily[date]
         data["sessions_timeline"].append({
             "date": date,
             "sessions": d["sessions"],
             "errors": d["errors"],
-            "hours": round(d["hours"], 1),
+            "hours": round(d["time"] / 3600, 1),
+        })
+
+    for date in sorted_dates[-90:]:
+        d = daily[date]
+        proj_rollups = {}
+        for proj, dp in d["projects"].items():
+            proj_rollups[proj] = {
+                "sessions": dp["sessions"],
+                "hours": round(dp["time"] / 3600, 2),
+                "errors": dp["errors"],
+                "cost": round(dp["cost"], 2),
+                "tokens_m": round(dp["tokens"] / 1e6, 2),
+                "tools": dict(dp["tools"].most_common(12)),
+                "by_hour": dict(dp["by_hour"]),
+                "token_types": dict(dp["token_types"]),
+            }
+        data["daily_rollups"].append({
+            "date": date,
+            "sessions": d["sessions"],
+            "hours": round(d["time"] / 3600, 2),
+            "errors": d["errors"],
+            "cost": round(d["cost"], 2),
+            "tokens_m": round(d["tokens"] / 1e6, 2),
+            "token_types": dict(d["token_types"]),
+            "tools": dict(d["tools"].most_common(20)),
+            "by_hour": dict(d["by_hour"]),
+            "versions": dict(d["versions"]),
+            "projects": proj_rollups,
         })
 
     # Per-project timeline
     for proj, dates in per_project_daily.items():
-        data["per_project_timeline"][proj] = []
-        for date in sorted(dates.keys()):
-            d = dates[date]
-            data["per_project_timeline"][proj].append({
+        data["per_project_timeline"][proj] = [
+            {
                 "date": date,
-                "sessions": d["sessions"],
-                "errors": d["errors"],
-                "hours": round(d["hours"], 1),
-            })
+                "sessions": dates[date]["sessions"],
+                "errors": dates[date]["errors"],
+                "hours": round(dates[date]["hours"], 1),
+            }
+            for date in sorted(dates.keys())
+        ]
 
     # Per-project tools
     for proj, tools in per_project_tools.items():
@@ -206,62 +349,34 @@ def generate_dashboard_data():
     for proj, hours in per_project_temporal.items():
         data["per_project_temporal"][proj] = dict(hours)
 
-    # Tool breakdown (global)
-    tools = Counter()
-    for s in sessions:
-        for tool, count in s.get("tool_uses", {}).items():
-            tools[tool] += count
-    data["tool_breakdown"] = dict(tools.most_common(15))
-
-    # Token type breakdown
-    token_types = Counter()
-    for s in sessions:
-        for tok_type, count in _session_tokens(s).items():
-            token_types[tok_type] += count
-    data["token_types"] = dict(token_types)
-
-    # Temporal patterns
-    dow_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    for s in sessions:
-        ts = s.get("timestamp", "")
-        if len(ts) >= 13:
-            try:
-                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                h = str(dt.hour)
-                data["temporal"]["by_hour"][h] = data["temporal"]["by_hour"].get(h, 0) + 1
-                dow = dow_names[dt.weekday()]
-                data["temporal"]["by_dow"][dow] = data["temporal"]["by_dow"].get(dow, 0) + 1
-            except Exception:
-                pass
-
-    # Model versions
-    versions = Counter()
-    for s in sessions:
-        v = s.get("claude_version") or s.get("agent_version") or "unknown"
-        versions[v] += 1
-    data["model_versions"] = dict(versions.most_common(5))
+    # Global breakdowns
+    data["tool_breakdown"] = dict(tools_global.most_common(15))
+    data["token_types"] = dict(token_types_global)
+    data["temporal"]["by_hour"] = by_hour_global
+    data["temporal"]["by_dow"] = by_dow_global
+    data["model_versions"] = dict(versions_global.most_common(5))
 
     # Proposals
-    for pid, p in sorted(proposals.items(), key=lambda x: x[1].get("timestamp", ""), reverse=True):
+    for pid, pr in sorted(proposals.items(), key=lambda x: x[1].get("timestamp", ""), reverse=True):
         data["proposals"].append({
             "id": pid,
-            "project": p.get("project"),
-            "type": p.get("type"),
-            "description": p.get("description", "")[:120],
-            "status": p.get("status"),
-            "timestamp": p.get("timestamp", "")[:10],
+            "project": pr.get("project"),
+            "type": pr.get("type"),
+            "description": pr.get("description", "")[:120],
+            "status": pr.get("status"),
+            "timestamp": pr.get("timestamp", "")[:10],
         })
 
-    # Recent sessions (last 10)
-    recent = sorted(sessions, key=lambda s: s.get("timestamp", ""), reverse=True)[:10]
-    for s in recent:
+    # Recent sessions (last 30 so frontend can filter by range/project and show top 10)
+    recent_rows.sort(key=lambda r: r[0], reverse=True)
+    for ts, proj, dur, errs, tool_cnt, outcome in recent_rows[:30]:
         data["recent_sessions"].append({
-            "date": s.get("timestamp", "")[:16],
-            "project": s.get("project"),
-            "duration_m": min(s.get("duration_s", 0), MAX_DURATION_S) // 60,
-            "errors": s.get("errors", 0),
-            "tools": sum(s.get("tool_uses", {}).values()),
-            "outcome": s.get("outcome", "unknown"),
+            "date": ts[:16],
+            "project": proj,
+            "duration_m": dur // 60,
+            "errors": errs,
+            "tools": tool_cnt,
+            "outcome": outcome,
         })
 
     return data

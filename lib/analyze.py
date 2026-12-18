@@ -4,28 +4,112 @@ import json
 import os
 import glob
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-DATA_DIR = os.environ.get("CLANKER_DATA", "/data/clanker")
-SESSIONS_DIR = os.path.join(DATA_DIR, "raw/sessions")
+_INIT_DATA_DIR = os.environ.get("CLANKER_DATA", "/data/clanker")
+_INIT_SESSIONS_DIR = os.path.join(_INIT_DATA_DIR, "raw/sessions")
+DATA_DIR = _INIT_DATA_DIR
+SESSIONS_DIR = _INIT_SESSIONS_DIR
 
-# S1: memoize parsed session records. Keyed on (newest sessions-dir mtime, file
-# count, last_days, dedup, cutoff-date) and invalidated automatically when a
-# session file is appended-to or added (the mtime/count fingerprint changes) or
-# the day rolls over — so the dashboard refresher stops re-reading + re-parsing
-# 90 days of JSONL on every warm cycle.
+
+def _data_dir():
+    """Resolve CLANKER_DATA dynamically at call time (Law 9), honoring explicit
+    monkeypatches to DATA_DIR."""
+    if DATA_DIR != _INIT_DATA_DIR:
+        return DATA_DIR
+    return os.environ.get("CLANKER_DATA", "/data/clanker")
+
+
+def _sessions_dir():
+    """Resolve raw/sessions dynamically at call time (Law 9), honoring explicit
+    monkeypatches to SESSIONS_DIR or DATA_DIR."""
+    if SESSIONS_DIR != _INIT_SESSIONS_DIR:
+        return SESSIONS_DIR
+    if DATA_DIR != _INIT_DATA_DIR:
+        return os.path.join(DATA_DIR, "raw/sessions")
+    return os.path.join(os.environ.get("CLANKER_DATA", "/data/clanker"), "raw/sessions")
+
+
+# S1: memoize parsed session records. Keyed on (sessions_dir, newest mtime_ns,
+# total size, file count, last_days, dedup, cutoff-date) and invalidated
+# automatically when a session file is appended-to, added, or the dir/day changes.
 _sessions_memo = {}
 
+# Per-file parsed-record cache: {filepath: ((size, mtime_ns), parsed_records_list)}.
+# When a single session ends and appends to today's JSONL file, only that 1 file
+# is re-parsed instead of re-reading all ~90 daily files.
+_FILE_CACHE_MAX = 256
+_file_cache = {}
 
-def _sessions_signature():
-    """Cheap stat-only fingerprint of SESSIONS_DIR: (newest mtime, file count).
-    Changes whenever a session file is appended-to or a new one appears."""
+
+def _scan_session_files(sdir):
+    """Single scandir pass returning sorted [(path, basename, stat_result)] for *.jsonl."""
+    entries = []
     try:
-        files = glob.glob(os.path.join(SESSIONS_DIR, "*.jsonl"))
-        newest = max((os.path.getmtime(f) for f in files), default=0.0)
-        return (newest, len(files))
+        with os.scandir(sdir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".jsonl"):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append((entry.path, name[:-6], st))
     except OSError:
-        return (0.0, 0)
+        return []
+    entries.sort(key=lambda x: x[0])
+    return entries
+
+
+def _sessions_signature(sdir=None):
+    """Cheap stat-only fingerprint of sessions dir: (newest mtime_ns, total_size, file count).
+    Changes whenever a session file is appended-to, modified, or a new one appears."""
+    files = _scan_session_files(_sessions_dir() if sdir is None else sdir)
+    newest_ns = max((st.st_mtime_ns for _, _, st in files), default=0)
+    total_size = sum(st.st_size for _, _, st in files)
+    return (newest_ns, total_size, len(files))
+
+
+def _load_file_records(path, st=None):
+    """Parse one JSONL session file with per-file (size, mtime_ns) caching."""
+    try:
+        if st is None:
+            st = os.stat(path)
+        fp = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        _file_cache.pop(path, None)
+        return []
+    cached = _file_cache.get(path)
+    if cached is not None and cached[0] == fp:
+        return cached[1]
+    recs = []
+    try:
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    s = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(s, dict):
+                    continue
+                s["project"] = normalize_project(s.get("project", "global"))
+                if s["project"] in TEST_PROJECTS:
+                    continue
+                s["kind"] = session_kind(s)
+                recs.append(s)
+    except OSError:
+        return []
+    _file_cache.pop(path, None)
+    _file_cache[path] = (fp, recs)
+    if len(_file_cache) > _FILE_CACHE_MAX:
+        drop = len(_file_cache) - _FILE_CACHE_MAX
+        for k in list(_file_cache)[:drop]:
+            del _file_cache[k]
+    return recs
 
 
 def _prune_sessions_memo():
@@ -127,44 +211,29 @@ def load_sessions(last_days=7, dedup=True, kind=None):
 
 
 def _load_sessions(last_days, dedup):
-    from datetime import timezone
     cutoff = datetime.now(timezone.utc) - timedelta(days=last_days)
     cutoff_str = cutoff.strftime("%Y-%m-%d")
-    sig = _sessions_signature()
-    key = (sig[0], sig[1], last_days, dedup, cutoff_str)
+    sdir = _sessions_dir()
+    files = _scan_session_files(sdir)
+    newest_ns = max((st.st_mtime_ns for _, _, st in files), default=0)
+    total_size = sum(st.st_size for _, _, st in files)
+    key = (sdir, newest_ns, total_size, len(files), last_days, dedup, cutoff_str)
     cached = _sessions_memo.get(key)
     if cached is not None:
-        return list(cached)   # shallow copy so a caller's in-place sort can't corrupt the memo
+        # Shallow-copy each dict so callers mutating top-level fields (e.g. project)
+        # can never corrupt _sessions_memo or _file_cache.
+        return [dict(s) for s in cached]
 
     records = []
-    for f in sorted(glob.glob(os.path.join(SESSIONS_DIR, "*.jsonl"))):
-        basename = os.path.basename(f).replace(".jsonl", "")
+    for path, basename, st in files:
         if basename < cutoff_str:
             continue
-        try:
-            with open(f) as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        s = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(s, dict):
-                        continue
-                    s["project"] = normalize_project(s.get("project", "global"))
-                    if s["project"] in TEST_PROJECTS:
-                        continue
-                    s["kind"] = session_kind(s)
-                    records.append(s)
-        except OSError:
-            pass
+        records.extend(_load_file_records(path, st))
 
     if not dedup:
         _sessions_memo[key] = records
         _prune_sessions_memo()
-        return list(records)
+        return [dict(s) for s in records]
 
     # Dedup by session_id, last-write-wins. Files are date-sorted and lines are
     # appended chronologically, so the final occurrence of an id is its latest
@@ -181,7 +250,7 @@ def _load_sessions(last_days, dedup):
     result = list(by_id.values()) + anon
     _sessions_memo[key] = result
     _prune_sessions_memo()
-    return list(result)
+    return [dict(s) for s in result]
 
 
 def run_analysis(mode, by="project", last_days=7, json_output=False, rewrites=False):

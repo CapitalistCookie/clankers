@@ -417,3 +417,440 @@ def test_done_and_asks_you_on_the_cards_and_the_badge():
     check('the badge counts what needs you', el('notif-badge').textContent === '1 needs you');
     """)
     assert out["total"] == 4      # (the preview text goes through escapeHtml, which this fake DOM blanks)
+
+
+# ─── Full-suite harness loading utils + livewatch + reader + sysmon + tiled + orch + live ───
+def _run_full_js(body, extra_sandbox=""):
+    files = [
+        os.path.abspath(os.path.join(_WEB, name))
+        for name in ("utils.js", "livewatch.js", "reader.js", "sysmon.js", "tiled.js", "orch.js", "live.js")
+    ]
+    src = r"""
+const fs = require('fs');
+const vm = require('vm');
+
+function makeEl(id, tag) {
+  let _id = id || '';
+  const el = {
+    get id() { return _id; },
+    set id(v) { _id = v || ''; if (_id) els[_id] = el; },
+    value: '', textContent: '', innerHTML: '', tagName: (tag || 'DIV').toUpperCase(),
+    scrollTop: 0, scrollHeight: 0, clientHeight: 400, clientWidth: 1200, offsetTop: 0,
+    hidden: false, disabled: false, checked: false,
+    style: { cssText: '' }, dataset: {}, children: [], childNodes: [], parentNode: null,
+    _handlers: {},
+    classList: {
+      _s: new Set(),
+      add(...c) { c.forEach(x => this._s.add(x)); },
+      remove(...c) { c.forEach(x => this._s.delete(x)); },
+      toggle(c, on) { if (on === undefined) on = !this._s.has(c);
+                      on ? this._s.add(c) : this._s.delete(c); return on; },
+      contains(c) { return this._s.has(c); },
+    },
+    addEventListener(ev, fn) { (this._handlers[ev] = this._handlers[ev] || []).push(fn); },
+    removeEventListener() {},
+    dispatch(ev, arg) { (this._handlers[ev] || []).forEach(f => f(arg || {})); },
+    appendChild(c) {
+      if (c.parentNode && c.parentNode.children) {
+        c.parentNode.children = c.parentNode.children.filter(x => x !== c);
+      }
+      c.parentNode = this;
+      this.children.push(c);
+      this.childNodes.push(c);
+      return c;
+    },
+    insertBefore(c, ref) {
+      c.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) { this.children.splice(idx, 0, c); this.childNodes.splice(idx, 0, c); }
+      else { this.children.unshift(c); this.childNodes.unshift(c); }
+      return c;
+    },
+    removeChild(c) {
+      this.children = this.children.filter(x => x !== c);
+      this.childNodes = this.childNodes.filter(x => x !== c);
+      c.parentNode = null;
+    },
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+    get firstChild() { return this.children[0] || null; },
+    get firstElementChild() { return this.children[0] || null; },
+    get lastElementChild() { return this.children[this.children.length - 1] || null; },
+    get className() { return [...this.classList._s].join(' '); },
+    set className(v) { this.classList._s = new Set(String(v || '').split(/\s+/).filter(Boolean)); },
+    focus() {}, blur() {}, click() { this.dispatch('click', { preventDefault() {} }); },
+    setAttribute(k, v) { this['_' + k] = v; }, getAttribute(k) { return this['_' + k] || null; },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const match = (n) => {
+        if (sel.startsWith('.')) return n.classList && n.classList.contains(sel.slice(1));
+        return false;
+      };
+      const walk = (n) => {
+        for (const ch of (n.children || [])) {
+          if (match(ch)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    },
+    getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 100 }; },
+    scrollIntoView() {}, closest(sel) { return sel === '.xterm' && this._inXterm ? this : null; },
+  };
+  return el;
+}
+
+const els = {};
+const store = {};
+const sent = [];
+const docHandlers = {};
+let notifPermCalls = 0;
+
+class FakeSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.bufferedAmount = 0;
+    this.onopen = this.onmessage = this.onclose = this.onerror = null;
+    FakeSocket.last = this;
+    FakeSocket.all.push(this);
+  }
+  send(s) {
+    if (this.readyState !== 1) throw new Error('InvalidStateError');
+    sent.push(JSON.parse(s));
+  }
+  close() { this.readyState = 3; }
+  addEventListener() {}
+  deliver(obj) { if (this.onmessage) this.onmessage({ data: typeof obj === 'string' ? obj : JSON.stringify(obj) }); }
+}
+FakeSocket.all = [];
+FakeSocket.CONNECTING = 0; FakeSocket.OPEN = 1;
+FakeSocket.CLOSING = 2; FakeSocket.CLOSED = 3;
+
+function FakeNotification() {}
+FakeNotification.permission = 'default';
+FakeNotification.requestPermission = () => { notifPermCalls++; return Promise.resolve('granted'); };
+
+const sandbox = {
+  console, setTimeout, clearTimeout, setInterval, clearInterval,
+  JSON, Math, Date, Set, Map, Promise, Object, Array, String, Number,
+  RegExp, Error, parseInt, parseFloat, isNaN, encodeURIComponent,
+  decodeURIComponent, WebSocket: FakeSocket, Notification: FakeNotification,
+  requestAnimationFrame: (fn) => { setTimeout(fn, 0); return 1; },
+  cancelAnimationFrame: () => {},
+  ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+  fetch: () => new Promise(() => {}),
+  localStorage: {
+    getItem: (k) => (k in store ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  },
+  navigator: { vibrate: () => {}, userAgent: 'node', maxTouchPoints: 0 },
+  location: { protocol: 'https:', host: 'example.invalid', href: 'https://example.invalid/' },
+  matchMedia: (q) => ({ matches: q.includes('max-width'), addEventListener() {}, addListener() {} }),
+  document: {
+    hidden: false,
+    activeElement: null,
+    body: makeEl('body', 'BODY'),
+    head: makeEl('head', 'HEAD'),
+    documentElement: makeEl('html', 'HTML'),
+    getElementById: (id) => (els[id] = els[id] || makeEl(id)),
+    createElement: (t) => makeEl('', t),
+    createTextNode: (t) => ({ nodeType: 3, nodeValue: String(t) }),
+    createDocumentFragment: () => makeEl('', 'FRAG'),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { (docHandlers[ev] = docHandlers[ev] || []).push(fn); },
+    removeEventListener: () => {},
+  },
+  visualViewport: { offsetTop: 0, offsetLeft: 0, width: 390, height: 844, addEventListener() {} },
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  scrollTo: () => {}, getComputedStyle: () => ({}),
+  innerWidth: 390, innerHeight: 844, devicePixelRatio: 2,
+};
+sandbox.window = sandbox;
+sandbox.self = sandbox;
+sandbox.globalThis = sandbox;
+""" + extra_sandbox + "\n" + """
+vm.createContext(sandbox);
+const files = """ + json.dumps(files) + r""";
+for (const fp of files) {
+  vm.runInContext(fs.readFileSync(fp, 'utf8'), sandbox, { filename: fp });
+}
+vm.runInContext(`
+  globalThis.__s = {
+    getLiveMode: () => liveMode,
+    getLiveName: () => liveName,
+    setLiveMode: (m, n) => { liveMode = m; liveName = n || 'sess'; },
+    setLiveTerm: (t) => { liveTerm = t; },
+    connectPty, connectView, openTerminal, closeTerminal, composeSend, wsScrollKey, viewScroll,
+    setTerminalMode, toggleMobileMode, setLiveFilter, setLiveSearch, setLiveGroup,
+    renderLiveSessions, toggleBrowserNotifications,
+    setLastSessions: (s) => { _lastStatusSessions = s; },
+    ackSupported: () => viewAckSupported,
+  };
+`, sandbox);
+const S = sandbox.__s;
+const el = (id) => sandbox.document.getElementById(id);
+const dispatchKey = (key) => (docHandlers.keydown || []).forEach(fn => fn({ key, preventDefault() {}, stopPropagation() {} }));
+const results = [];
+function check(name, cond) { results.push({ name, ok: !!cond }); }
+""" + body + _REPORT
+
+    with tempfile.NamedTemporaryFile("w", suffix="-fulljs-test.js", delete=False) as f:
+        f.write(src)
+        path = f.name
+    try:
+        r = subprocess.run(["node", path], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, f"node assertions failed: {r.stdout.strip()}\n{r.stderr[:1500]}"
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        assert out["total"] > 0 and not out["failed"]
+        return out
+    finally:
+        os.unlink(path)
+
+
+def test_agy_cards_and_mobile_reader_parity():
+    """agy sessions show host/model/ctx/subagents chips and open in Reader mode on mobile (not forced to PTY!)."""
+    out = _run_full_js("""
+    const sessions = [
+      {
+        session: 'e3n-agy', command: 'agy', agent: 'agy', host: 'ct132', project: 'e3n',
+        model: 'gemini-2.5-pro', ctx: 78, agents: 2, state: 'waiting', substate: 'decision',
+        since_s: 45, preview: 'run_command: pytest', target: 'e3n-agy',
+      },
+      {
+        session: 'clanker-cc', command: 'claude', agent: 'cc', project: 'clanker',
+        state: 'working', substate: '', since_s: 12, preview: 'Editing live.js', target: 'clanker-cc:1.1',
+      },
+    ];
+    S.setLastSessions(sessions);
+    S.renderLiveSessions(sessions);
+    const html = el('live-sessions').innerHTML;
+    check('agy chip rendered', html.includes('agent-agy'));
+    check('host chip rendered', html.includes('@ct132'));
+    check('model chip rendered', html.includes('gemini-2.5-pro'));
+    check('context meter chip rendered', html.includes('ctx 78%') && html.includes('ctx-mini'));
+    check('subagent count badge rendered', html.includes('2 subagents'));
+    check('decision chip rendered', html.includes('decision'));
+
+    // Mobile default is Reader — agy MUST open in Reader mode (NOT forced to PTY!)
+    S.openTerminal('e3n-agy');
+    check('agy opens in Reader mode on mobile', S.getLiveMode() === 'reader');
+    check('reader connected /ws/view for agy', FakeSocket.last.url.includes('/ws/view/e3n-agy'));
+    S.closeTerminal();
+    """)
+    assert out["total"] == 8
+
+
+def test_live_sessions_filter_pills_search_and_grouping():
+    """Live Sessions filter pills (Needs You, agy, cc, Done), search, and Project/Host grouping work accurately."""
+    out = _run_full_js("""
+    const sessions = [
+      { session: 'alpha-agy', command: 'agy', agent: 'agy', host: 'ct132', project: 'e3n', state: 'waiting', substate: 'question', preview: 'Ready?', target: 'alpha-agy' },
+      { session: 'beta-cc', command: 'claude', agent: 'cc', project: 'clanker', state: 'working', substate: '', preview: 'Running tests', target: 'beta-cc:1.1' },
+      { session: 'gamma-cc', command: 'claude', agent: 'cc', project: 'clanker', state: 'done', substate: '', preview: 'Finished', target: 'gamma-cc:1.1' },
+    ];
+    S.setLastSessions(sessions);
+
+    S.setLiveFilter('waiting');
+    let html = el('live-sessions').innerHTML;
+    check('Needs You pill shows only waiting', html.includes('alpha-agy') && !html.includes('beta-cc') && !html.includes('gamma-cc'));
+
+    S.setLiveFilter('agy');
+    html = el('live-sessions').innerHTML;
+    check('agy pill shows only agy', html.includes('alpha-agy') && !html.includes('beta-cc'));
+
+    S.setLiveFilter('cc');
+    html = el('live-sessions').innerHTML;
+    check('cc pill shows only cc', !html.includes('alpha-agy') && html.includes('beta-cc') && html.includes('gamma-cc'));
+
+    S.setLiveFilter('all');
+    S.setLiveSearch('ct132');
+    html = el('live-sessions').innerHTML;
+    check('search filters by host/metadata', html.includes('alpha-agy') && !html.includes('beta-cc'));
+
+    S.setLiveSearch('');
+    S.setLiveGroup('host');
+    html = el('live-sessions').innerHTML;
+    check('host grouping renders host headers', html.includes('@ct132') && html.includes('local') && html.includes('live-group-head'));
+    check('waiting host group sorts before local', html.indexOf('@ct132') < html.indexOf('>local<'));
+    """)
+    assert out["total"] == 6
+
+
+def test_escape_modal_stack_and_reader_search_and_xterm_guard():
+    """Escape closes overlays in strict priority order, closes Reader search without closing terminal,
+    and never closes terminal when xterm holds focus."""
+    out = _run_full_js("""
+    // Open terminal in reader mode + open Reader search + open multiple modals
+    S.openTerminal('sess-a');
+    sandbox.toggleReaderSearch(true);
+    el('sysmon-overlay').classList.add('open');
+    el('newsess-overlay').classList.add('open');
+    el('acct-overlay').classList.add('open');
+    sandbox.ClankerUtils.updateFab();
+    check('overlay-open set on body', sandbox.document.body.classList.contains('overlay-open'));
+
+    dispatchKey('Escape');
+    check('1st Escape closes acct-overlay', !el('acct-overlay').classList.contains('open') && el('newsess-overlay').classList.contains('open'));
+
+    dispatchKey('Escape');
+    check('2nd Escape closes newsess-overlay', !el('newsess-overlay').classList.contains('open') && el('sysmon-overlay').classList.contains('open'));
+
+    dispatchKey('Escape');
+    check('3rd Escape closes sysmon-overlay', !el('sysmon-overlay').classList.contains('open') && el('terminal-overlay').classList.contains('open'));
+
+    dispatchKey('Escape');
+    check('4th Escape closes Reader search WITHOUT closing terminal',
+          !sandbox.isReaderSearchOpen() && el('terminal-overlay').classList.contains('open'));
+
+    // Focus inside xterm -> Escape must NOT close terminal!
+    const xtermInput = sandbox.document.createElement('textarea');
+    xtermInput.classList.add('xterm-helper-textarea');
+    sandbox.document.activeElement = xtermInput;
+    dispatchKey('Escape');
+    check('Escape while xterm focused keeps terminal open', el('terminal-overlay').classList.contains('open'));
+
+    // Blur xterm -> Escape now closes terminal and clears overlay-open
+    sandbox.document.activeElement = null;
+    dispatchKey('Escape');
+    check('Escape after blur closes terminal', !el('terminal-overlay').classList.contains('open'));
+    check('overlay-open cleared after all closed', !sandbox.document.body.classList.contains('overlay-open'));
+    """)
+    assert out["total"] == 8
+
+
+def test_tiled_grid_2x2_focus_strip_no_leak_and_hover_filter():
+    """Grid layout chooses 2x2 for 4 panes, Focus layout never leaks .focus-strip,
+    dead tiles are pruned, and ?1003h hover spam is filtered."""
+    out = _run_full_js("""
+    const d4 = sandbox.computeGridDims(4);
+    check('4 panes choose 2x2 grid (not 3x2)', d4.cols === 2 && d4.rows === 2);
+    const d6 = sandbox.computeGridDims(6);
+    check('6 panes choose 3x2 grid', d6.cols === 3 && d6.rows === 2);
+
+    // Populate tiled-grid with 4 tiles and run applyLayout('focus') 5 times
+    const grid = el('tiled-grid');
+    for (let i = 0; i < 4; i++) {
+      const t = sandbox.document.createElement('div');
+      t.classList.add('tile');
+      t.id = 'tile-s' + i;
+      t.dataset.session = 's' + i;
+      grid.appendChild(t);
+    }
+    for (let k = 0; k < 5; k++) sandbox.applyLayout('focus');
+    const strips = grid.querySelectorAll('.focus-strip');
+    check('repeated focus layout has exactly 1 .focus-strip (no leak)', strips.length === 1);
+    check('all 4 tiles preserved across focus layouts', grid.querySelectorAll('.tile').length === 4);
+
+    // Switch back to grid -> 0 focus strips and 4 tiles
+    sandbox.applyLayout('grid');
+    check('switching back to grid cleans up .focus-strip', grid.querySelectorAll('.focus-strip').length === 0);
+    check('gridTemplateColumns is 2 cols for 4 tiles', grid.style.gridTemplateColumns === 'repeat(2, 1fr)');
+
+    // Hover motion throttle (?1003h button 35)
+    const st = { lastHoverAt: 0 };
+    const first = sandbox.ClankerUtils.filterPtyHover('\\x1b[<35;10;20M', st, 100);
+    const second = sandbox.ClankerUtils.filterPtyHover('\\x1b[<35;11;20M', st, 100);
+    const click = sandbox.ClankerUtils.filterPtyHover('\\x1b[<0;10;20M', st, 100);
+    const wheel = sandbox.ClankerUtils.filterPtyHover('\\x1b[<64;10;20M', st, 100);
+    check('burst hover motion throttled', first === '\\x1b[<35;10;20M' && second === '');
+    check('mouse clicks and wheel pass through untouched', click === '\\x1b[<0;10;20M' && wheel === '\\x1b[<64;10;20M');
+    """)
+    assert out["total"] == 8
+
+
+def test_reader_agy_prompt_and_pty_geometry_and_no_onload_notif_prompt():
+    """Reader matches both ❯ and agy's > prompt; connectPty sends ?cols=&rows= and handles
+    JSON ack/meta frames without writing them into xterm; scroll buttons don't focus xterm;
+    page load never calls Notification.requestPermission()."""
+    out = _run_full_js("""
+    check('no Notification.requestPermission() on page load', notifPermCalls === 0);
+    S.toggleBrowserNotifications();
+    check('explicit user toggle requests permission', notifPermCalls === 1);
+
+    // Reader status strip matches BOTH Claude Code `❯` and agy `>` prompt
+    S.openTerminal('agy-test');
+    sandbox.readerFrame('older line\\n> type a message\\n──────────\\nmodel: gemini · ctx 42%\\n');
+    check('readerFrame extracts status below agy > prompt',
+          el('reader-status').innerHTML.includes('ctx 42%') && !el('reader-status').innerHTML.includes('older line'));
+    sandbox.readerFrame('old claude line\\n❯ hello\\n──────────\\nopus | ctx:55%\\n');
+    check('readerFrame extracts status below claude ❯ prompt',
+          el('reader-status').innerHTML.includes('ctx:55%') && !el('reader-status').innerHTML.includes('old claude line'));
+    S.closeTerminal();
+
+    // connectPty passes ?cols=&rows=, reads meta.ack, drops JSON frames from xterm,
+    // wraps compose in bracketed paste, and wsScrollKey never calls focus()
+    let written = [];
+    let focused = 0;
+    const fakeTerm = {
+      cols: 112, rows: 34,
+      modes: { mouseTrackingMode: 'none' },
+      buffer: { active: { type: 'normal' } },
+      write: (d) => written.push(d),
+      focus: () => { focused++; },
+      dispose: () => {},
+    };
+    S.setLiveMode('pty', 'e3n-agy');
+    S.setLiveTerm(fakeTerm);
+    S.connectPty('e3n-agy');
+    const ws = FakeSocket.last;
+    check('connectPty passes cols & rows in WS query', ws.url.includes('cols=112') && ws.url.includes('rows=34'));
+    ws.deliver({ type: 'meta', ack: true, agent: 'agy' });
+    ws.deliver({ type: 'hb' });
+    check('PTY negotiated ack support from meta frame', S.ackSupported() === true);
+    check('JSON control frames never written to xterm', written.length === 0);
+
+    sent.length = 0;
+    el('compose-input').value = 'line1\\nline2';
+    S.composeSend();
+    check('PTY compose wraps text in bracketed paste',
+          sent.length >= 1 && sent[0].type === 'input' && sent[0].data === '\\x1b[200~line1\\nline2\\x1b[201~');
+
+    const focusBefore = focused;
+    S.wsScrollKey('PPage');
+    S.viewScroll('up');
+    check('scroll keys never call liveTerm.focus()', focused === focusBefore);
+    """)
+    assert out["total"] == 9
+
+
+def test_sysmon_in_place_patching_and_balanced_grid():
+    """Sysmon builds skeleton once and patches DOM in-place (preserving #sm-filter element
+    identity & value across ticks) and balances 5-card GPU grid by spanning Disk wide."""
+    out = _run_full_js("""
+    const snapNoGpu = {
+      host: 'box', model: 'xeon', ncpu: 4, cpu: 25, temp: 50, freq: 3200,
+      load: [0.5, 0.4, 0.3], tasks: '120', uptime: 7200, cores: [10, 20, 30, 40],
+      mem: { total: 1000, used: 400, avail: 600, cached: 100, buffers: 50 },
+      swap: { total: 0, used: 0 },
+      net: [{ iface: 'eth0', rx: 1024, tx: 2048 }],
+      disk_io: [],
+      fs: [{ mount: '/', used: 50, total: 100, pct: 50 }],
+      top: [{ pid: 101, user: 'root', cpu: 12.3, mem: 4.5, rss: 2048, cmd: 'python3' }],
+    };
+    // Wire skeleton nodes properly in fake DOM by pre-populating children on renderSysmon
+    sandbox.renderSysmon(snapNoGpu);
+    const body1 = el('sysmon-body').innerHTML;
+    check('skeleton built with sm-filter and sm-filter-clear',
+          body1.includes('id="sm-filter"') && body1.includes('id="sm-filter-clear"'));
+    // Second tick updates values in-place (does NOT overwrite #sysmon-body.innerHTML)
+    const marker = '/*keep*/';
+    el('sysmon-body').innerHTML += marker;
+    const snapWithGpu = Object.assign({}, snapNoGpu, {
+      cpu: 72,
+      gpus: [{ name: 'RTX 2070 SUPER', util: 45, mem_used: 2048, mem_total: 8192, temp: 62, power: 90, plimit: 215 }],
+    });
+    sandbox.renderSysmon(snapWithGpu);
+    check('2nd tick patches in-place without wiping sysmon-body innerHTML',
+          el('sysmon-body').innerHTML.includes(marker));
+    check('CPU bar width patched to 72.0%', el('sm-cpu-bar-fill').style.width === '72.0%');
+    check('5-card GPU host sets Disk card wide to eliminate grid hole',
+          el('sm-card-disk').classList.contains('wide') === true);
+    """)
+    assert out["total"] == 4
+
+

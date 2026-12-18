@@ -5,6 +5,7 @@ Uses an isolated CLANKER_DATA temp dir — does NOT touch production /data/clank
 Run: python3 -m pytest tests/test_webauth.py -v   (or: python3 tests/test_webauth.py)
 """
 import base64
+import hashlib
 import os
 import stat
 import sys
@@ -104,7 +105,7 @@ def test_regenerate_invalidates_old_codes():
 
 def test_store_is_chmod_600():
     webauth.add_user("frank", "password123")
-    assert stat.S_IMODE(os.stat(webauth.USERS_PATH).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(webauth._auth_file()).st_mode) == 0o600
 
 
 def test_nonexistent_user_never_authenticates():
@@ -124,15 +125,88 @@ def test_reset_totp_forces_resetup():
     assert new_sec != sec  # fresh secret
 
 
+def test_law9_dynamic_clanker_data_and_auth_file_override(tmp_path, monkeypatch):
+    """CLANKER_DATA is read dynamically at call time; monkeypatching AUTH_FILE /
+    USERS_PATH is still honored."""
+    d1 = tmp_path / "data1"
+    d2 = tmp_path / "data2"
+    monkeypatch.setenv("CLANKER_DATA", str(d1))
+    webauth.add_user("only_d1", "password123")
+    assert "only_d1" in webauth.list_users()
+    assert os.path.exists(d1 / ".users.json")
+
+    monkeypatch.setenv("CLANKER_DATA", str(d2))
+    assert "only_d1" not in webauth.list_users()
+    webauth.add_user("only_d2", "password123")
+    assert webauth.list_users() == ["only_d2"]
+    assert os.path.exists(d2 / ".users.json")
+
+    custom = tmp_path / "nested" / "custom_auth.json"
+    monkeypatch.setattr(webauth, "AUTH_FILE", str(custom))
+    assert webauth._auth_file() == str(custom)
+    webauth.add_user("custom_u", "password123")
+    assert custom.exists()
+    assert webauth.list_users() == ["custom_u"]
+
+
+def test_nonexistent_user_single_dummy_pbkdf2_and_authenticate(tmp_path, monkeypatch):
+    """Nonexistent user login runs at most ONE dummy PBKDF2 (never double 200k-iter),
+    and authenticate() handles ok/setup/fail in one PBKDF2 pass."""
+    monkeypatch.setenv("CLANKER_DATA", str(tmp_path))
+    webauth.add_user("unact", "password123")
+    webauth.add_user("act", "password123")
+    act_sec = webauth._load()["act"]["totp_secret"]
+    rec_codes = webauth.activate_totp("act", webauth.totp(act_sec))
+
+    calls = {"n": 0}
+    orig_pbkdf2 = hashlib.pbkdf2_hmac
+
+    def _counting_pbkdf2(*args, **kwargs):
+        calls["n"] += 1
+        return orig_pbkdf2(*args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "pbkdf2_hmac", _counting_pbkdf2)
+
+    # Nonexistent user: verify_login runs 1 dummy PBKDF2, follow-up check_password runs 0
+    assert webauth.verify_login("nobody", "password123", "000000") is False
+    assert calls["n"] == 1
+    assert webauth.check_password("nobody", "password123") is False
+    assert calls["n"] == 1
+
+    # Single-pass authenticate() runs exactly 1 PBKDF2 for every branch
+    for label, args, expected in [
+        ("missing", ("nobody", "password123", "000000"), None),
+        ("unact_bad_pw", ("unact", "wrongpass", ""), None),
+        ("unact_ok_pw", ("unact", "password123", ""), "setup"),
+        ("act_bad_pw", ("act", "wrongpass", webauth.totp(act_sec)), None),
+        ("act_bad_code", ("act", "password123", "000000"), None),
+        ("act_ok_totp", ("act", "password123", webauth.totp(act_sec)), "ok"),
+        ("act_ok_recovery", ("act", "password123", rec_codes[0]), "ok"),
+    ]:
+        calls["n"] = 0
+        assert webauth.authenticate(*args) == expected, label
+        assert calls["n"] == 1, f"{label} ran {calls['n']} PBKDF2s"
+
+    # Defensive type checks on verify_password
+    assert webauth.verify_password(None, "00", "00") is False
+    assert webauth.verify_password("pw", "not-hex", "00") is False
+
+
 if __name__ == "__main__":
-    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
-    passed = 0
-    for fn in fns:
-        try:
-            fn()
-            print(f"  PASS {fn.__name__}")
-            passed += 1
-        except Exception as e:
-            print(f"  FAIL {fn.__name__}: {type(e).__name__}: {e}")
-    print(f"\n{passed}/{len(fns)} passed")
-    sys.exit(0 if passed == len(fns) else 1)
+    with tempfile.TemporaryDirectory(prefix="clk-webauth-main-") as _d:
+        os.environ["CLANKER_DATA"] = _d
+        fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+        passed = failed = 0
+        for fn in fns:
+            import inspect
+            if inspect.signature(fn).parameters:
+                continue  # pytest-fixture tests run via pytest
+            try:
+                fn()
+                print(f"  PASS {fn.__name__}")
+                passed += 1
+            except Exception as e:
+                print(f"  FAIL {fn.__name__}: {type(e).__name__}: {e}")
+                failed += 1
+        print(f"\n{passed}/{passed + failed} standalone tests passed")
+        sys.exit(0 if failed == 0 else 1)
