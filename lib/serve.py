@@ -771,45 +771,52 @@ def _rekey(old, new, *stores):
             st.add(new)
 
 
+def _read_panes():
+    """All tmux panes with metadata. Raises when tmux cannot be read (an error, or its
+    5 s timeout on a loaded box): a caller that must tell a failed read from "no panes"
+    (the notifier, _monitor_local_snapshot) calls this, every other one list_panes()."""
+    fmt = "\t".join([
+        "#{session_name}", "#{window_index}", "#{pane_index}",
+        "#{pane_title}", "#{pane_current_command}",
+        "#{pane_width}", "#{pane_height}", "#{session_attached}",
+        "#{pane_id}", "#{pane_pid}",
+    ])
+    out = subprocess.check_output(
+        ["tmux", "list-panes", "-a", "-F", fmt],
+        stderr=subprocess.PIPE, text=True, timeout=5,
+    )
+    panes = []
+    for line in out.strip().split("\n"):
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 10:
+            continue
+        session, win, pane, title, cmd, w, h, attached, pane_id, pane_pid = parts[:10]
+        if session.startswith("web-"):
+            continue
+        if cmd in CLAUDE_PANE_COMMANDS:
+            cmd = "claude"
+        panes.append({
+            "session": session,
+            "window": int(win),
+            "pane": int(pane),
+            "target": f"{session}:{win}.{pane}",
+            "title": title,
+            "command": cmd,
+            "width": int(w),
+            "height": int(h),
+            "attached": int(attached) > 0,
+            "pane_id": pane_id,                     # "%58" — the registry's key
+            "pane_pid": int(pane_pid) if pane_pid.isdigit() else None,
+        })
+    return panes
+
+
 def list_panes():
-    """List all tmux panes with metadata."""
+    """List all tmux panes with metadata ([] when tmux cannot be read)."""
     try:
-        fmt = "\t".join([
-            "#{session_name}", "#{window_index}", "#{pane_index}",
-            "#{pane_title}", "#{pane_current_command}",
-            "#{pane_width}", "#{pane_height}", "#{session_attached}",
-            "#{pane_id}", "#{pane_pid}",
-        ])
-        out = subprocess.check_output(
-            ["tmux", "list-panes", "-a", "-F", fmt],
-            stderr=subprocess.DEVNULL, text=True, timeout=5,
-        )
-        panes = []
-        for line in out.strip().split("\n"):
-            if not line:
-                continue
-            parts = line.split("\t")
-            if len(parts) < 10:
-                continue
-            session, win, pane, title, cmd, w, h, attached, pane_id, pane_pid = parts[:10]
-            if session.startswith("web-"):
-                continue
-            if cmd in CLAUDE_PANE_COMMANDS:
-                cmd = "claude"
-            panes.append({
-                "session": session,
-                "window": int(win),
-                "pane": int(pane),
-                "target": f"{session}:{win}.{pane}",
-                "title": title,
-                "command": cmd,
-                "width": int(w),
-                "height": int(h),
-                "attached": int(attached) > 0,
-                "pane_id": pane_id,                     # "%58" — the registry's key
-                "pane_pid": int(pane_pid) if pane_pid.isdigit() else None,
-            })
-        return panes
+        return _read_panes()
     except Exception as e:
         log.warning("Failed to list tmux panes: %s", e)
         return []
@@ -1200,7 +1207,9 @@ def _craft_notification(sid, tail, waiting_for=None, rec=None):
     same rest_state as the dashboard decides from Claude's record and transcript, not from 15 screen lines:
     a dialog is "decision needed" with the dialog's own text (the AskUserQuestion question, or the tool waiting for
     permission); a last message that asks something is "asks you" with the whole question; a limit or API error
-    only when the transcript records one; anything else is "finished — your turn" (muted by CLANKER_NTFY_MUTE)."""
+    only when the transcript records one; anything else is "finished — your turn".
+
+    Priorities are the agy ones (_craft_agy_notification): a question is "high", a finished turn "default"."""
     if rec is not None:
         state, rsub, rdetail = rest_state(tail, rec)
         if rsub == "decision":
@@ -1209,13 +1218,13 @@ def _craft_notification(sid, tail, waiting_for=None, rec=None):
             return (f"{sid}: decision needed", "max", "warning",
                     ask or (f"waiting for: {rdetail}" if rdetail else "Claude is waiting on an approval/choice dialog"))
         if rsub == "question":
-            return (f"{sid}: asks you", "default", "question", rdetail)
+            return (f"{sid}: asks you", "high", "question", rdetail)
         if rsub == "limit":
             return (f"{sid}: usage limit hit", "default", "hourglass_flowing_sand",
                     rdetail or "Usage-limit banner showing")
         if rsub == "error":
             return (f"{sid}: erroring", "high", "rotating_light", rdetail or "Error banner showing")
-        return (f"{sid} finished — your turn", "high", "robot",
+        return (f"{sid} finished — your turn", "default", "robot",
                 rdetail or _last_activity_line(tail) or "Claude Code is waiting for input")
     sub, detail = classify_rest_state(tail)
     if waiting_for and sub == "waiting":
@@ -1230,7 +1239,7 @@ def _craft_notification(sid, tail, waiting_for=None, rec=None):
         return (f"{sid}: erroring", "high", "rotating_light",
                 detail or "Error banner showing")
     body = _last_activity_line(tail)
-    return (f"{sid} finished — your turn", "high", "robot",
+    return (f"{sid} finished — your turn", "default", "robot",
             body or "Claude Code is waiting for input")
 
 
@@ -2140,6 +2149,24 @@ def _ws_origin_ok(request):
 _SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
+def _new_project_name(data):
+    """The project name of a request with `new_project: true`, slugged as the CLI slugs
+    one ("My idea" -> "My-idea"), or None when nothing usable was typed."""
+    from newsession import _slug
+    raw = str(data.get("project") or "")
+    slug = _slug(raw)
+    return slug if re.search(r"[A-Za-z0-9]", raw) and _SESSION_NAME_RE.match(slug) else None
+
+
+def _project_made(result, project):
+    """`result` of a session that did not start in a project this request had just
+    created: the project stays, so say so (the form then selects it for a retry)."""
+    if result.get("error"):
+        result.update(project_created=project, error=f"project '{project}' was created, but its session "
+                                                     f"did not start: {result['error']}")
+    return result
+
+
 async def handle_session_new(request):
     """Create a fresh detached tmux session from the WebUI (claude or bare shell).
 
@@ -2148,7 +2175,8 @@ async def handle_session_new(request):
     never preselects one), a user lease, and a launch verified against Claude's
     own registry. A Claude session runs in the `project` the user picked (every
     Claude session belongs to a project, lib/session_flow.py); its name defaults
-    to the project's. `{"shell": true}` makes it a bare login shell at $HOME
+    to the project's. `{"new_project": true}` creates `project` first, as `clanker
+    project create` does. `{"shell": true}` makes it a bare login shell at $HOME
     instead. Kept across reboots until `clanker close`. Behind the same 3-factor auth as the terminal
     bridge (this is no more privileged than the existing terminal access, which
     already reaches a skip-permissions claude)."""
@@ -2165,6 +2193,11 @@ async def handle_session_new(request):
     bare_shell = bool(data.get("shell"))
     account = (data.get("account") or "").strip() or None
     project = (data.get("project") or "").strip() or None
+    new_project = data.get("new_project") is True and not bare_shell
+    if new_project:
+        project = _new_project_name(data)
+        if not project:
+            return web.json_response({"error": "name the new project (letters, digits, - and _)"}, status=400)
     if bare_shell and not name:
         name = "sh-" + uuid.uuid4().hex[:6]
     if name and (name.startswith("web-") or not _SESSION_NAME_RE.match(name)):
@@ -2182,9 +2215,10 @@ async def handle_session_new(request):
         sname = name
         if not bare_shell:
             projs = session_flow.projects()
-            if project not in projs:
-                return {"error": f"unknown project '{project}'"}
-            cwd = projs[project]
+            if not new_project:
+                if project not in projs:
+                    return {"error": f"unknown project '{project}'"}
+                cwd = projs[project]
             try:                    # the name ends in its agent: review → review-cc (2026-12-08)
                 sname = session_flow.session_name(project, [name] if name else [])
             except ValueError as e:
@@ -2193,16 +2227,26 @@ async def handle_session_new(request):
                              capture_output=True, timeout=5)
         if chk.returncode == 0:
             return {"error": f"session '{sname}' already exists"}
+        if new_project:                      # last, after every check that can refuse the session
+            try:
+                cwd, err = session_flow.create_project(project)
+            except Exception as e:
+                log.exception("new project %s raised", project)
+                err = f"project '{project}' was not created: {type(e).__name__}: {e}"
+            if err:
+                return {"error": err}
+            log.info("New project %s (%s) created by %s", project, cwd, request.get("user", "?"))
         from newsession import spawn
+        done = (lambda r: _project_made(r, project)) if new_project else (lambda r: r)
         try:
             sess, msg = spawn(name=sname, cwd=cwd, shell=bare_shell, account=account)
         except Exception as e:
             log.exception("new session %s raised", sname)
-            return {"error": f"internal error: {type(e).__name__}: {e}"}
+            return done({"error": f"internal error: {type(e).__name__}: {e}"})
         if not sess:
-            return {"error": msg}
+            return done({"error": msg})
         session_flow.keep(sess, cwd)
-        return {"ok": True, "session": sess, "shell": bare_shell, "message": msg}
+        return {"ok": True, "session": sess, "shell": bare_shell, "project": project, "message": msg}
 
     result = await asyncio.to_thread(_create)
     _status_cache.set(None)
@@ -2219,9 +2263,9 @@ _AGY_WORD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 async def _session_new_agy(request, data):
-    """POST /api/session/new {agent: "agy", project, name?, host?} — agy in a new tmux
-    session on the Antigravity host that has the project (lib/agy.py start, as
-    `clanker new agy <project> [name]`). agy has no accounts (owner 2026-11-29) and a
+    """POST /api/session/new {agent: "agy", project, name?, host?, new_project?} — agy in a
+    new tmux session on the Antigravity host that has the project (lib/agy.py start, as
+    `clanker new agy <project> [name]`); `new_project` creates it on that host first. agy has no accounts (owner 2026-11-29) and a
     plain shell on a remote host is not a session, so both are refused. The terminal
     then attaches over ssh (RemotePtyBridge)."""
     name = (data.get("name") or "").strip()
@@ -2231,6 +2275,11 @@ async def _session_new_agy(request, data):
         return web.json_response({"error": "a bare shell runs on this box: choose cc for it"}, status=400)
     if (data.get("account") or "").strip():
         return web.json_response({"error": "agy has no accounts (it runs on its host's own login)"}, status=400)
+    new_project = data.get("new_project") is True
+    if new_project:
+        project = _new_project_name(data)
+        if not project:
+            return web.json_response({"error": "name the new project (letters, digits, - and _)"}, status=400)
     if not project:
         return web.json_response({"error": "choose a project"}, status=400)
     # a sanity check only: the project must also be one the host has (below)
@@ -2243,12 +2292,15 @@ async def _session_new_agy(request, data):
         import agy
         reads = agy.read_all()
         down = [f"{r['host']['name']} unreachable: {r['error']}" for r in reads if r["error"]]
-        cands = [r for r in reads if not r["error"] and project in agy.projects(r["host"], r)
+        cands = [r for r in reads if not r["error"] and (new_project or project in agy.projects(r["host"], r))
                  and (not host or r["host"]["name"] == host)]
+        if not cands and new_project:
+            return {"error": "no Antigravity host to create it on" + (f" ({'; '.join(down)})" if down else "")}
         if not cands:
             return {"error": f"project '{project}' is on no Antigravity host" + (f" ({'; '.join(down)})" if down else "")}
         if len(cands) > 1:
-            return {"error": f"'{project}' is on several hosts ({', '.join(r['host']['name'] for r in cands)}): choose one"}
+            return {"error": ("several Antigravity hosts" if new_project else f"'{project}' is on several hosts")
+                    + f" ({', '.join(r['host']['name'] for r in cands)}): choose one"}
         if name:
             import session_flow             # the name ends in its agent: review → review-agy (2026-12-08)
             full, err = session_flow.with_agent(name, "agy")
@@ -2257,14 +2309,22 @@ async def _session_new_agy(request, data):
             if full in set(agy.session_names(reads)) | agy.local_names():
                 return {"error": f"session '{full}' already exists"}
         h = cands[0]["host"]
+        if new_project:
+            if project in agy.projects(h, cands[0]):
+                return {"error": f"project '{project}' already exists on {h['name']}: choose it in the list"}
+            where, err = agy.create_project(h, project)
+            if err:
+                return {"error": err}
+            log.info("New project %s on %s (%s) created by %s", project, h["name"], where, request.get("user", "?"))
+        done = (lambda r: _project_made(r, project)) if new_project else (lambda r: r)
         try:
             sess, msg = agy.start(h["name"], project, [name] if name else [])
         except Exception as e:
             log.exception("new agy session %s raised", name or project)
-            return {"error": f"internal error: {type(e).__name__}: {e}"}
+            return done({"error": f"internal error: {type(e).__name__}: {e}"})
         if not sess:
-            return {"error": msg}
-        return {"ok": True, "session": sess, "agent": "agy", "host": h["name"], "message": msg}
+            return done({"error": msg})
+        return {"ok": True, "session": sess, "agent": "agy", "host": h["name"], "project": project, "message": msg}
 
     result = await asyncio.to_thread(_create)
     _status_cache.set(None)
@@ -3388,6 +3448,7 @@ async def handle_terminal(request):
 # notification. This debounces the brief non-spinner frames a working session shows
 # between tool calls / thinking steps (the source of the false-firing) — a real
 # "waiting for you" persists; a momentary pause clears well under this window.
+# A decision, an error or a usage limit does not wait: cc and agy ping those at once.
 NOTIFY_STABLE_SECS = 12
 
 # Optional throttle: minimum seconds between pings for the SAME session. Default
@@ -3738,176 +3799,356 @@ async def _monitor_agy_step(agy_rows, agy_down, now, state, gate, http, muted_un
     return muted_until
 
 
+# tmux's own words for "no server": then there are no panes, and that is known. Any other
+# failure of the read (an error, the 5 s timeout) says nothing about the panes.
+_NO_TMUX_SERVER_RX = re.compile(r"no server running|error connecting to .*No such file or directory")
+
+
 def _monitor_local_snapshot():
-    """Sync read of local claude panes + registry (offloaded to a thread)."""
-    panes = [p for p in list_panes() if p["command"] == "claude"]
+    """Sync read of local claude panes + registry (offloaded to a thread). The panes are
+    None when tmux could not be read: list_panes() answers [] then, which the notifier
+    took for "every session is gone" (a false "vanished mid-work", every session
+    re-seeded as already pinged). agy has the same rule for a host that does not answer."""
+    try:
+        panes = [p for p in _read_panes() if p["command"] == "claude"]
+    except Exception as e:
+        if (isinstance(e, subprocess.CalledProcessError)
+                and _NO_TMUX_SERVER_RX.search(str(e.stderr or ""))):
+            panes = []
+        else:
+            log.warning("Failed to list tmux panes: %s — the cc notifier keeps its state", e)
+            panes = None
     registry = read_session_registry()
     return panes, registry
+
+
+_CC_URGENT_KINDS = frozenset({"decision", "error", "limit"})
+
+
+def _new_cc_monitor_state():
+    """Mutable bookkeeping container for local Claude Code (`cc`) ntfy tracking."""
+    return {
+        "prev_state": {},      # session -> last observed state
+        "waiting_since": {},   # session -> ts it entered the current rest episode
+        "notified": set(),     # sessions already pinged (or seeded) for their current rest episode
+        "notified_ep": {},     # session -> the episode it was pinged or seeded for (_cc_rows)
+        "last_ping": {},       # session -> ts of last DELIVERED ping (cooldown)
+        "agents_pinged": set(),  # sessions already pinged for their current fan-out
+        "fanout_check": {},    # session -> ts of last fan-out capture_pane_tail (1/30 s)
+        "parked": set(),       # claude panes showing the workspace-trust dialog (no REPL)
+        "parked_check": {},    # session -> ts of last parked check (1/30 s per pane)
+        "parked_pending": {},  # session -> ts first seen parked, awaiting the aggregate ping
+        "reg_watch": {"lost_since": None, "alerted_at": None},  # state-source loss watchdog
+        "vocab_watch": {"alerted_at": None},                    # unknown status values
+        "announced": False,    # the one-time "session-state source" log line
+        "fault_at": {},        # what failed -> ts of its last logged traceback (_monitor_fault)
+    }
+
+
+def _monitor_fault(fault_at, key, what, exc, now):
+    """A fault in one part of the notifier: never silent, never a flood — one full
+    traceback a minute for each `key`. The part runs again on the next tick."""
+    if now - fault_at.get(key, 0.0) >= 60:
+        fault_at[key] = now
+        log.warning("notifier: %s failed (it runs again in 5 s): %s", what, exc, exc_info=exc)
+
+
+def _cc_rows(panes, registry):
+    """One row per tmux session that runs Claude: {name, state, pane, rec, dialog, episode}.
+
+    A session with several claude panes is reduced to its most urgent one, as agy.rows
+    and fleet.rows do: a dialog, then a working pane, then a pane at rest (of several,
+    the one whose status changed last), then a pane without a record. So a session works
+    while any of its panes works, and a dialog in any pane is seen at once.
+    `dialog`: the registry says a dialog holds the pane. `episode` tells one dialog from
+    the next by the record's statusUpdatedAt (Claude Code rewrites it on every status
+    change) and waitingFor. A status that is not a known string is working (the map's rule
+    for an unknown value); nothing here raises for one odd record."""
+    best = {}
+    for p in panes:
+        rec = registry_record(p, registry)
+        status = rec.get("status") if rec is not None else None
+        if rec is None:
+            state, rank = "waiting", 3
+        else:
+            state = (REGISTRY_STATUS_TO_STATE.get(status, UNKNOWN_STATUS_STATE)
+                     if isinstance(status, str) else UNKNOWN_STATUS_STATE)
+            rank = 0 if status == "waiting" else 1 if state == "working" else 2
+        at = rec.get("statusUpdatedAt") if rec is not None else None
+        order = (rank, -at if isinstance(at, (int, float)) else 0)
+        if p["session"] in best and best[p["session"]][0] <= order:
+            continue
+        dialog = rank == 0
+        best[p["session"]] = (order, {
+            "name": p["session"], "state": state, "pane": p, "rec": rec, "dialog": dialog,
+            "episode": ("decision" if dialog else "rest", p.get("pane_id"),
+                        rec.get("waitingFor") if dialog else None, at if dialog else None),
+        })
+    return [row for _order, row in best.values()]
+
+
+def _cc_rest_kind(rec):
+    """Why a cc session at rest is at rest, as far as urgency goes: "decision" (the
+    registry says a dialog holds it), "limit" or "error" (its transcript ends on one),
+    else "rest". The screen is not asked: its limit and error wording also matches
+    prose (2026-11-30), and an urgent ping skips the debounce."""
+    if rec is None:
+        return "rest"
+    if rec.get("status") == "waiting":
+        return "decision"
+    try:
+        import turns
+        why, _detail = turns.claude_rest(rec)
+    except Exception:
+        return "rest"
+    return why if why in ("limit", "error") else "rest"
+
+
+async def _monitor_cc_session(row, now, state, gate, http, muted_until):
+    """One cc session's part of a tick (_monitor_cc_step). Returns updated `muted_until`."""
+    prev_state = state["prev_state"]
+    waiting_since = state["waiting_since"]
+    notified = state["notified"]
+    notified_ep = state["notified_ep"]
+    last_ping = state["last_ping"]
+    agents_pinged = state["agents_pinged"]
+    fanout_check = state["fanout_check"]
+    parked = state["parked"]
+    parked_check = state["parked_check"]
+    parked_pending = state["parked_pending"]
+
+    sid, p, rec, st = row["name"], row["pane"], row["rec"], row["state"]
+    was = prev_state.get(sid)
+    prev_state[sid] = st
+    if was is None and st == "working":
+        agents_pinged.add(sid)
+
+    if rec is None:
+        if now - parked_check.get(sid, 0.0) >= 30:
+            parked_check[sid] = now
+            ptail = await asyncio.to_thread(capture_pane_tail, p["target"], 20)
+            if is_trust_dialog(ptail):
+                if sid not in parked:
+                    parked.add(sid)
+                    if was is not None:
+                        parked_pending[sid] = now
+            else:
+                parked.discard(sid)
+    elif sid in parked:
+        parked.discard(sid)
+        parked_pending.pop(sid, None)
+
+    if st != "waiting":
+        # Working: reset the rest episode so the next settle notifies.
+        waiting_since.pop(sid, None)
+        notified.discard(sid)
+        notified_ep.pop(sid, None)
+        gate.settle(sid)
+        if (st == "working" and sid not in agents_pinged
+                and NTFY_TOPIC and now >= muted_until
+                and now - fanout_check.get(sid, 0.0) >= 30):
+            fanout_check[sid] = now
+            wtail = await asyncio.to_thread(capture_pane_tail, p["target"], 12)
+            wsub, agents, detail = classify_working_state(wtail)
+            if wsub == "subagents":
+                agents_pinged.add(sid)
+                _, muted_until = await _send_ntfy(
+                    http, f"{sid}: {agents} agent(s) fanned out",
+                    "low", "gear",
+                    detail or "subagents working", now, muted_until)
+        return muted_until
+
+    if sid not in waiting_since:
+        waiting_since[sid] = now
+        if was is None:
+            # Restart seeding: never spam alerts for sessions already at rest.
+            notified.add(sid)
+            notified_ep[sid] = row["episode"]
+
+    # Mid-idle escalation (as agy): already notified (or seeded) at rest, and now a dialog
+    # holds the session that is not the one it was notified for. No working tick came in
+    # between: the dialog opened at rest, or one was answered and the next opened inside
+    # one 5 s poll.
+    if sid in notified and row["dialog"] and notified_ep.get(sid) != row["episode"]:
+        notified.discard(sid)
+        waiting_since[sid] = now
+        gate.settle(sid)
+
+    if sid in notified:
+        return muted_until
+
+    kind = await asyncio.to_thread(_cc_rest_kind, rec)
+    is_urgent = kind in _CC_URGENT_KINDS
+    if not is_urgent:
+        if now - waiting_since[sid] < NOTIFY_STABLE_SECS:
+            return muted_until
+        if (rec is not None and rec.get("status") == "idle"
+                and now - waiting_since[sid] < NOTIFY_FLUSH_SECS
+                and await asyncio.to_thread(_turn_unwritten, rec)):
+            return muted_until
+
+    if NTFY_TOPIC and (is_urgent or now - last_ping.get(sid, 0.0) >= NOTIFY_COOLDOWN_SECS):
+        tail = await asyncio.to_thread(capture_pane_tail, p["target"], 15)
+        ping = await asyncio.to_thread(_session_ping, sid, tail, rec)
+        muted_until = await _gate_send(gate, http, {sid: ping}, now, muted_until, last_ping)
+    # Notified only now: a fault above leaves the episode open, and the next tick tries again.
+    notified.add(sid)
+    notified_ep[sid] = row["episode"]
+    agents_pinged.discard(sid)
+    return muted_until
+
+
+async def _monitor_cc_step(panes, registry, now, state, gate, http, muted_until):
+    """Run one deterministic monitoring tick for local Claude Code (`cc`) sessions.
+
+    `panes` are tmux's claude panes (None: tmux could not be read), `registry` Claude
+    Code's live session records. Handles the unreadable-tmux freeze, the registry and
+    vocabulary watches, in-place rename rekeying, mid-work vanish detection, restart
+    seeding, the fan-out ping, the 12s debounce for a normal finish, the 45s
+    unwritten-turn flush hold, immediate urgent notifications (decision/error/limit)
+    including mid-idle escalation, and the parked trust-dialog aggregate. A session
+    that raises is logged and skipped: the others go on.
+    Returns updated `muted_until`."""
+    if panes is None:
+        # FREEZE: nothing is known about the panes this tick. Every session keeps its
+        # bookkeeping, as agy's sessions do on an unreachable host.
+        return muted_until
+
+    prev_state = state["prev_state"]
+    waiting_since = state["waiting_since"]
+    notified = state["notified"]
+    notified_ep = state["notified_ep"]
+    last_ping = state["last_ping"]
+    agents_pinged = state["agents_pinged"]
+    fanout_check = state["fanout_check"]
+    parked = state["parked"]
+    parked_check = state["parked_check"]
+    parked_pending = state["parked_pending"]
+    fault_at = state["fault_at"]
+
+    try:
+        covered, total = _registry_watch(panes, registry, now, state["reg_watch"])
+        _vocab_watch(registry, now, state["vocab_watch"])
+        if not state["announced"]:
+            state["announced"] = True
+            dirs_lbl = await asyncio.to_thread(_sessions_dirs_label)
+            log.info("session-state source: %d/%d claude panes have a live "
+                     "Claude Code registry record (%s)",
+                     covered, total, dirs_lbl)
+    except Exception as e:
+        _monitor_fault(fault_at, "cc-watch", "the registry watch", e, now)
+
+    rows = _cc_rows(panes, registry)
+    live = {r["name"] for r in rows}
+
+    # 1. Missing sessions: rekey renames; alert mid-work vanishes.
+    gone = [s for s in prev_state if s not in live]
+    if gone:
+        for old_name in [s for s in gone if _renamed_to(s, live) in live]:
+            _rekey(old_name, _renamed_to(old_name, live),
+                   prev_state, waiting_since, last_ping, notified, notified_ep, fanout_check,
+                   parked, parked_check, parked_pending, agents_pinged)
+            gate.forget(old_name)
+        gone = [s for s in prev_state if s not in live]
+    crashed = sorted(s for s in gone if prev_state.get(s) == "working")
+    for sid in gone:
+        prev_state.pop(sid, None)
+        waiting_since.pop(sid, None)
+        last_ping.pop(sid, None)
+        notified.discard(sid)
+        notified_ep.pop(sid, None)
+        fanout_check.pop(sid, None)
+        parked.discard(sid)
+        parked_check.pop(sid, None)
+        parked_pending.pop(sid, None)
+        agents_pinged.discard(sid)
+        gate.forget(sid)
+    if crashed and NTFY_TOPIC and now >= muted_until:
+        names = ", ".join(crashed[:6])
+        title = (f"{crashed[0]} vanished mid-work" if len(crashed) == 1
+                 else f"{len(crashed)} sessions vanished mid-work")
+        _, muted_until = await _send_ntfy(
+            http, title, "high", "skull",
+            f"tmux pane(s) disappeared while working: {names}",
+            now, muted_until)
+
+    # 2. Live cc sessions, each on its own: one that raises does not stop the next.
+    for row in rows:
+        try:
+            muted_until = await _monitor_cc_session(row, now, state, gate, http, muted_until)
+        except Exception as e:
+            _monitor_fault(fault_at, f"cc:{row['name']}", f"cc session {row['name']}", e, now)
+
+    # 3. A boot wave of panes parked at the trust dialog: one aggregate ping.
+    if (parked_pending and NTFY_TOPIC and now >= muted_until
+            and now - min(parked_pending.values()) >= PARKED_AGGREGATE_SECS):
+        names = sorted(parked_pending)
+        parked_pending.clear()
+        title = (f"{names[0]} parked at Claude's trust dialog" if len(names) == 1
+                 else f"{len(names)} sessions parked at Claude's trust dialog")
+        _, muted_until = await _send_ntfy(
+            http, title, "high", "lock",
+            "no Claude running there — answer Yes in the pane, or run: "
+            f"clanker tmux accept-trust  ({', '.join(names[:8])}"
+            f"{', …' if len(names) > 8 else ''})", now, muted_until)
+
+    return muted_until
+
+
+async def _monitor_tick(cc_state, agy_state, gate, http, muted_until, fault_at, clock=time.time):
+    """One pass of the notifier: the local cc fleet, the remote agy fleet, then the gate's
+    due pings (retries, held bursts). Each part fails alone: a fault is logged
+    (_monitor_fault) and the next part still runs. Returns updated `muted_until`."""
+    now = clock()
+    try:
+        panes, registry = await asyncio.to_thread(_monitor_local_snapshot)
+        now = clock()
+        muted_until = await _monitor_cc_step(panes, registry, now, cc_state, gate, http, muted_until)
+    except Exception as e:
+        _monitor_fault(fault_at, "cc", "the cc step", e, now)
+
+    try:
+        # Remote Antigravity (`agy`) sessions via shared 4s single-flight cache
+        agy_rows, _agy_usage, agy_down = await _agy_snapshot()
+        muted_until = await _monitor_agy_step(
+            agy_rows, agy_down, now, agy_state, gate, http, muted_until,
+        )
+    except Exception as e:
+        _monitor_fault(fault_at, "agy", "the agy step", e, now)
+
+    try:
+        if NTFY_TOPIC:
+            agy_sids = set(agy_state["prev_state"])
+            for ping, members in gate.due(now):
+                mem_agent = "agy" if members and all(m in agy_sids for m in members) else "cc"
+                mem_last = agy_state["last_ping"] if mem_agent == "agy" else cc_state["last_ping"]
+                muted_until = await _gate_send(
+                    gate, http, members, now, muted_until, mem_last,
+                    ping=ping, agent=mem_agent,
+                )
+    except Exception as e:
+        _monitor_fault(fault_at, "due", "the retry and burst pass", e, now)
+    return muted_until
 
 
 async def monitor_sessions(app):
     """Poll Claude Code and remote Antigravity (`agy`) sessions and ntfy on
     every state worth the operator's attention."""
-    prev_state = {}        # session -> last observed state
-    waiting_since = {}     # session -> ts it entered the current waiting episode
-    notified = set()       # sessions already pinged for their current episode
-    last_ping = {}         # session -> ts of last DELIVERED ping (cooldown)
-    muted_until = 0.0      # quota backoff: no publish attempts before this ts
-    agents_pinged = set()  # sessions already pinged for their current fan-out
-    fanout_check = {}      # sid -> ts of last fan-out capture_pane_tail (S2: throttle to 1/30s)
-    reg_watch = {"lost_since": None, "alerted_at": None}  # state-source loss watchdog
-    vocab_watch = {"alerted_at": None}                    # unknown status values
-    parked = set()         # claude panes showing the workspace-trust dialog (no REPL)
-    parked_check = {}      # sid -> ts of last parked check (throttle: 1/30s per pane)
-    parked_pending = {}    # sid -> ts first seen parked, awaiting the aggregate ping
+    cc_state = _new_cc_monitor_state()
     agy_state = _new_agy_monitor_state()
-    announced = False
+    muted_until = 0.0      # quota backoff: no publish attempts before this ts
     from pings import PingGate
     gate = PingGate()      # mute / duplicate / burst / retry for at-rest pings (lib/pings.py)
-    monitor_err_at = [0.0]
+    fault_at = {}          # a part of the tick -> ts of its last logged traceback
 
     async with ClientSession() as http:
         while True:
             await asyncio.sleep(5)
             try:
-                panes, registry = await asyncio.to_thread(_monitor_local_snapshot)
-                live = {p["session"] for p in panes}
-                now = time.time()
-                covered, total = _registry_watch(panes, registry, now, reg_watch)
-                _vocab_watch(registry, now, vocab_watch)
-                if not announced:
-                    announced = True
-                    dirs_lbl = await asyncio.to_thread(_sessions_dirs_label)
-                    log.info("session-state source: %d/%d claude panes have a live "
-                             "Claude Code registry record (%s)",
-                             covered, total, dirs_lbl)
-
-                gone = [s for s in prev_state if s not in live]
-                if gone:
-                    for old_name in [s for s in gone if _renamed_to(s, live) in live]:
-                        _rekey(old_name, _renamed_to(old_name, live),
-                               prev_state, waiting_since, last_ping, notified, fanout_check,
-                               parked, parked_check, parked_pending, agents_pinged)
-                        gate.forget(old_name)
-                    gone = [s for s in prev_state if s not in live]
-                crashed = sorted(s for s in gone if prev_state.get(s) == "working")
-                for sid in gone:
-                    prev_state.pop(sid, None)
-                    waiting_since.pop(sid, None)
-                    last_ping.pop(sid, None)
-                    notified.discard(sid)
-                    fanout_check.pop(sid, None)
-                    parked.discard(sid)
-                    parked_check.pop(sid, None)
-                    parked_pending.pop(sid, None)
-                if crashed and NTFY_TOPIC and now >= muted_until:
-                    names = ", ".join(crashed[:6])
-                    title = (f"{crashed[0]} vanished mid-work" if len(crashed) == 1
-                             else f"{len(crashed)} sessions vanished mid-work")
-                    _, muted_until = await _send_ntfy(
-                        http, title, "high", "skull",
-                        f"tmux pane(s) disappeared while working: {names}",
-                        now, muted_until)
-                for sid in gone:
-                    agents_pinged.discard(sid)
-                    gate.forget(sid)
-
-                for p in panes:
-                    sid = p["session"]
-                    rec = registry_record(p, registry)
-                    state = ("waiting" if rec is None
-                             else REGISTRY_STATUS_TO_STATE.get(rec.get("status"), UNKNOWN_STATUS_STATE))
-                    was = prev_state.get(sid)
-                    prev_state[sid] = state
-                    if was is None and state == "working":
-                        agents_pinged.add(sid)
-
-                    if rec is None:
-                        if now - parked_check.get(sid, 0.0) >= 30:
-                            parked_check[sid] = now
-                            ptail = await asyncio.to_thread(capture_pane_tail, p["target"], 20)
-                            if is_trust_dialog(ptail):
-                                if sid not in parked:
-                                    parked.add(sid)
-                                    if was is not None:
-                                        parked_pending[sid] = now
-                            else:
-                                parked.discard(sid)
-                    elif sid in parked:
-                        parked.discard(sid)
-                        parked_pending.pop(sid, None)
-
-                    if state != "waiting":
-                        waiting_since.pop(sid, None)
-                        notified.discard(sid)
-                        gate.settle(sid)
-                        if (state == "working" and sid not in agents_pinged
-                                and NTFY_TOPIC and now >= muted_until
-                                and now - fanout_check.get(sid, 0.0) >= 30):
-                            fanout_check[sid] = now
-                            wtail = await asyncio.to_thread(capture_pane_tail, p["target"], 12)
-                            wsub, agents, detail = classify_working_state(wtail)
-                            if wsub == "subagents":
-                                agents_pinged.add(sid)
-                                _, muted_until = await _send_ntfy(
-                                    http, f"{sid}: {agents} agent(s) fanned out",
-                                    "low", "gear",
-                                    detail or "subagents working", now, muted_until)
-                        continue
-
-                    if sid not in waiting_since:
-                        waiting_since[sid] = now
-                        if was is None:
-                            notified.add(sid)
-
-                    if sid in notified or now - waiting_since[sid] < NOTIFY_STABLE_SECS:
-                        continue
-                    if (rec is not None and rec.get("status") == "idle"
-                            and now - waiting_since[sid] < NOTIFY_FLUSH_SECS
-                            and await asyncio.to_thread(_turn_unwritten, rec)):
-                        continue
-                    notified.add(sid)
-                    agents_pinged.discard(sid)
-
-                    if not NTFY_TOPIC:
-                        continue
-                    if now - last_ping.get(sid, 0.0) < NOTIFY_COOLDOWN_SECS:
-                        continue
-                    tail = await asyncio.to_thread(capture_pane_tail, p["target"], 15)
-                    ping = await asyncio.to_thread(_session_ping, sid, tail, rec)
-                    muted_until = await _gate_send(gate, http, {sid: ping}, now, muted_until, last_ping)
-
-                # Remote Antigravity (`agy`) sessions via shared 4s single-flight cache
-                agy_rows, _agy_usage, agy_down = await _agy_snapshot()
-                muted_until = await _monitor_agy_step(
-                    agy_rows, agy_down, now, agy_state, gate, http, muted_until,
-                )
-
-                if NTFY_TOPIC:
-                    agy_sids = set(agy_state["prev_state"])
-                    for ping, members in gate.due(now):
-                        mem_agent = "agy" if members and all(m in agy_sids for m in members) else "cc"
-                        mem_last = agy_state["last_ping"] if mem_agent == "agy" else last_ping
-                        muted_until = await _gate_send(
-                            gate, http, members, now, muted_until, mem_last,
-                            ping=ping, agent=mem_agent,
-                        )
-                if (parked_pending and NTFY_TOPIC and now >= muted_until
-                        and now - min(parked_pending.values()) >= PARKED_AGGREGATE_SECS):
-                    names = sorted(parked_pending)
-                    parked_pending.clear()
-                    title = (f"{names[0]} parked at Claude's trust dialog" if len(names) == 1
-                             else f"{len(names)} sessions parked at Claude's trust dialog")
-                    _, muted_until = await _send_ntfy(
-                        http, title, "high", "lock",
-                        "no Claude running there — answer Yes in the pane, or run: "
-                        f"clanker tmux accept-trust  ({', '.join(names[:8])}"
-                        f"{', …' if len(names) > 8 else ''})", now, muted_until)
+                muted_until = await _monitor_tick(cc_state, agy_state, gate, http, muted_until, fault_at)
             except Exception as e:
                 # never silent (2026-11-30): at most one full traceback a minute
-                if time.time() - monitor_err_at[0] >= 60:
-                    monitor_err_at[0] = time.time()
-                    log.warning("notifier loop failed (it runs again in 5 s): %s", e, exc_info=True)
+                _monitor_fault(fault_at, "loop", "the notifier loop", e, time.time())
 
 
 async def session_reaper(app):

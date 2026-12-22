@@ -1184,20 +1184,11 @@ def _create_there(h, word):
     """D4: a new project on agy host h: <projects_root>/<word>, git init. True if made."""
     global _READS
     import agy
-    import remote
-    root = h.get("projects_root") or "~/projects"
-    d = f"{agy._root_word(root)}/{remote.q(word)}"
-    try:
-        r = remote.run(h, f"[ -e {d} ] && {{ echo exists; exit 3; }}; mkdir -p {d} && git -C {d} init -q && echo made",
-                       retry_down=True)
-    except remote.RemoteError as e:
-        _err(str(e))
+    where, err = agy.create_project(h, word)
+    if err:
+        _err(err)
         return False
-    if r.returncode != 0:
-        _err(f"'{word}' was not created on {h['name']}: " + ("it exists" if r.returncode == 3
-                                                               else (r.stderr or r.stdout).strip()[-300:]))
-        return False
-    _say(f"created project '{word}' on {h['name']} ({root}/{word}, git)")
+    _say(f"created project '{word}' on {h['name']} ({where}, git)")
     _READS = None
     return True
 

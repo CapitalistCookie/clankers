@@ -29,6 +29,7 @@ The unit of `timeout` is seconds. A value of 5000 gives the hook 83 minutes, not
 | PreToolUse | `TaskCreate\|TaskUpdate` | none | `task-payload-gate.py` | 30 | Limits the size of the task registry, because each reminder sends the full registry again. |
 | PreToolUse | `Monitor\|CronCreate` | none | `watch-gate.py` | 10 | Enforces global rule 25, the orchestrator wake economy (see the next section). |
 | PreToolUse | `SendMessage` | none | `agent-message-gate.py` | 10 | Global rule 30: blocks a subagent's or teammate's send to a stopped teammate; `CLANKER_AGENT_MESSAGES=lead-only` blocks every send but to the lead (see "Agent messages"). |
+| PermissionRequest | `Bash` | none | `rm-prompt-gate.py` | 10 | A delete never stops a session: when a dialog about an `rm` or `rmdir` is about to open, the hook denies the command and tells the agent to move the files to trash with literal paths, and to list what is left in its final report. An `rm` that raises no dialog is not affected. |
 | PostToolUse | `Bash` | `Bash(git *)` | `post-build-review-reminder.sh` | 5 | After `git commit` or `git push`, asks for comments and concerns. |
 | PostToolUse | `Bash` | `Bash(git commit *)` | `closure-claim-verifier.sh` | 10 | Warns when a commit claims a closure but shows no integration-test evidence. |
 | PostToolUse | `Skill` | none | `clanker-dist/skill-tracker.sh` | 5 | Records which skills run (telemetry only). |

@@ -514,6 +514,55 @@ def test_web_new_session_requires_an_account(box, monkeypatch):
     assert "w1-cc:" + box.proj in open(os.path.join(box.home, ".tmux-startup.sh")).read()   # kept
 
 
+def test_web_new_session_creates_a_new_project(box, monkeypatch):
+    # owner 2026-12-22: "there is no way to create a new project when creating a session"
+    serve = _import_serve()
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    _use_box_env(box, monkeypatch)
+    here = lambda n: os.path.join(box.home, "projects", n)
+
+    async def main():
+        app = web.Application()
+        app.router.add_post("/api/session/new", serve.handle_session_new)
+        app.router.add_get("/api/projects", serve.handle_projects)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+
+        async def post(**body):
+            r = await client.post("/api/session/new", json=dict({"new_project": True, "account": "a3"}, **body))
+            return r.status, await r.json()
+        try:
+            for name in ("", "  ", "../..", "!!"):
+                st, d = await post(project=name)
+                assert st == 400 and "name the new project" in d["error"], name
+            st, d = await post(project="bootproj")
+            assert st == 409 and "already exists: choose it" in d["error"]
+            os.makedirs(here("plain-dir"))                     # a directory that is no project: not adopted
+            st, d = await post(project="plain-dir")
+            assert st == 409 and "clanker adopt plain-dir" in d["error"] and os.listdir(here("plain-dir")) == []
+            # everything that can refuse the session is checked before anything is created
+            st, d = await post(project="idea-x", account="")
+            assert (st, d["error"]) == (400, "choose an account") and not os.path.exists(here("idea-x"))
+            st, d = await post(project="idea-x", name="x-agy")
+            assert st == 400 and not os.path.exists(here("idea-x"))
+            # a session that does not start leaves the project, and the answer says so
+            st, d = await post(project="half", account="a2")
+            assert st == 400 and d["project_created"] == "half" and "was created, but its session" in d["error"]
+            st, d = await post(project=" My new idea! ")
+            assert st == 200 and (d["project"], d["session"]) == ("My-new-idea", "My-new-idea-cc"), d
+            names = [p["name"] for p in (await (await client.get("/api/projects")).json())["projects"]]
+            assert {"My-new-idea", "half"} <= set(names)
+        finally:
+            await client.close()
+
+    asyncio.run(main())
+    assert os.path.isdir(os.path.join(here("My-new-idea"), ".git"))
+    assert os.path.isfile(os.path.join(here("My-new-idea"), "CLAUDE.md"))
+    recs = box.records(box.a3_real)
+    assert len(recs) == 1 and recs[0]["cwd"] == here("My-new-idea")    # Claude runs in the new project
+
+
 # ─── statusline + F5 refresher ─────────────────────────────────────────────
 
 def _load(path, name):

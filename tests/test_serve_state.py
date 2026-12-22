@@ -156,7 +156,7 @@ def test_craft_priorities_and_titles():
     t, p, _, _ = _craft_notification("eigenstate", ERROR_BANNER)
     assert p == "high" and "erroring" in t
     t, p, _, body = _craft_notification("eigenstate", PLAIN_PROMPT)
-    assert p == "high" and "your turn" in t
+    assert p == "default" and "your turn" in t
     assert "Done" in body  # the content line, not a box-drawing row
 
 
@@ -298,7 +298,7 @@ def test_ping_uses_the_record_and_transcript(tmp_path):
     assert t == "learnharness finished — your turn" and "Shared limits" in body
     entry([{"type": "text", "text": "Both commits are local.\nShould I pass the items to their sessions?"}])
     t, p, _, body = _craft_notification("learnharness", "", rec=rec)
-    assert (t, p, body) == ("learnharness: asks you", "default", "Should I pass the items to their sessions?")
+    assert (t, p, body) == ("learnharness: asks you", "high", "Should I pass the items to their sessions?")
     q = "CT 129 (voice) has been stopped since Nov 17. Should I restart it again as part of this deploy?"
     entry([{"type": "tool_use", "name": "AskUserQuestion", "input": {"questions": [{"question": q}, {"question": "x?"}]}}])
     t, p, _, body = _craft_notification("learnharness", "it again as part of this deploy?\n 1. Yes\n 2. No",
@@ -340,6 +340,36 @@ def test_gate_send_delivers_retries_and_never_sends_a_muted_ping(monkeypatch):
     assert posted == ["comms: asks you"] * 2 and last == {"comms": 30}
     run({"comms": ask}, 40)
     assert len(posted) == 2                                      # the same question: once
+
+
+def test_a_finished_cc_turn_is_delivered_when_only_fan_outs_are_muted(monkeypatch):
+    # 2026-12-22: the mute "your turn|fanned out" dropped every finished cc turn, while agy's own mute let them through
+    import asyncio
+    import serve
+    from pings import PingGate
+    monkeypatch.setenv("CLANKER_NTFY_MUTE", "fanned out")
+    monkeypatch.delenv("CLANKER_AGY_NTFY_MUTE", raising=False)
+    posted = []
+
+    async def fake_post(http, title, priority, tags, body, now, muted_until):
+        posted.append((title, priority))
+        return True, muted_until
+
+    monkeypatch.setattr(serve, "_post_ntfy", fake_post)
+    ping = _craft_notification("comms", PLAIN_PROMPT)
+    asyncio.run(serve._gate_send(PingGate(), None, {"comms": ping}, 0, 0.0, {}))
+    assert posted == [("comms finished — your turn", "default")]
+    assert serve._ntfy_muted("comms: 2 agent(s) fanned out") is True
+
+
+def test_cc_and_agy_pings_have_the_same_priority(monkeypatch):
+    import serve
+    import turns
+    for state, detail, text in (("done", "", "All green."), ("waiting", "question", "Ship it?")):
+        monkeypatch.setattr(turns, "claude_rest", lambda rec, s=state, t=text: (s, t))
+        cc = _craft_notification("p", "", rec={"status": "idle"})
+        agy = serve._craft_agy_notification({"name": "p", "state": state, "substate": detail, "detail": text})
+        assert (cc[1], cc[3]) == (agy[1], agy[3])
 
 
 def test_session_ping_falls_back_to_the_screen_when_the_record_breaks(monkeypatch):

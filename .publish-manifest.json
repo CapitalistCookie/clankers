@@ -38,6 +38,7 @@
   "hooks/harness/post-build-review-reminder.sh",
   "hooks/harness/pre-commit-verification.sh",
   "hooks/harness/pretooluse-bash-dispatch.sh",
+  "hooks/harness/rm-prompt-gate.py",
   "hooks/harness/ssh-tunnel-port-guard.py",
   "hooks/harness/subagent-delivery-gate.py",
   "hooks/harness/task-payload-gate.py",
@@ -184,6 +185,7 @@
   "tests/test_all.py",
   "tests/test_analyze_rewrites.py",
   "tests/test_briefing.py",
+  "tests/test_cc_ntfy.py",
   "tests/test_cleanup_memory.py",
   "tests/test_cli.py",
   "tests/test_cli_ux.py",
@@ -215,6 +217,7 @@
   "tests/test_propose.py",
   "tests/test_publishcmd.py",
   "tests/test_reader.py",
+  "tests/test_rm_prompt_gate.py",
   "tests/test_schedules.py",
   "tests/test_serve_state.py",
   "tests/test_serve_ws.py",
@@ -237,5 +240,5 @@
   "tools/archive-transcripts.sh",
   "tools/hooktax.sh"
  ],
- "source_commit": "c51afa7"
+ "source_commit": "58ee63c"
 }

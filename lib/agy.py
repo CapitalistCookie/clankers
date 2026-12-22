@@ -832,6 +832,22 @@ def local_names():
     return names
 
 
+def create_project(h, name):
+    """(directory, error): a new project on host h: <projects_root>/<name>, git init. A
+    directory that exists is refused."""
+    root = h.get("projects_root") or "~/projects"
+    d = f"{_root_word(root)}/{remote.q(name)}"
+    try:
+        r = remote.run(h, f"[ -e {d} ] && {{ echo exists; exit 3; }}; mkdir -p {d} && git -C {d} init -q && echo made",
+                       retry_down=True)
+    except remote.RemoteError as e:
+        return None, str(e)
+    if r.returncode != 0:
+        return None, f"'{name}' was not created on {h['name']}: " + (
+            "it already exists" if r.returncode == 3 else (r.stderr or r.stdout).strip()[-300:])
+    return f"{root}/{name}", None
+
+
 def start(host_name, project, label=(), prompt=None, resume=None):
     """Start agy in a new tmux session on host `host_name`, in the project's
     directory there. Returns (name or None, message)."""

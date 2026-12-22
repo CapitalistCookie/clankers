@@ -77,6 +77,21 @@ def projects():
     return out
 
 
+def create_project(name):
+    """(path, error): a NEW project here, as `clanker project create <name>` makes it
+    (~/projects/<name>, git, registered, scaffolded). A project or a directory that
+    exists is refused, never adopted: the caller asked for a new one."""
+    if name in projects():
+        return None, f"project '{name}' already exists: choose it in the list"
+    path = os.path.expanduser(f"~/projects/{name}")
+    if os.path.lexists(path):
+        return None, f"{path} already exists but is not a project: clanker adopt {name}"
+    from adopt import adopt
+    adopt(name, new=True)                 # its doctor fails until the repo has a remote: fine here
+    made = projects().get(name)
+    return (made, None) if made else (None, f"project '{name}' was not created (the reason is in the log)")
+
+
 def _under(path, root):
     return path == root or path.startswith(root.rstrip("/") + "/")
 

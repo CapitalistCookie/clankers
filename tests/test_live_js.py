@@ -597,7 +597,8 @@ const el = (id) => sandbox.document.getElementById(id);
 const dispatchKey = (key) => (docHandlers.keydown || []).forEach(fn => fn({ key, preventDefault() {}, stopPropagation() {} }));
 const results = [];
 function check(name, cond) { results.push({ name, ok: !!cond }); }
-""" + body + _REPORT
+(async () => {
+""" + body + _REPORT + "\n})().catch(e => { console.error(e); process.exit(1); });\n"
 
     with tempfile.NamedTemporaryFile("w", suffix="-fulljs-test.js", delete=False) as f:
         f.write(src)
@@ -885,4 +886,55 @@ def test_backdrop_click_dismisses_floating_windows_without_drag_false_close():
     assert out["total"] == 12
 
 
+def test_new_session_form_offers_a_new_project():
+    """Owner 2026-12-22: "there is no way to create a new project when creating a session"."""
+    out = _run_full_js("""
+    const calls = [];
+    const alerts = [];
+    let answer = { ok: true, session: 'my-idea-cc', project: 'my-idea' };
+    let list = { projects: [{ name: 'alpha' }], agy_hosts: ['h1', 'h2'] };
+    sandbox.alert = (m) => alerts.push(m);
+    sandbox.fetch = async (url, o) => {
+      calls.push([url, o && o.body ? JSON.parse(o.body) : null]);
+      const body = url.startsWith('/api/projects') ? list
+        : url.startsWith('/api/session/new') ? answer : { enabled: false, slots: [] };
+      return { ok: !body.error, status: body.error ? 400 : 200, json: async () => body };
+    };
+    const tick = () => new Promise(r => setTimeout(r, 5));
+    const posted = () => calls.filter(c => c[0] === '/api/session/new').map(c => c[1]);
+    const sel = el('newsess-project');
+    Object.defineProperty(sel, 'options', { get() { return sel.children; } });
+    Object.defineProperty(sel, 'innerHTML', { set() { sel.children = [sandbox.document.createElement('option')]; }, get() { return ''; } });
+    Object.defineProperty(sel, 'selectedOptions', { get() { return sel.children.filter(o => o.value === sel.value); } });
+    const row = () => el('newsess-newproj-row').style.display;
+    el('newsess-agent').value = 'cc';
 
+    sandbox.openNewSession(); await tick();
+    check('offered first', sel.children[1].value === '+new' && sel.children[1].textContent === '+ New project…');
+    check('listed projects follow', sel.children[2].value === 'alpha');
+    check('hidden until chosen', row() === 'none');
+
+    sel.value = '+new'; sandbox.syncNewProject(true);
+    check('name field shown', row() === '');
+    await sandbox.createNewSession();
+    check('a name is required', alerts.length === 1 && alerts[0].includes('Name the new project') && posted().length === 0);
+
+    el('newsess-newproj').value = ' my idea! '; sandbox.syncNewProject();
+    check('says what it creates', el('newsess-newproj-note').textContent.includes('~/projects/my-idea '));
+    el('newsess-shell').checked = true; sandbox.syncNewSessionShell();
+    check('a bare shell has no project', row() === 'none');
+    el('newsess-shell').checked = false; sandbox.syncNewSessionShell();
+
+    answer = { error: 'no slot', project_created: 'my-idea' };
+    list = { projects: [{ name: 'alpha' }, { name: 'my-idea' }], agy_hosts: ['h1', 'h2'] };
+    await sandbox.createNewSession(); await tick();
+    const p = posted()[0];
+    check('posted', p.new_project === true && p.project === 'my-idea' && !('host' in p));
+    check('a retry picks the project that was made', sel.value === 'my-idea' && row() === 'none');
+
+    el('newsess-agent').value = 'agy';
+    sandbox.syncNewSessionAgent(); await tick();
+    const news = sel.children.filter(o => o.value === '+new');
+    check('one per agy host', news.length === 2 && news[1].textContent === '+ New project on h2…' && news[1].dataset.host === 'h2');
+    """)
+    assert out["total"] == 10

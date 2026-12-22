@@ -557,14 +557,22 @@ def test_web_new_session_starts_agy_on_its_host(host, monkeypatch):
             assert r.status == 409 and "already exists" in (await r.json())["error"]
             r = await post({"agent": "agy", "project": "music-bot", "name": "review"})
             assert r.status == 200 and (await r.json())["session"] == "review-agy"
+            # owner 2026-12-22: a new project from the form, on the host
+            r = await post({"agent": "agy", "project": "music-bot", "new_project": True})
+            assert r.status == 409 and "already exists on gemini" in (await r.json())["error"]
+            r = await post({"agent": "agy", "project": "new idea", "new_project": True, "host": "gemini"})
+            d = await r.json()
+            assert r.status == 200 and (d["project"], d["session"]) == ("new-idea", "new-idea-agy"), d
         finally:
             await client.close()
 
     asyncio.run(main())
     paths = host.remote_tmux("list-sessions", "-F", "#{session_name} #{session_path} #{@clanker_slot}").stdout.split("\n")
     want = os.path.join(host.home, "projects", "music-bot")
-    assert sorted(p for p in paths if p) == [f"music-bot-agy {want} agy", f"review-agy {want} agy"]
-    for n in ("music-bot-agy", "review-agy"):
+    new = os.path.join(host.home, "projects", "new-idea")
+    assert sorted(p for p in paths if p) == [f"music-bot-agy {want} agy", f"new-idea-agy {new} agy", f"review-agy {want} agy"]
+    assert os.path.isdir(os.path.join(new, ".git"))
+    for n in ("music-bot-agy", "review-agy", "new-idea-agy"):
         assert host.clanker("close", n, "-y").returncode == 0
 
 

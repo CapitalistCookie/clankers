@@ -49,7 +49,8 @@ def asks(text):
     lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
     for ln in reversed(lines[-QUESTION_LINES:]):
         s = _TRAIL.sub("", ln)
-        m = re.search(r"([^.!?:\n]*\?)(?=\s|$)", s)
+        # a dot inside a word ("CLAUDE.md", "v0.7.0") does not end the sentence
+        m = re.search(r"((?:[^.!?:\n]|\.(?=\w))*\?)(?=\s|$)", s)
         if m and len(m.group(1).strip()) > 3:
             q = m.group(1).strip(" -*>#")
             return q[:200]

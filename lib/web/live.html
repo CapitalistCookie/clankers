@@ -92,7 +92,12 @@
     </div>
     <div id="newsess-project-row">
       <label class="row" for="newsess-project">Project</label>
-      <select id="newsess-project"><option value="">— choose a project —</option></select>
+      <select id="newsess-project" onchange="syncNewProject(true)"><option value="">— choose a project —</option></select>
+    </div>
+    <div id="newsess-newproj-row" style="display:none">
+      <label class="row" for="newsess-newproj">New project name</label>
+      <input type="text" id="newsess-newproj" maxlength="40" placeholder="my-new-project" autocomplete="off" autocapitalize="off" spellcheck="false" oninput="syncNewProject()">
+      <div class="hint" id="newsess-newproj-note"></div>
     </div>
     <label class="row" for="newsess-name">Name (optional)</label>
     <input type="text" id="newsess-name" placeholder="the project's name" autocomplete="off" autocapitalize="off" spellcheck="false">

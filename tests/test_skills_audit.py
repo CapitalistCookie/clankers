@@ -11,7 +11,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -22,7 +22,17 @@ sys.path.insert(0, os.path.join(REPO, "lib"))
 
 import skills_audit as sa  # noqa: E402
 
-NOW = datetime(2026, 9, 24, tzinfo=timezone.utc)
+# The CLI tests read the real clock, so the fixture's dates are relative to today: fixed
+# September 2026 dates went past the 90-day stale line and turned "active" into "stale".
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def ago(days):
+    return NOW - timedelta(days=days)
+
+
+def stamp(days):
+    return ago(days).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def write(path, text):
@@ -53,13 +63,13 @@ def box(tmp_path, monkeypatch):
     skill(str(alpha / ".claude" / "skills"), "alpha-stale", "x" * 400)
     skill(str(alpha / ".claude" / "skills"), "dir-name", "matched by its front-matter name", fm_name="fm-name")
     skill(str(beta / ".claude" / "skills"), "beta-cc-only", "counted only by Claude Code")
-    rows = [{"timestamp": "2026-09-20T10:00:00Z", "project": "global", "skill": "user-active"},
-            {"timestamp": "2026-09-21T10:00:00Z", "project": "alpha", "skill": "user-active"},
-            {"timestamp": "2026-05-01T10:00:00Z", "project": "alpha", "skill": "alpha-stale"},
-            {"timestamp": "2026-09-01T10:00:00Z", "project": "alpha", "skill": "fm-name"}]
-    write(str(data / "raw" / "skills" / "2026-09-21.jsonl"), "\n".join(json.dumps(r) for r in rows) + "\n")
-    cc = {"skillUsage": {"user-active": {"usageCount": 5, "lastUsedAt": 1790000000000},
-                         "beta-cc-only": {"usageCount": 3, "lastUsedAt": int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)}}}
+    rows = [{"timestamp": stamp(4), "project": "global", "skill": "user-active"},
+            {"timestamp": stamp(3), "project": "alpha", "skill": "user-active"},
+            {"timestamp": stamp(146), "project": "alpha", "skill": "alpha-stale"},
+            {"timestamp": stamp(23), "project": "alpha", "skill": "fm-name"}]
+    write(str(data / "raw" / "skills" / f"{ago(3):%Y-%m-%d}.jsonl"), "\n".join(json.dumps(r) for r in rows) + "\n")
+    cc = {"skillUsage": {"user-active": {"usageCount": 5, "lastUsedAt": int(ago(2).timestamp() * 1000)},
+                         "beta-cc-only": {"usageCount": 3, "lastUsedAt": int(ago(266).timestamp() * 1000)}}}
     write(str(claude / ".claude.json"), json.dumps(cc))
     registry = write(str(tmp_path / "registry.yaml"),
                      f"projects:\n  alpha:\n    archetype: tool\n    path: {alpha}\n"
@@ -87,7 +97,7 @@ def test_verdicts_and_both_counters(box):
     assert a[("(user)", "user-active")]["verdict"] == "active"
     assert (a[("(user)", "user-active")]["tracker_uses"], a[("(user)", "user-active")]["cc_uses"]) == (2, 5)
     assert a[("(user)", "user-never")]["verdict"] == "never"
-    assert a[("alpha", "alpha-stale")]["verdict"] == "stale" and a[("alpha", "alpha-stale")]["last_use"] == "2026-05-01"
+    assert a[("alpha", "alpha-stale")]["verdict"] == "stale" and a[("alpha", "alpha-stale")]["last_use"] == f"{ago(146):%Y-%m-%d}"
     assert a[("alpha", "dir-name")]["tracker_uses"] == 1                   # joined by front-matter name
     assert a[("beta", "beta-cc-only")]["verdict"] == "stale" and a[("beta", "beta-cc-only")]["cc_uses"] == 3
 

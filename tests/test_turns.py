@@ -31,6 +31,8 @@ SYS = [{"type": "system", "subtype": "stop_hook_summary"}, {"type": "system", "s
     ("All green. Want me to restart and push?", "All green. Want me to restart and push?"[11:]),
     ("Done.\nWant me to update that line?\n- **Other projects:** none touched.", "Want me to update that line?"),
     ("Should I go ahead?**", "Should I go ahead?"),
+    ("**Decision for you:** should I add one line to CLAUDE.md? It would say: wait.", "should I add one line to CLAUDE.md?"),
+    ("Tagged. Deploy v0.7.0 now?", "Deploy v0.7.0 now?"),
     ("Pushed `569cea3`. Tests: 916 passed.", None),
     ("Ran `test -f x?` and it passed.", None),                         # inline code
     ("Report:\n```\nok?\n```\nAll good.", None),                       # fenced code

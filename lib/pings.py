@@ -1,7 +1,8 @@
 """When a due ping goes out (owner 2026-11-30: "do the pings but make them bullet proof").
 
 The notifier (lib/serve.py monitor_sessions) decides WHEN a session's wait earns a
-ping: an observed working→waiting edge, a 12 s debounce, once per episode. This
+ping: an observed working→waiting edge, a 12 s debounce (none for a dialog, an error
+or a usage limit), once per episode. This
 decides what happens to a ping that is due, so that none is lost and none is noise:
 
 - muted      a title matching CLANKER_NTFY_MUTE (the operator's "your turn|fanned
