@@ -8,9 +8,11 @@ change, at most every 300 ms, and stops a run after 5 s; its stdout is the statu
 (antigravity.google/docs/cli/statusline).
 
 Rows, same order and colours as Claude's: LIMITS [CTX] [5H] [7D] + 5-hour sparkline · TOKENS [IN] [OUT] [CACHE] ·
-CONFIG model · effort · cost · agent state · WHERE user@host·slot · cwd · branch · plan · email.
+CONFIG model · effort · cost · cycle_mode · agent state · WHERE user@host·slot · cwd · branch · plan · email.
+Each row degrades strictly within itself so segments never jump across rows on state changes.
 5H / 7D are the tightest of agy's quota buckets of that kind, as percent USED (1 - remaining_fraction), so the
-meters read like Claude's. Colours are the terminal's ANSI 16 (gruvbox-material through the terminal, rule 21).
+meters read like Claude's. Colours use the terminal's ANSI 16 (gruvbox-material through the terminal, rule 21) plus
+perceptual xterm-256 index 173 for orange (#e78a4e from palette.json).
 
 Side effect, for clanker on the controlling box: the payload is written, with the tmux pane it ran in, to
 ~/.cache/agy-state/<pane>.json (one JSON line, atomic). `clanker ls` and the dashboard read those files over ssh.
@@ -26,8 +28,9 @@ from datetime import datetime
 
 RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
 GREEN, YELLOW, RED, BLUE, CYAN = "\033[32m", "\033[33m", "\033[91m", "\033[94m", "\033[36m"
-PINK, MAGENTA, ORANGE = "\033[95m", "\033[35m", "\033[38;5;208m"
-LABEL = DELTA = "\033[38;5;244m"
+PINK, MAGENTA, ORANGE = "\033[95m", "\033[35m", "\033[38;5;173m"
+LABEL = DELTA = "\033[90m"
+EFFORT_SUFFIX_RE = re.compile(r"\s*\((low|medium|high|xhigh|max)\)\s*$", re.I)
 
 STATE_DIR = os.path.expanduser("~/.cache/agy-state")
 HIST = os.path.expanduser("~/.cache/agy-statusline-hist.json")
@@ -176,6 +179,8 @@ def git_branch(cwd):
                 line = open(os.path.join(g, "HEAD")).read().strip()
             elif os.path.isfile(g):
                 gitdir = open(g).read().strip().split("gitdir: ", 1)[-1]
+                if not os.path.isabs(gitdir):
+                    gitdir = os.path.join(d, gitdir)
                 line = open(os.path.join(gitdir, "HEAD")).read().strip()
             else:
                 line = None
@@ -201,14 +206,6 @@ def cells(text):
             continue
         n += 2 if unicodedata.east_asian_width(ch) in ("W", "F") or any(a <= o <= b for a, b in WIDE_U16) else 1
     return n
-
-
-def bar(pct, col, n=5):
-    try:
-        k = max(0, min(n, int(round(float(pct) / 100.0 * n))))
-    except Exception:
-        return DIM + "□" * n + RESET
-    return col + "■" * k + DIM + "□" * (n - k) + RESET
 
 
 def history(key, pct):
@@ -237,25 +234,45 @@ def row_cells(row):
     return sum(cells(s) for s in row) + SEP_CELLS * max(0, len(row) - 1)
 
 
-def layout(groups, budget, max_rows=3):
-    groups = [[s for s in g if s] for g in groups]
-    if len(groups) <= max_rows and all(row_cells(g) <= budget for g in groups):
-        return [g for g in groups if g]
-    rows, cur, cur_w = [], [], 0
-    for seg in (s for g in groups for s in g):
-        w = cells(seg)
-        if w > budget:
-            continue
-        if cur and cur_w + SEP_CELLS + w > budget:
-            rows.append(cur)
-            cur, cur_w = [], 0
-            if len(rows) == max_rows:
-                return rows
-        cur.append(seg)
-        cur_w += (SEP_CELLS if len(cur) > 1 else 0) + w
-    if cur:
-        rows.append(cur)
-    return rows[:max_rows]
+def first_fit(candidates, budget):
+    """Pick the first candidate segment list for a single row that fits budget.
+    Never flattens across rows so semantic rows stay visually static."""
+    chosen = []
+    for row in candidates:
+        row = [s for s in row if s]
+        chosen = row
+        if row_cells(row) <= budget:
+            return row
+    out, w = [], 0
+    for seg in chosen:
+        sw = cells(seg)
+        need = sw + (SEP_CELLS if out else 0)
+        if out and w + need > budget:
+            break
+        out.append(seg)
+        w += need
+    return out
+
+
+def truncate_cwd(path, max_cells):
+    if cells(path) <= max_cells:
+        return path
+    if max_cells <= 2:
+        return "…"
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return path[:max_cells - 1] + "…"
+    kept = [parts[-1]]
+    for part in reversed(parts[:-1]):
+        cand = "…/" + "/".join([part] + kept)
+        if cells(cand) <= max_cells:
+            kept.insert(0, part)
+        else:
+            break
+    out = "…/" + "/".join(kept)
+    if cells(out) > max_cells:
+        out = "…" + parts[-1][-(max_cells - 1):]
+    return out
 
 
 # ── quota: agy's buckets → the 5H / 7D meters ──────────────────────────────────
@@ -312,6 +329,10 @@ def main():
     model = data.get("model") if isinstance(data.get("model"), dict) else {}
     model_name = model.get("display_name") or model.get("id") or "?"
     effort = str(model.get("effort") or "").upper()
+    m_eff = EFFORT_SUFFIX_RE.search(model_name)
+    if m_eff and (not effort or m_eff.group(1).upper() == effort):
+        effort = effort or m_eff.group(1).upper()
+        model_name = model_name[:m_eff.start()].rstrip()
     cost = (data.get("cost") or {}).get("total_usd")
     cwd_raw = (data.get("workspace") or {}).get("current_dir") or data.get("cwd") or os.getcwd()
     try:
@@ -319,7 +340,6 @@ def main():
     except (TypeError, ValueError):
         cols = 80
     budget = max(20, cols - RESERVE)
-    wide = cols >= 120
 
     meters = [("CTX", used_pct, None, 60, 70), ("5H", five[0], five[1], 50, 80), ("7D", seven[0], seven[1], 50, 80)]
 
@@ -328,18 +348,34 @@ def main():
             return float(m[1]) - m[4]
         except Exception:
             return -999
-    hot = max(meters, key=heat)[0]
+    resettable = [m for m in meters if m[2]]
+    hot = max(resettable, key=heat)[0] if resettable else None
 
-    def gauge(label, pct, reset, yellow_at, red_at, icon=None):
+    def gauge(label, pct, reset, yellow_at, red_at, icon=None, bar_n=5, show_when="none"):
         col = pct_color(pct, yellow_at, red_at)
-        txt = "?" if pct is None else f"{int(round(float(pct)))}%"
-        body = (icon or ICON.get(label, "")) + " " + label + " " + bar(pct, col) + " " + BOLD + txt + RESET
-        when = countdown(reset) if (label == hot and reset) else (fmt_reset(reset) if wide else "")
-        if when:
-            body += " " + when
+        p_val = None
+        if pct is not None:
+            try:
+                p_val = float(pct)
+            except Exception:
+                p_val = None
+        txt = " ?" if p_val is None else f"{int(round(p_val)):2d}%"
+        glyph = (icon or ICON.get(label, "")) + " " + label + " "
+        when = ""
+        if reset:
+            if show_when == "countdown":
+                when = countdown(reset)
+            elif show_when == "reset":
+                when = fmt_reset(reset)
+        tail = (" " + when) if when else ""
+        if p_val is None:
+            return DIM + "[" + LABEL + glyph + "□" * bar_n + " " + txt + tail + RESET + DIM + "]" + RESET
+        k = max(0, min(bar_n, int(round(p_val / 100.0 * bar_n))))
         if col == GREEN:
-            return DIM + "[" + body.replace(BOLD, "").replace(RESET, RESET + DIM) + "]" + RESET
-        return DIM + "[" + RESET + col + body.replace(RESET, RESET + col) + RESET + DIM + "]" + RESET
+            return (DIM + "[" + glyph + GREEN + "■" * k + RESET + DIM + "□" * (bar_n - k)
+                    + " " + txt + tail + "]" + RESET)
+        return (DIM + "[" + RESET + col + glyph + "■" * k + DIM + "□" * (bar_n - k)
+                + RESET + col + " " + BOLD + txt + RESET + col + tail + RESET + DIM + "]" + RESET)
 
     def bracket(inner):
         return DIM + "[" + RESET + inner + DIM + "]" + RESET
@@ -347,45 +383,111 @@ def main():
     def delta(n):
         return "" if not n else " " + DELTA + f"+{fmt_k(n)}" + RESET
 
-    limits = [gauge(*m) for m in meters] + [gauge(bid, used, reset, 50, 80, "◇") for bid, used, reset in other[:2]]
     spark = history("five_hour", five[0])
-    if spark:
-        limits.append(DIM + spark + RESET)
-    tokens = [bracket(LABEL + "IN " + RESET + fmt_k(total_in) + delta(cu_in)),
-              bracket(LABEL + "OUT " + RESET + RED + fmt_k(total_out) + RESET + delta(cu_out)),
-              bracket(LABEL + "CACHE " + RESET + ((YELLOW + "+" + fmt_k(cu_cc) + RESET + DIM + " / " + RESET) if cu_cc else "")
-                      + GREEN + fmt_k(cu_cr) + RESET)]
-    config = [CYAN + model_name + RESET]
-    if effort:
-        config.append(BOLD + effort_color(effort) + effort + RESET)
-    if cost:
-        try:
-            config.append(LABEL + ICON["cost"] + "%.2f" % float(cost) + RESET)
-        except Exception:
-            pass
-    col, word = AGENT.get(data.get("agent_state"), (MAGENTA, str(data.get("agent_state") or "?")))
-    state = col + word + RESET
-    if data.get("tool_confirmation_pending"):
-        state += " " + RED + BOLD + "⚠ confirm" + RESET
-    if data.get("pending_input_count"):
-        state += " " + YELLOW + "%d queued" % int(data["pending_input_count"]) + RESET
-    if data.get("cycle_mode"):
-        state += " " + LABEL + str(data["cycle_mode"]) + RESET
-    config.append(state)
+
+    def build_limits(bar_n=5, show_non_hot=True, show_other=True, show_spark=True, show_hot=True):
+        segs = []
+        for label, pct, reset, y_at, r_at in meters:
+            if label == hot and reset and show_hot:
+                sw = "countdown"
+            elif reset and show_non_hot:
+                sw = "reset"
+            else:
+                sw = "none"
+            segs.append(gauge(label, pct, reset, y_at, r_at, bar_n=bar_n, show_when=sw))
+        if show_other:
+            for bid, used, reset in other[:2]:
+                segs.append(gauge(bid, used, reset, 50, 80, icon="◇", bar_n=bar_n,
+                                  show_when="reset" if show_non_hot else "none"))
+        if show_spark and spark:
+            segs.append(DIM + spark + RESET)
+        return segs
+
+    row1 = first_fit([
+        build_limits(5, True, True, True, True),
+        build_limits(5, False, True, True, True),
+        build_limits(5, False, False, True, True),
+        build_limits(5, False, False, False, True),
+        build_limits(3, False, False, False, True),
+        build_limits(3, False, False, False, False),
+    ], budget)
+
+    def build_tokens(with_delta=True, with_cc=True, with_cache=True):
+        d_in = delta(cu_in) if with_delta else ""
+        d_out = delta(cu_out) if with_delta else ""
+        segs = [
+            bracket(LABEL + "IN " + RESET + fmt_k(total_in) + d_in),
+            bracket(LABEL + "OUT " + RESET + RED + fmt_k(total_out) + RESET + d_out),
+        ]
+        if with_cache:
+            cc = (YELLOW + "+" + fmt_k(cu_cc) + RESET + DIM + " / " + RESET) if (with_cc and cu_cc) else ""
+            segs.append(bracket(LABEL + "CACHE " + RESET + cc + GREEN + fmt_k(cu_cr) + RESET))
+        return segs
+
+    def build_config(with_mode=True, with_cost=True):
+        segs = [CYAN + model_name + RESET]
+        if effort:
+            segs.append(BOLD + effort_color(effort) + effort + RESET)
+        if with_cost and cost:
+            try:
+                segs.append(LABEL + ICON["cost"] + "%.2f" % float(cost) + RESET)
+            except Exception:
+                pass
+        if with_mode and data.get("cycle_mode"):
+            segs.append(LABEL + str(data["cycle_mode"]) + RESET)
+        col, word = AGENT.get(data.get("agent_state"), (MAGENTA, str(data.get("agent_state") or "?")))
+        state = col + word + RESET
+        if data.get("tool_confirmation_pending"):
+            state += " " + RED + BOLD + "⚠ confirm" + RESET
+        if data.get("pending_input_count"):
+            state += " " + YELLOW + "%d queued" % int(data["pending_input_count"]) + RESET
+        subs = data.get("subagents")
+        if isinstance(subs, list) and subs:
+            state += " " + BLUE + "%d sub" % len(subs) + RESET
+        segs.append(state)
+        return segs
+
+    row2 = first_fit([
+        build_tokens(True, True, True) + build_config(True, True),
+        build_tokens(False, True, True) + build_config(True, True),
+        build_tokens(False, False, True) + build_config(True, True),
+        build_tokens(False, False, True) + build_config(False, True),
+        build_tokens(False, False, False) + build_config(False, True),
+        build_config(False, False),
+    ], budget)
+
     ident = "%s@%s" % (os.environ.get("USER") or os.environ.get("LOGNAME") or "?", socket.gethostname().split(".")[0])
     slot = os.environ.get("CLANKER_SLOT")
     if slot:
         ident += DIM + "·" + RESET + GREEN + slot
     branch = git_branch(cwd_raw)
-    where = [GREEN + ident + RESET, PINK + shorten_home(cwd_raw) + RESET]
-    if branch:
-        where.append(YELLOW + ICON["branch"] + " " + branch + RESET)
-    acct = " ".join(x for x in (data.get("plan_tier"), data.get("email")) if x)
-    if acct:
-        where.append(LABEL + acct + RESET)
+    cwd_short = shorten_home(cwd_raw)
+    plan = data.get("plan_tier") or ""
+    email = data.get("email") or ""
+    acct_full = " ".join(x for x in (plan, email) if x)
 
-    for r in layout([limits, tokens + config, where], budget):
-        print(SEP.join(r))
+    def build_where(cwd_text, acct_text):
+        segs = [GREEN + ident + RESET, PINK + cwd_text + RESET]
+        if branch:
+            segs.append(YELLOW + ICON["branch"] + " " + branch + RESET)
+        if acct_text:
+            segs.append(LABEL + acct_text + RESET)
+        return segs
+
+    where_cands = []
+    if cols >= 140 and acct_full:
+        where_cands.append(build_where(cwd_short, acct_full))
+    if plan:
+        where_cands.append(build_where(cwd_short, plan))
+    where_cands.append(build_where(cwd_short, ""))
+    base_segs = [GREEN + ident + RESET] + ([YELLOW + ICON["branch"] + " " + branch + RESET] if branch else [])
+    cwd_budget = max(8, budget - row_cells(base_segs) - SEP_CELLS)
+    where_cands.append(build_where(truncate_cwd(cwd_short, cwd_budget), ""))
+    row3 = first_fit(where_cands, budget)
+
+    for r in (row1, row2, row3):
+        if r:
+            print(SEP.join(r))
 
 
 def _log_error():
