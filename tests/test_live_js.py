@@ -349,26 +349,30 @@ def test_scroll_paging_is_not_tracked():
     assert out["total"] == 2
 
 
-def test_a_pane_less_session_is_listed_but_opens_no_terminal():
+def test_a_pane_less_session_is_listed_and_opens_by_its_id():
     """A `claude` background job is a real session with no tmux pane, so
     /api/status sends it with target: null. It must reach the fleet list (it was
-    invisible until 2026-09-22) without leaving a card whose click does nothing:
-    openTerminal resolves a tmux session name, and a bg job has none."""
+    invisible until 2026-09-22). It opens by the id the server gives (`open_id`,
+    2026-12-23), never by its name, which is free text; without an id there is no click."""
     out = _run_js("""
     sandbox.renderLiveSessions([
       { session: 'orch-MS-9', command: 'claude', state: 'waiting', preview: 'a',
         target: 'blqc-build:1.1' },
       { session: 'Program T-000 day-0 verifications', command: 'claude',
         state: 'working', preview: 'claude attach 4f2ab19c', target: null, bg: true },
+      { session: 'Job two', command: 'claude', state: 'working', preview: 'b', target: null,
+        open_id: 'bg-4f2ab19c', open: 'attach' },
+      { session: 'Old game', command: 'claude', state: 'waiting', preview: 'c', target: null,
+        open_id: 'bg-5f2ab19c', open: 'read' },
     ]);
     const html = el('live-sessions').innerHTML;
     check('the pane session is listed', html.includes('orch-MS-9'));
     check('the bg session is listed too', html.includes('Program T-000'));
     check('the pane session opens its terminal',
           html.includes("openTerminal('orch-MS-9')"));
-    check('the bg session has no terminal click',
-          !html.includes("openTerminal('Program"));
-    check('and says why instead', html.includes('bg job'));
+    check('no click by name', !html.includes("openTerminal('Program") && !html.includes("openTerminal('Job"));
+    check('a click by id', html.includes("openTerminal('bg-4f2ab19c')") && html.includes("openTerminal('bg-5f2ab19c')"));
+    check('the kind is on the card', html.includes('>background<') && html.includes('>read only<'));
 
     // The waiting badge's shortcut is a pane-only path: it must skip a waiting
     // bg job and reach the next session that does have a terminal.
@@ -388,7 +392,7 @@ def test_a_pane_less_session_is_listed_but_opens_no_terminal():
     sandbox.openTerminal = realOpen;
     check('the pane session behind it still opens', opened === 'realpane');
     """)
-    assert out["total"] == 7
+    assert out["total"] == 8
 
 
 def test_done_and_asks_you_on_the_cards_and_the_badge():
@@ -586,6 +590,7 @@ vm.runInContext(`
     setLiveMode: (m, n) => { liveMode = m; liveName = n || 'sess'; },
     setLiveTerm: (t) => { liveTerm = t; },
     connectPty, connectView, openTerminal, closeTerminal, composeSend, wsScrollKey, viewScroll,
+    createLineScroller,
     setTerminalMode, toggleMobileMode, setLiveFilter, setLiveSearch, setLiveGroup,
     renderLiveSessions, toggleBrowserNotifications,
     setLastSessions: (s) => { _lastStatusSessions = s; },
@@ -938,3 +943,72 @@ def test_new_session_form_offers_a_new_project():
     check('one per agy host', news.length === 2 && news[1].textContent === '+ New project on h2…' && news[1].dataset.host === 'h2');
     """)
     assert out["total"] == 10
+
+
+def test_a_read_only_session_opens_its_transcript_and_nothing_else():
+    """A Claude outside tmux: Reader only, no socket, no typing, no reconnect loop."""
+    _run_full_js("""
+    const sessions = [{ session: 'Old game', command: 'claude', state: 'waiting', preview: 'c', target: null,
+                        open_id: 'bg-5f2ab19c', open: 'read' }];
+    S.setLastSessions(sessions);
+    FakeSocket.last = null;
+    S.openTerminal('bg-5f2ab19c');
+    check('its name is the title', el('terminal-title').textContent === 'Old game');
+    check('Reader', S.getLiveMode() === 'reader');
+    check('no socket', FakeSocket.last === null);
+    check('the page says why', el('terminal-body').children.some(c => (c.textContent || '').includes('outside tmux')));
+    S.setTerminalMode('pty');
+    check('Term is refused', S.getLiveMode() === 'reader' && FakeSocket.last === null);
+    S.closeTerminal();
+    S.openTerminal('other-cc');
+    check('the next session is not read only', FakeSocket.last && FakeSocket.last.url.includes('/ws/'));
+    S.closeTerminal();
+    """)
+
+
+def test_scrolling_moves_as_far_as_the_wheel_or_the_finger():
+    """2026-12-23, "scrolling feels off and not controllable": each wheel event sent 3 lines
+    or more, so 100 px of trackpad (25 events of 4 px) moved 75 lines. 17 px are one line."""
+    _run_full_js("""
+    let q = [], now = 1000;
+    sandbox.requestAnimationFrame = (fn) => { q.push(fn); return q.length; };
+    sandbox.cancelAnimationFrame = () => { q = []; };
+    const realNow = sandbox.Date.now;
+    sandbox.Date.now = () => now;
+    const frame = () => { const f = q; q = []; f.forEach(x => x()); };
+    let sent = [];
+    const sum = () => sent.reduce((a, b) => a + b, 0);
+    const make = () => { sent = []; return S.createLineScroller(() => 17, n => sent.push(n)); };
+
+    let s = make();
+    for (let i = 0; i < 25; i++) { s.wheel({ deltaY: 4, deltaMode: 0 }); frame(); }
+    check('25 trackpad events of 4 px: 5 lines, not 75', sum() === 5);
+    s = make(); s.wheel({ deltaY: 100, deltaMode: 0 }); frame();
+    check('a mouse notch of 100 px: 5 lines', sum() === 5);
+    s = make(); s.wheel({ deltaY: -3, deltaMode: 1 }); frame();
+    check('3 lines (deltaMode 1) up: 3 lines', sum() === -3);
+    s = make(); s.wheel({ deltaY: 16, deltaMode: 0 }); frame(); s.wheel({ deltaY: -17, deltaMode: 0 }); frame();
+    check('a turn answers at once', sum() === -1);
+
+    s = make(); s.touchStart(500, now); now += 200; s.touchMove(449, now); frame(); now += 200; s.touchEnd(now); frame();
+    check('a slow drag of 51 px: 3 lines and no glide', sum() === 3 && q.length === 0);
+    s = make(); s.touchStart(500, now);
+    for (let y = 480; y >= 400; y -= 20) { now += 16; s.touchMove(y, now); frame(); }
+    const dragged = sum(); s.touchEnd(now);
+    let n = 0; while (q.length && n < 500) { now += 16; frame(); n++; }
+    check('a flick glides on and stops by itself', sum() > dragged + 5 && n > 5 && n < 200);
+    s = make(); s.touchStart(500, now);
+    for (let y = 480; y >= 400; y -= 20) { now += 16; s.touchMove(y, now); frame(); }
+    s.touchEnd(now); now += 16; frame(); s.touchStart(300, now);
+    const held = sum(); for (let i = 0; i < 20; i++) { now += 16; frame(); }
+    check('a finger on the glass stops it', sum() === held);
+
+    sent = []; let at = 30;                       // View: a frame with 30 px left above it
+    const absorb = (px) => { const to = Math.min(30, Math.max(0, at + px)); const left = px - (to - at); at = to; return left; };
+    s = S.createLineScroller(() => 17, k => sent.push(k), absorb);
+    s.wheel({ deltaY: -81, deltaMode: 0 }); frame();
+    check('the frame first, the rest to the program', at === 0 && sum() === -3);
+    s.wheel({ deltaY: 47, deltaMode: 0 }); frame();
+    check('and the same on the way down', at === 30 && sum() === -2);
+    sandbox.Date.now = realNow;
+    """)

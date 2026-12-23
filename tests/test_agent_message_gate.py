@@ -9,9 +9,9 @@ as a subprocess with payloads shaped like the one captured on 2026-11-18
 agent_id is the caller's, tool_input has to/recipient/recipient_kind."""
 import json
 import os
+import resource
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -133,8 +133,11 @@ def test_a_broken_team_config_fails_open_and_is_logged(box):
 
 
 def test_runs_in_under_100_ms(box):
+    """Processor time, not clock time: on a box at load 60 to 110 the clock measured the
+    other jobs, and this test alone blocked 7 of 8 pushes (2026-12-23)."""
     _run(box, "perf")                                  # warm the page cache
-    t = time.monotonic()
+    used = lambda: sum(resource.getrusage(resource.RUSAGE_CHILDREN)[:2])
+    t = used()
     for _ in range(5):
         _run(box, "perf")
-    assert (time.monotonic() - t) / 5 < 0.1
+    assert 0 < (used() - t) / 5 < 0.1

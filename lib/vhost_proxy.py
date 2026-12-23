@@ -19,6 +19,7 @@ Configure via environment variables (typically a systemd drop-in under
         "extra_upstream_headers": {          # optional headers injected upstream (values may use "file:/path")
           "X-Proxy-Secret": "file:/run/secrets/upstream_secret"
         },
+        "allowed_users": ["admin"],          # optional: only these Clanker users; absent = each user, [] = nobody
         "extra_upstream_headers_file": "",   # optional JSON file of {header: value_or_file_ref} read at call time
         "show_in_nav": true                  # optional (default true): render /go/<slug> in header
       }
@@ -37,6 +38,8 @@ Security model:
     `(slug, host, user)`, consumed atomically at `https://<vhost>/_clanker_sso?ticket=...`
     to issue a host-only, vhost-scoped `clanker_proxy_session` cookie signed with a
     domain-separated subkey. A proxy cookie from vhost A cannot auth to vhost B or Clanker.
+  - `allowed_users` limits a vhost to named users: `/go/<slug>` mints no ticket for a different
+    user, and each proxied request checks the list again (a change of the list applies at once).
   - Clanker `/auth/logout` calls `revoke_user(user)` to immediately invalidate all
     previously issued `clanker_proxy_session` cookies for that user.
 """
@@ -103,6 +106,7 @@ _STRIP_IDENTITY_HEADERS = frozenset({
     "tailscale-user-profile-pic",
     "remote-user",
     "x-auth-user",
+    "forwarded",
 })
 
 _NON_HTML_PREFIXES = (
@@ -187,6 +191,22 @@ def _parse_extra_headers_map(raw_map, slug):
             continue
         parsed[name] = val
     return parsed
+
+
+def _parse_allowed_users(item, slug):
+    """None = each Clanker user. A list that is not correct allows nobody (fail-closed)."""
+    if "allowed_users" not in item:
+        return None
+    raw = item["allowed_users"]
+    if not isinstance(raw, list) or not all(isinstance(u, str) for u in raw):
+        log.warning("vhost %r: allowed_users must be a list of names; nobody has access", slug)
+        return frozenset()
+    return frozenset(raw)
+
+
+def user_allowed(cfg, user):
+    allowed = cfg.get("allowed_users")
+    return allowed is None or user in allowed
 
 
 def _read_headers_json_file(headers_file, slug):
@@ -355,6 +375,7 @@ def _parse_vhost_proxies(raw):
             "extra_upstream_origins": extra_origins,
             "extra_upstream_headers": _parse_extra_headers_map(item.get("extra_upstream_headers"), slug),
             "extra_upstream_headers_file": str(item.get("extra_upstream_headers_file") or "").strip(),
+            "allowed_users": _parse_allowed_users(item, slug),
             "show_in_nav": bool(item.get("show_in_nav", True)),
         })
     return out
@@ -794,6 +815,8 @@ def _build_upstream_headers(request, cfg, public_scheme, strip_ws=False):
         kl = k.lower()
         if kl in _HOP_BY_HOP or kl in _STRIP_IDENTITY_HEADERS or kl in extra_strip_lower:
             continue
+        if kl.startswith("x-forwarded-") and kl != "x-forwarded-for":
+            continue                # set below; the address list is kept, for the logs of the upstream
         if strip_ws and kl.startswith("sec-websocket-"):
             continue
         if kl == "cookie":
@@ -1054,6 +1077,8 @@ async def handle_go(request, cookie_secret, is_https_fn):
     cfg = find_by_slug(slug)
     if cfg is None:
         raise web.HTTPNotFound(text="Unknown shortcut")
+    if not user_allowed(cfg, user):
+        raise web.HTTPForbidden(text="Your Clanker account has no access to this page.")
 
     next_path = safe_next_path(request.query.get("next", "/"))
     ticket = mint_sso_ticket(cookie_secret, cfg["slug"], cfg["host"], user, next_path=next_path)
@@ -1153,6 +1178,12 @@ def make_vhost_middleware(get_cookie_secret, is_https_fn, build_id):
                 _apply_vhost_security_headers(resp, build_id, is_https)
                 return resp
             resp = web.json_response({"error": "Authentication required"}, status=401)
+            resp.headers["Cache-Control"] = "no-store, must-revalidate"
+            _apply_vhost_security_headers(resp, build_id, is_https)
+            return resp
+
+        if not user_allowed(cfg, user):
+            resp = web.json_response({"error": "This account has no access"}, status=403)
             resp.headers["Cache-Control"] = "no-store, must-revalidate"
             _apply_vhost_security_headers(resp, build_id, is_https)
             return resp

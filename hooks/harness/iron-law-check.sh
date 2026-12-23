@@ -108,13 +108,18 @@ if [ "${1:-}" = "--selftest" ]; then
   first_rc=$?
   printf '{"session_id":"selftest4","last_assistant_message":"prepush green, all tests pass"}' | bash "$0" >/dev/null 2>&1
   second_rc=$?
+  # PARETO (rule 35): a gain on one axis only -> 2; all three axes named -> 0
+  printf '{"session_id":"selftest5","last_assistant_message":"The page is now 3x faster."}' | bash "$0" >/dev/null 2>&1
+  gain_rc=$?
+  printf '{"session_id":"selftest6","last_assistant_message":"3x faster, the same output, memory not measured."}' | bash "$0" >/dev/null 2>&1
+  axes_rc=$?
   rm -f /tmp/.ironlaw-selftest* 2>/dev/null
-  if [ "$red_rc" -eq 2 ] && [ "$green_rc" -eq 0 ] && [ "$native_rc" -eq 2 ] \
+  if [ "$gain_rc" -eq 2 ] && [ "$axes_rc" -eq 0 ] && [ "$red_rc" -eq 2 ] && [ "$green_rc" -eq 0 ] && [ "$native_rc" -eq 2 ] \
      && [ "$cite_rc" -eq 0 ] && [ "$first_rc" -eq 2 ] && [ "$second_rc" -eq 0 ]; then
-    echo "iron-law selftest: RED->2, GREEN->0, NATIVE-RED->2, CITATION->0, ONCE-PER-SESSION 2then0 — PASS"
+    echo "iron-law selftest: RED->2, GREEN->0, NATIVE-RED->2, CITATION->0, ONCE-PER-SESSION 2then0, PARETO 2/0 — PASS"
     exit 0
   fi
-  echo "iron-law selftest FAIL (red=$red_rc/2 green=$green_rc/0 native=$native_rc/2 cite=$cite_rc/0 once=$first_rc/2,$second_rc/0)"
+  echo "iron-law selftest FAIL (red=$red_rc/2 green=$green_rc/0 native=$native_rc/2 cite=$cite_rc/0 once=$first_rc/2,$second_rc/0 pareto=$gain_rc/2,$axes_rc/0)"
   exit 1
 fi
 
@@ -211,16 +216,32 @@ if ! fired_marker host && printf '%s' "$msg" | grep -iqE '(deployed to (CT [0-9]
   fi
 fi
 
+# --- Pattern 5: a gain on one axis and silence on the others (global rule 35) ---
+# The same claim is named once, and at most 3 claims in a session.
+pareto=$(printf '%s' "$msg" | python3 "$HOOKS_DIR/pareto-gate.py" --claim 2>&1) \
+  || { hook_err $? "pareto-gate.py" "$pareto"; pareto=""; }
+if [ -n "$pareto" ]; then
+  claim_id=$(printf '%s' "$pareto" | cksum | cut -d' ' -f1)
+  pareto_fired=$(find /tmp -maxdepth 1 -name ".ironlaw-${session_guard}-pareto-*" 2>/dev/null | wc -l)
+  if fired_marker "pareto-$claim_id" || [ "$pareto_fired" -ge 3 ]; then
+    pareto=""
+  else
+    mark_fired "pareto-$claim_id"
+  fi
+fi
+
 # Telemetry: log every fire (silent or violating) to JSONL for efficacy tracking.
 LOG="$HOME/.claude/.self-improving-log.jsonl"
 session_id=$(printf '%s' "$input" | jq -r '.session_id // "unknown"' 2>/dev/null || echo unknown)
 ts=$(date -u +%FT%TZ)
 n="${#violations[@]}"
-printf '{"ts":"%s","hook":"iron-law-check","session_id":"%s","violations":%d}\n' "$ts" "$session_id" "$n" >> "$LOG" 2>/dev/null \
+printf '{"ts":"%s","hook":"iron-law-check","session_id":"%s","violations":%d,"pareto":%d}\n' "$ts" "$session_id" "$n" "$([ -n "$pareto" ] && echo 1 || echo 0)" >> "$LOG" 2>/dev/null \
   || hook_err $? "append $LOG"
 
 # No violations → silent success.
-[ "$n" -eq 0 ] && exit 0
+[ "$n" -eq 0 ] && [ -z "$pareto" ] && exit 0
+[ -n "$pareto" ] && printf '%s\n' "$pareto" >&2
+[ "$n" -eq 0 ] && exit 2
 
 # Emit violations on STDERR + exit 2 — the Stop-hook contract feeds stderr back
 # to the model on exit 2 (stdout on exit 2 is dropped by the strict validator).

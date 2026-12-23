@@ -875,7 +875,7 @@ def test_handle_view_remote_agy_streams_and_acks_input(monkeypatch):
             origin = f"http://{server.host}:{server.port}"
             ws = await client.ws_connect("/ws/view/proj-agy", headers={"Origin": origin})
             meta, _ = await _collect(ws, lambda f: f.get("type") == "meta")
-            assert meta == {"type": "meta", "tui": True, "ack": True, "agent": "agy"}
+            assert meta == {"type": "meta", "tui": True, "wheel": True, "ack": True, "agent": "agy"}
 
             frame, _ = await _collect(ws, lambda f: f.get("type") == "content")
             assert frame and "remote capture for proj-agy on agybox" in frame["data"]

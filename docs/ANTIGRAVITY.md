@@ -124,6 +124,13 @@ with its meters, "not signed in" and the email. Opening a card attaches over ssh
 -u attach` in a PTY, nothing created on either tmux); on a phone too (the reader and capture view read this box's tmux
 and Claude transcripts, so agy has the PTY only); no account-switch button on agy cards.
 
+**Pareto gate** (2026-12-23, global rule 35; the operator: "a standing rule for all cc and agy session ... make sure
+it's enforced"): `~/.gemini/GEMINI.md` holds the rule, and agy reads it again before each turn, so running sessions
+get it. `~/.gemini/config/hooks.json` runs a copy of `hooks/harness/pareto-gate.py`
+(`~/.gemini/config/hooks/pareto-gate.py`) for `Stop` and for `PreToolUse` of `invoke_subagent`. `clanker sync` does
+not manage this copy: after a change of the file, copy it to the host again. The payload keys are camelCase; a stop
+is held with `{"decision": "continue", "reason": ...}` on stdout and exit 0.
+
 ## 4. Walk (2026-11-20, CT 132, agy 1.5.13, not signed in)
 
 | Step | Result |

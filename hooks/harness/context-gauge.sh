@@ -68,6 +68,7 @@ if [ "${1:-}" = "--selftest" ]; then
   # The selftest drives interactive-run cases: a nested caller's env must not
   # silence them.
   unset CLAUDE_CODE_ENTRYPOINT CLANKER_INJECT_NESTED
+  export CLANKER_DATA=/dev/null/selftest        # a live notice must not speak in the selftest
   exec bash "$(dirname "$0")/tests/test_context_gauge.sh"
 fi
 
@@ -76,9 +77,16 @@ fi
 # use for a context reading, so the gauge exits before it reads stdin: no cat,
 # no stat, no python, no grounding line. CLANKER_INJECT_NESTED=1 keeps the
 # gauge on, as it keeps the start brief on.
+nested=""
 if [ "${CLAUDE_CODE_ENTRYPOINT:-}" = sdk-cli ] && [ -z "${CLANKER_INJECT_NESTED:-}" ]; then
-  exit 0
+  nested=1
 fi
+
+# Notices (2026-12-23): a text for running sessions, see session-notice.py. V is a new word at each change of the notices.
+# No notice: V is empty, for the cost of one open. Seen already: one more read. Only a change starts python.
+N="${CLANKER_DATA:-/data/clanker}/notices" V="" S=""
+{ read -r V < "$N/version"; } 2>/dev/null
+[ -z "$nested" ] || [ -n "$V" ] || exit 0
 
 PY="$(dirname "$0")/context-gauge.py"
 INPUT=$(cat)
@@ -106,6 +114,20 @@ esac
 case "$INPUT" in
   *'"agent_id"'*) agent=$(printf '%s' "$INPUT" | jq -r 'if type == "object" then (.agent_id // empty | tostring) else empty end' 2>/dev/null) || agent="" ;;
 esac
+
+if [ -n "$V" ]; then
+  sid=${INPUT:0:2000}
+  case "$sid" in *'"session_id":"'*) sid=${sid#*\"session_id\":\"}; sid=${sid%%\"*} ;; *) sid="" ;; esac
+  nkey="${sid//[^a-zA-Z0-9_-]/_}${agent:+.${agent//[^a-zA-Z0-9_-]/_}}"
+  { read -r S < "$N/seen/$nkey"; } 2>/dev/null
+  if [ -n "$sid" ] && [ "$S" != "$V" ]; then
+    HOOK_ERR_IN="$INPUT"
+    { err=$(python3 "$(dirname "$0")/session-notice.py" "$V" "$nkey" "$nested" 2>&1 1>&3 3>&-); rc=$?; } 3>&1
+    [ "$rc" -ne 3 ] || exit 0        # it spoke: one answer for each call, the gauge speaks at the next one
+    [ "$rc" -eq 0 ] || hook_err "$rc" "session-notice.py" "$err"
+  fi
+fi
+[ -z "$nested" ] || exit 0
 
 # Subagent payloads: resolution/grounding logic lives in python — always run it
 # on the first sighting; afterwards python's cache (keyed by agent) enables skips.

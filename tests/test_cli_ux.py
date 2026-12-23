@@ -519,7 +519,12 @@ def test_ctrl_c_during_a_switch_waits_until_it_is_done(box):
     p = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "clanker"), "open", "sw2", "a3", "-d", "-y"],
                          cwd=box.proj, env=dict(box.env, FAKE_CLAUDE_REGISTER_DELAY="4"),
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
-    time.sleep(2.5)                                        # Claude has stopped; the relaunch waits
+    # Claude has stopped; the relaunch waits 4 s. (A fixed sleep was too short on a busy box:
+    # the Ctrl-C came before the switch began, where it rightly just cancels.)
+    end = time.time() + 40
+    while box.records(box.a1) and time.time() < end:
+        time.sleep(0.05)
+    assert not box.records(box.a1), "Claude never stopped"
     p.send_signal(signal.SIGINT)
     out, err = p.communicate(timeout=60)
     assert p.returncode == 0, out + err

@@ -27,7 +27,7 @@ import claude_registry
 STATE = {"busy": "working", "shell": "working", "idle": "waiting", "waiting": "decision"}
 # Most urgent first: what needs you, then what runs, then what is finished.
 RANK = {"decision": 0, "waiting": 1, "error": 2, "limit": 3, "starting": 4, "working": 5,
-        "unknown": 6, "done": 7, "shell": 8}
+        "unknown": 6, "away": 6, "done": 7, "shell": 8}
 NEEDS_YOU = ("decision", "waiting", "error", "limit")
 STUCK_S = 12 * 3600       # "working" this long without a status change: probably stuck
 SHELLS = ("bash", "zsh", "sh", "dash", "fish")
@@ -192,7 +192,7 @@ def usage(sl, fleet_rows=()):
 # rule 21 — never a retyped hex). Without the file: the terminal's own 16 colours.
 ROLE = {"decision": "orange", "waiting": "yellow", "working": "green", "starting": "blue",
         "error": "red", "limit": "orange", "done": "blue",
-        "stuck": "red", "unknown": "grey", "shell": "grey", "dim": "grey",
+        "stuck": "red", "unknown": "grey", "away": "grey", "shell": "grey", "dim": "grey",
         "ok": "green", "warn": "yellow", "hot": "red"}
 ANSI16 = {"red": "31", "orange": "33", "yellow": "33", "green": "32", "blue": "34", "grey": "90"}
 
@@ -353,9 +353,13 @@ def render_rows(rs, now, show_shells=False, paint=None):
     if loose:
         foot.append(f"— = outside every project ({loose} Claude session(s)); new sessions always start in one")
     if any(r.get("agy") for r in shown):
-        foot.append("AGENT: cc = Claude Code on this box · agy = Antigravity CLI on its host, no account (clanker cc <project> a3 · clanker agy <project>)")
+        foot.append("AGENT: cc = Claude Code on this box · agy = Antigravity CLI on its host"
+                    + (" (clanker cc <project> a3 · clanker agy <project> g2)" if any(r.get("agy") and r["slots"] for r in shown)
+                       else ", no account (clanker cc <project> a3 · clanker agy <project>)"))
     if any(r["state"] == "unknown" and not r.get("agy") for r in shown):
         foot.append("unknown = Claude runs but wrote no registry record (an old Claude Code?)")
+    if any(r["state"] == "away" for r in shown):
+        foot.append("away = its machine does not answer; its transcript is here: clanker open <session> <account> continues the work")
     if any(r["state"] == "unknown" and r.get("agy") for r in shown):
         foot.append("unknown = agy runs but its statusline wrote no state (clanker sync --host <host> --apply)")
     if any(r["stuck"] for r in shown):
@@ -389,7 +393,7 @@ def summary(shown, paint=None):
     if need:
         what = ", ".join(f"{n[k]} {k}" for k in NEEDS_YOU if n.get(k))
         parts.append(paint(f"{need} need you", "waiting") + f" ({what})")
-    for k in ("starting", "working", "unknown", "done"):
+    for k in ("starting", "working", "unknown", "away", "done"):
         if n.get(k):
             parts.append(paint(f"{n[k]} {k}", k))
     return " · ".join(parts) if parts else "no agent sessions"

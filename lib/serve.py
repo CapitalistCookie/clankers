@@ -13,11 +13,13 @@ import pty
 import fcntl
 import re
 import secrets
+import shlex
 import signal
 import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import uuid
 from collections import defaultdict
@@ -918,8 +920,12 @@ def paneless_sessions(registry, matched_pids, annotate=None):
     all: it is a real session — named, with a cwd and a status, reached with
     `claude attach <jobId>` — that a listing built from tmux panes cannot see.
     The BLQC governance session ran for days invisible to this dashboard for
-    exactly that reason (2026-09-22). `target` is None, and that is the client's
-    signal that the card has no terminal to open (lib/web/live.js).
+    exactly that reason (2026-09-22). `target` is None: there is no pane.
+
+    `open_id` is the name the page opens it by (the session's own name is free
+    text), `open` how: "attach" (a background job: `claude attach` in a hidden
+    tmux session, _bg_home) or "read" (a Claude started in a terminal outside
+    tmux: nothing can type into it from here, its transcript can be read).
 
     `matched_pids` are the record pids a listed pane already accounts for.
     """
@@ -932,7 +938,9 @@ def paneless_sessions(registry, matched_pids, annotate=None):
         name = _safe_label(rec.get("name")) or f"bg-{rec.get('pid')}"
         job = _safe_label(rec.get("jobId"), limit=32)
         where = _safe_label(rec.get("cwd"), limit=80)
-        reach = f"claude attach {job}" if job else "background session"
+        reach = (f"claude attach {job}" if job else "background session" if rec.get("kind") == "bg"
+                 else "runs in a terminal outside tmux")
+        open_id = _open_id(rec)
         out.append({
             "session": name,
             "target": None,              # no pane: nothing to capture or attach
@@ -950,9 +958,90 @@ def paneless_sessions(registry, matched_pids, annotate=None):
             "b7d": None,
             "size": "",
             "bg": True,
+            **({"open_id": open_id, "open": "attach" if job else "read"} if open_id else {}),
             **(annotate(rec) if annotate else {}),
         })
     return out
+
+
+_OPEN_ID_RE = re.compile(r"^bg-[0-9a-f]{8}$")
+_SESSION_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f-]{27}$")
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def _open_id(rec):
+    sid = str(rec.get("sessionId") or "")
+    return f"bg-{sid[:8]}" if _SESSION_ID_RE.match(sid) else None
+
+
+def paneless_record(open_id):
+    """The live registry record that paneless_sessions() lists as `open_id`, or None."""
+    if not _OPEN_ID_RE.match(open_id or ""):
+        return None
+    return next((r for r in read_session_registry()
+                 if not r.get("pane_id") and _open_id(r) == open_id), None)
+
+
+BG_ATTACH_WAIT = 8.0      # s: `claude attach` draws its screen within this, or it failed
+_bg_viewers = {}          # hidden tmux session -> open sockets
+_bg_lock = threading.Lock()
+
+
+def _bg_home_open(rec):
+    """The hidden tmux session that runs `claude attach` for background job `rec`,
+    started when it is not there. Then a terminal, a view and the reader's input work
+    on it as on any pane. Raises RuntimeError. The name starts with `web-`: no listing
+    shows it, and cleanup_web_sessions removes it once the last socket is gone (the
+    background session itself runs on; only its viewer ends)."""
+    job = str(rec.get("jobId") or "")
+    if not _JOB_ID_RE.match(job):
+        raise RuntimeError("this session runs in a terminal outside tmux: it can be read here, not typed into")
+    home = f"web-{_open_id(rec)}"
+    with _bg_lock:
+        _bg_viewers[home] = _bg_viewers.get(home, 0) + 1
+        _active_bridges.add(home)
+        try:
+            if subprocess.run(["tmux", "has-session", "-t", f"={home}"], capture_output=True, timeout=3).returncode != 0:
+                import newsession
+                import wrap
+                claude = wrap.find_claude(os.environ)
+                if not claude:
+                    raise RuntimeError("no `claude` found on this machine")
+                sl, _err = accounts.slots_or_home()
+                slot = next((s for s in sl if s["id"] == rec.get("slot")), None)
+                pin = accounts.launch_env(slot) if slot else "env -u CLAUDE_CONFIG_DIR"
+                # by its full path: only an INTERACTIVE shell may have it on PATH (~/.bashrc)
+                line = f"exec {pin} env -u TMUX -u TMUX_PANE -u CLAUDECODE {shlex.quote(claude)} attach {job}"
+                r = subprocess.run(
+                    ["tmux", "new-session", "-d", "-s", home, "-x", "120", "-y", "40",
+                     f"exec {shlex.quote(newsession.login_shell())} -lc {shlex.quote(line)}"],
+                    capture_output=True, text=True, timeout=5)
+                if r.returncode != 0:
+                    raise RuntimeError(f"tmux new-session failed: {r.stderr.strip()[:200]}")
+            end = time.time() + BG_ATTACH_WAIT
+            while not _pane_is_alternate(f"={home}:"):
+                if time.time() > end or subprocess.run(
+                        ["tmux", "has-session", "-t", f"={home}"], capture_output=True, timeout=3).returncode != 0:
+                    raise RuntimeError(f"`claude attach {job}` did not open the session")
+                time.sleep(0.1)
+            return home
+        except BaseException:
+            _bg_home_close(home, locked=True)
+            raise
+
+
+def _bg_home_close(home, locked=False):
+    """One socket less on `home`; without any, the next cleanup removes it. Not at once:
+    a switch of mode closes one socket and opens the next."""
+    if not locked:
+        with _bg_lock:
+            return _bg_home_close(home, locked=True)
+    left = _bg_viewers.get(home, 0) - 1
+    if left > 0:
+        _bg_viewers[home] = left
+    else:
+        _bg_viewers.pop(home, None)
+        _active_bridges.discard(home)
 
 
 def detect_session_state(pane, registry=None):
@@ -1874,7 +1963,12 @@ async def handle_reader(request):
     before_raw = request.query.get("before", "")
     before = int(before_raw) if before_raw.isdigit() else None
     import reader as _reader
-    path = await asyncio.to_thread(_reader.resolve_transcript, name)
+    rec = await asyncio.to_thread(paneless_record, name)
+    if rec:
+        import turns
+        path = await asyncio.to_thread(turns.transcript_path, rec)
+    else:
+        path = await asyncio.to_thread(_reader.resolve_transcript, name)
     if path:
         if before is not None:
             out = await asyncio.to_thread(_reader.parse_window, path, before)
@@ -2750,6 +2844,41 @@ def _remote_capture_pane(host_name, user, session_name):
 _DEFAULT_REMOTE_CAPTURE_PANE = _remote_capture_pane
 
 
+WHEEL_MAX_LINES = 40     # one burst; more than a screen at once is no scrolling
+
+
+def _wheel_cmd(target, lines):
+    """tmux argv: scroll the application in pane `target` by `lines` (+ is down), one
+    wheel event per line, and only when it asks for mouse events at that moment. A shell
+    would show them as text, so the check and the send are one tmux command."""
+    n = min(abs(lines), WHEEL_MAX_LINES)
+    seq = f"\x1b[<{65 if lines > 0 else 64};10;10M" * n
+    return ["if-shell", "-F", "-t", target, "#{&&:#{mouse_any_flag},#{mouse_sgr_flag}}",
+            f"send-keys -t '{target}' -l '{seq}'"]
+
+
+def _tmux_wheel(target, lines):
+    try:
+        r = subprocess.run(["tmux", *_wheel_cmd(target, lines)], capture_output=True, text=True,
+                           timeout=VIEW_INPUT_TIMEOUT)
+        return r.returncode == 0, (r.stderr or "").strip()[:200]
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"{type(e).__name__}: {e}"[:200]
+
+
+def _remote_tmux_wheel(host_name, user, session_name, lines):
+    import remote
+    h = remote.hosts().get(host_name)
+    if not h:
+        return False, f"unknown remote host '{host_name}'"
+    cmd = "tmux " + " ".join(remote.q(a) for a in _wheel_cmd(f"={session_name}:", lines))
+    try:
+        p = remote.run(h, cmd, user=user, timeout=5, retry_down=True)
+    except remote.RemoteError as e:
+        return False, str(e)[:200]
+    return p.returncode == 0, (p.stderr or "").strip()[:200]
+
+
 def _remote_tmux_input(host_name, user, session_name, argv, heal_mode=True):
     """Deliver ONE send-keys burst to a remote agy tmux pane. Returns (ok, err)."""
     import remote
@@ -2996,7 +3125,17 @@ async def handle_view(request):
     if session_name not in valid_sessions:
         session_name = _renamed_to(session_name, valid_sessions)
 
-    remote_row = None
+    remote_row = bg_home = None
+    if session_name not in valid_sessions:
+        rec = await asyncio.to_thread(paneless_record, session_name)
+        if rec:
+            try:
+                bg_home = await asyncio.to_thread(_bg_home_open, rec)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                log.warning("Background session %s not opened: %s", session_name, e)
+                await ws.close(message=str(e).encode()[:120])
+                return ws
+            valid_sessions[session_name] = f"={bg_home}:"
     if session_name not in valid_sessions and not session_name.startswith("web-") \
             and _SESSION_NAME_RE.match(session_name):
         remote_row = await _find_agy_row(session_name)
@@ -3005,6 +3144,8 @@ async def handle_view(request):
         await ws.close(message=b"Invalid session")
         return ws
     if _view_count >= MAX_VIEWS:
+        if bg_home:
+            _bg_home_close(bg_home)
         await ws.close(message=b"Too many active viewers")
         return ws
 
@@ -3029,6 +3170,7 @@ async def handle_view(request):
         await ws.send_str(json.dumps({
             "type": "meta",
             "tui": is_tui,
+            "wheel": True,
             "ack": True,
             "agent": "agy" if is_remote else "cc",
         }))
@@ -3086,6 +3228,21 @@ async def handle_view(request):
         seq = data.get("seq")
         return seq if isinstance(seq, int) else None
 
+    # Wheel lines that arrive while a send runs (an ssh round trip for agy) go out as
+    # one sum: scrolling stops when the finger does, it never plays a backlog.
+    wheel = {"lines": 0, "task": None}
+
+    async def wheel_pump():
+        while wheel["lines"]:
+            n, wheel["lines"] = wheel["lines"], 0
+            if is_remote:
+                ok, err = await asyncio.to_thread(
+                    _remote_tmux_wheel, remote_host, remote_user, watcher.session_name, n)
+            else:
+                ok, err = await loop_run(_tmux_wheel, watcher.target, n)
+            if not ok:
+                log.warning("View wheel FAILED for %s: %s", watcher.session_name, err)
+
     async def deliver(argv, seq, label):
         """Run one send-keys off the event loop, then tell the client the truth."""
         if is_remote:
@@ -3140,6 +3297,12 @@ async def handle_view(request):
                         if seq is not None:
                             await reply({"type": "ack", "seq": seq, "ok": False,
                                          "err": "key not allowed"})
+                elif kind == "wheel":
+                    lines = data.get("lines")
+                    if type(lines) is int and lines:
+                        wheel["lines"] += lines
+                        if wheel["task"] is None or wheel["task"].done():
+                            wheel["task"] = asyncio.create_task(wheel_pump())
                 elif kind == "ping":
                     pong = {"type": "pong"}
                     if seq is not None:
@@ -3161,6 +3324,8 @@ async def handle_view(request):
         except (asyncio.CancelledError, Exception):
             pass
         watcher.unsubscribe(sub_q)
+        if bg_home:
+            _bg_home_close(bg_home)
         log.info("View closed: %s", watcher.session_name)
 
     return ws
@@ -3197,7 +3362,7 @@ async def handle_terminal(request):
             if row is not None:
                 session_name = row.get("name") or session_name
                 remote_target = (row["host"], row.get("user"))
-    if (session_name not in valid_sessions and not remote_target) or session_name.startswith("web-"):
+    if session_name.startswith("web-"):
         await ws.close(message=b"Invalid session")
         return ws
 
@@ -3206,15 +3371,30 @@ async def handle_terminal(request):
         await ws.close(message=b"Too many active terminals")
         return ws
 
+    bg_home = None
+    if session_name not in valid_sessions and not remote_target:
+        rec = await asyncio.to_thread(paneless_record, session_name)
+        try:
+            bg_home = await asyncio.to_thread(_bg_home_open, rec) if rec else None
+        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+            log.warning("Background session %s not opened: %s", session_name, e)
+            await ws.close(message=str(e).encode()[:120])
+            return ws
+        if not bg_home:
+            await ws.close(message=b"Invalid session")
+            return ws
+
     log.info("Terminal opened: %s%s (%dx%d)",
              session_name, f" (on {remote_target[0]})" if remote_target else "", cols, rows)
     bridge = (RemotePtyBridge(session_name, remote_target[0], remote_target[1], cols=cols, rows=rows)
-              if remote_target else PtyBridge(session_name, cols=cols, rows=rows))
+              if remote_target else PtyBridge(bg_home or session_name, cols=cols, rows=rows))
     try:
         await asyncio.to_thread(bridge.start)
     except Exception as e:
         log.error("PTY bridge failed: %s", e)
         await asyncio.to_thread(bridge.close)    # reap any partially-created tmux session / PTY
+        if bg_home:
+            _bg_home_close(bg_home)
         await ws.close(message=str(e).encode())
         return ws
 
@@ -3435,6 +3615,9 @@ async def handle_terminal(request):
             except Exception:
                 pass
             raise
+        finally:
+            if bg_home:
+                _bg_home_close(bg_home)
         log.info("Terminal closed: %s", session_name)
 
     return ws

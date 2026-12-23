@@ -24,6 +24,15 @@ teams off with {"env": {"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "0"}} in its
 .claude/settings.json (project env overrides the user settings' env).
 
 Opt-out: the literal token NO-REPORT-NEEDED (fire-and-forget).
+
+Side topics (operator 2026-12-23, global rule 34): tokens go to engineering and
+feasibility. A sentence that orders research about licences, terms of use or
+law is blocked, unless the prompt has OPERATOR-ASKED: "<their words>". A
+sentence that only names a licence, or that says not to do it, passes.
+
+Tuning (operator 2026-12-23, global rule 35): a brief that orders tuning names speed,
+quality and space, or has a PARETO line. The check is brief_gap in pareto-gate.py,
+the file beside this one.
 Fails open on every error (hook-error log)."""
 # ---- hook-error log: the same block in every clanker python hook ----------------
 # A failure that the hook swallows (the hook stays fail-open for the session)
@@ -84,6 +93,37 @@ SOLO_LINE = ("Make your final report your final message (the task notification c
              "it; do not also SendMessage it).")
 
 
+ORDER = re.compile(r"\b(read|check|find|look up|research|review|analy[sz]e|audit|compare|cite|quote|verify|"
+                   r"investigate|summari[sz]e|study|assess|clarify|write|goal)\b", re.I)
+SIDE = re.compile(r"\bterms (?:of (?:use|service)|and conditions)\b|\bpublic terms\b|\blicen[cs]ing\b|"
+                  r"\blicen[cs]e (?:terms|governance|research|review|audit)\b|"
+                  r"\blegal (?:terms|risks?|review|status|basis|issues?|advice|research|questions?)\b|"
+                  r"\b(?:copyright|trademark|gdpr)\b", re.I)
+NOT = re.compile(r"\b(?:no|not|never|don't|drop|skip|stop|without|leave out)\b", re.I)
+ASKED = re.compile(r"OPERATOR-ASKED:[ \t]*[\"'\u201c]?\w")
+
+
+def side_topic(prompt):
+    """The sentence that orders legal research, or None."""
+    if ASKED.search(prompt):
+        return None
+    for part in re.split(r"(?<=[.!?;])\s+|\n{2,}|\n(?=\s*[-*\d])", prompt):
+        if SIDE.search(part) and ORDER.search(part) and not NOT.search(part):
+            return " ".join(part.split())[:160]
+    return None
+
+
+def tuning(prompt):
+    """The message of pareto-gate.py for a brief that orders tuning, or an empty string."""
+    import importlib.util
+    path = _he_os.path.join(_he_os.path.dirname(_he_os.path.abspath(__file__)), "pareto-gate.py")
+    spec = importlib.util.spec_from_file_location("pareto_gate", path)
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    sentence = gate.brief_gap(prompt)
+    return gate.brief_message(sentence) if sentence else ""
+
+
 def teams_on(env=None):
     v = (env if env is not None else _he_os.environ).get("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS")
     return str(v or "").strip().lower() in TRUTHY
@@ -125,10 +165,21 @@ def main():
     if not isinstance(ti, dict) or "prompt" not in ti:
         return 0   # prompt is required by the Agent schema: a harness change, not a dispatch
     try:
-        msg = verdict(str(ti.get("prompt") or ""), teams_on())
+        prompt = str(ti.get("prompt") or "")
+        msg, side = verdict(prompt, teams_on()), side_topic(prompt)
+        if side:
+            msg = (msg or "") + (
+                "subagent-delivery-gate: global rule 34 (operator, 2026-12-23): tokens go to engineering "
+                "and feasibility only. This brief orders legal or licence research:\n\n  " + side +
+                "\n\nTake it out. If the operator asked for it, put their words in the brief:\n\n"
+                "  OPERATOR-ASKED: \"<their words>\"\n")
     except Exception as e:
         hook_err(1, "check", e)
         return 0
+    try:
+        msg = (msg or "") + tuning(prompt)
+    except Exception as e:
+        hook_err(1, "pareto-gate.py", e)
     if msg:
         sys.stderr.write(msg)
         return 2

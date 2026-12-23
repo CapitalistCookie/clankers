@@ -25,7 +25,7 @@ The unit of `timeout` is seconds. A value of 5000 gives the hook 83 minutes, not
 | SessionStart | `startup`, `resume`, `clear`, `compact` | none | `clanker-dist/session-start.sh` | 10 | Gives the cold-start brief for the project. |
 | PreToolUse | `Bash` | none | `pretooluse-bash-dispatch.sh` | 60 | Runs the four generic Bash gates (see the next table). |
 | PreToolUse | `Agent` | none | `clanker-dist/subagent-tier-gate.py` | 5 | Blocks an Agent call that has no explicit `model`. |
-| PreToolUse | `Agent` | none | `subagent-delivery-gate.py` | 10 | Blocks an Agent call whose prompt has no report contract. The contract depends on agent teams (see "Report contract"). |
+| PreToolUse | `Agent` | none | `subagent-delivery-gate.py` | 10 | Blocks an Agent call whose prompt has no report contract. The contract depends on agent teams (see "Report contract"). Also blocks a brief that orders licence or legal research (rule 34), and a brief that orders tuning and does not name speed, quality and space (rule 35). |
 | PreToolUse | `TaskCreate\|TaskUpdate` | none | `task-payload-gate.py` | 30 | Limits the size of the task registry, because each reminder sends the full registry again. |
 | PreToolUse | `Monitor\|CronCreate` | none | `watch-gate.py` | 10 | Enforces global rule 25, the orchestrator wake economy (see the next section). |
 | PreToolUse | `SendMessage` | none | `agent-message-gate.py` | 10 | Global rule 30: blocks a subagent's or teammate's send to a stopped teammate; `CLANKER_AGENT_MESSAGES=lead-only` blocks every send but to the lead (see "Agent messages"). |
@@ -34,11 +34,27 @@ The unit of `timeout` is seconds. A value of 5000 gives the hook 83 minutes, not
 | PostToolUse | `Bash` | `Bash(git commit *)` | `closure-claim-verifier.sh` | 10 | Warns when a commit claims a closure but shows no integration-test evidence. |
 | PostToolUse | `Skill` | none | `clanker-dist/skill-tracker.sh` | 5 | Records which skills run (telemetry only). |
 | PostToolUse | `Edit\|Write` | none | `governance-gates-autorun.sh` | 150 | Runs the gates of a research spec directory after an edit to one of its registry files. |
-| PostToolUse | `*` | none | `context-gauge.sh` | 10 | Gives the measured percentage of free context. In a nested run (`CLAUDE_CODE_ENTRYPOINT=sdk-cli`), it stops at once, unless `CLANKER_INJECT_NESTED=1`. |
-| Stop | none | none | `iron-law-check.sh` (`asyncRewake`) | 30 | Blocks a success claim that has no evidence token in the recent tool output. |
+| PostToolUse | `*` | none | `context-gauge.sh` | 10 | Gives the measured percentage of free context. In a nested run (`CLAUDE_CODE_ENTRYPOINT=sdk-cli`), it stops at once, unless `CLANKER_INJECT_NESTED=1`. It also gives the notices (see "Notices"). |
+| Stop | none | none | `iron-law-check.sh` (`asyncRewake`) | 30 | Blocks a success claim that has no evidence token in the recent tool output. Asks for the missing axes when an answer claims a gain (rule 35). |
 | Stop | none | none | `idle-agent-gate.py` | 5 | Global rule 30: blocks the lead's stop once while a teammate is done or idle over 30 min (see the next section). |
 | TeammateIdle | none | none | `teammate-idle-record.py` | 10 | Records each idle teammate for `idle-agent-gate.py`. Always exits 0. |
 | SessionEnd | none | none | `clanker-dist/session-end.sh` | 20 | Records the session metrics for clanker. |
+
+
+## Notices
+
+A notice is a text that a program of this box has for running sessions, for example an order to stop, or a report of high CPU use.
+A session gets it at its next tool call, and each of its subagents gets it too, one time for each. An idle session is not woken.
+
+- A sender writes `$CLANKER_DATA/notices/live/ID.json`, and then a new word to `$CLANKER_DATA/notices/version`. The docstring of
+  `session-notice.py` gives the fields.
+- `context-gauge.sh` compares `version` with the mark of the session in `notices/seen/`. It starts `session-notice.py` only when they differ.
+  With no notice, there is no `version` file, and the cost is one failed open.
+- A broken notice is skipped, with one line in the hook-error log. A notice never blocks a tool call.
+- A nested run (`claude -p`) gets only the level `stop`.
+- To switch the notices off: remove `notices/version`.
+- A notice that tells a model what to do without its origin is not followed, so the text starts with its origin and with a command that
+  checks it.
 
 ## Orchestrator wake economy (rule 25)
 
@@ -82,6 +98,20 @@ A message to a stopped or finished agent revives it and re-sends its whole conte
 - Always: it blocks a send whose `to` (a name, `name [ref]`, or an agent id such as `aperf-3e90...`) names a teammate of the caller's team that is no longer in the members of `<CLAUDE_CONFIG_DIR or ~/.claude>/teams/<team>/config.json`. A teammate is a name with a sidecar `<lead transcript minus .jsonl>/subagents/agent-a<name>-*.meta.json` (also under the team's first lead session) or an idle-gate record. Other names (another session, a typo) pass. Reason: "<name> is stopped; a message revives it with its whole context. Put the request in your status log or report; the lead routes it (global rule 30)."
 - Per project: `{"env": {"CLANKER_AGENT_MESSAGES": "lead-only"}}` in `<repo>/.claude/settings.json` blocks every subagent send except to the lead.
 - Payload (captured 2026-11-18, Claude Code 2.1.322): `session_id` and `transcript_path` are the lead's, `agent_id`/`agent_type` the caller's, `tool_input` = `{to, message, summary, type, recipient, recipient_kind: "name"|"main", content}`. The team: `teamName` in the caller's sidecar, else `leadSessionId`, else `session-<sid8>`. Fails open; ~40 ms. Tests: `tests/test_agent_message_gate.py` in the repo root.
+
+## Pareto frontier (rule 35)
+
+`pareto-gate.py` holds both checks. Two hooks that were already wired call it, so sessions that run get it without a restart.
+
+| Case | Result |
+|---|---|
+| A final answer claims a gain with a number ("3x faster", "cut memory by 40%") and never names speed, quality or space | `iron-law-check.sh` wakes the session one time for each claim, at most 3 times in a session |
+| A brief orders tuning ("reduce the latency", "quantize the model") and does not name all three axes | `subagent-delivery-gate.py` denies the dispatch and gives the line to add |
+| The answer or the brief names the axis, also as "not measured", or the brief has a `PARETO` line | Pass |
+
+Quoted text is not a claim. Measured on the sessions of three weeks: 8 of 4,250 final answers and 4 of 1,525 briefs.
+
+The Antigravity CLI runs the same file from `~/.gemini/config/hooks.json` (`docs/ANTIGRAVITY.md`).
 
 ## Bash dispatcher
 

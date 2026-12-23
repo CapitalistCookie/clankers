@@ -63,7 +63,7 @@ class Host:
         # always the explicit socket: $TMUX would win over TMUX_TMPDIR (incident 2026-11-20)
         env = {k: v for k, v in self.env.items() if not k.startswith("TMUX")}
         return subprocess.run(["tmux", "-S", self.remote_sock(), *args], capture_output=True, text=True,
-                              env=env, timeout=10)
+                              env=env, timeout=40)
 
     def calls(self):
         try:
@@ -78,7 +78,7 @@ class Host:
         local = os.path.join(self.local_tmux, f"tmux-{os.getuid()}", "default")
         if os.path.exists(local):
             env = {k: v for k, v in self.env.items() if not k.startswith("TMUX")}
-            subprocess.run(["tmux", "-S", local, "kill-server"], capture_output=True, env=env, timeout=10)
+            subprocess.run(["tmux", "-S", local, "kill-server"], capture_output=True, env=env, timeout=40)
         shutil.rmtree(self.short, ignore_errors=True)       # the test's own mkdtemp dir
 
 
@@ -989,7 +989,7 @@ def test_attach_grouped_script_runs_and_cleans_up_on_real_tmux(host):
     # Start a real target session on the private fake-host tmux server
     env = dict(host.env, TMUX_TMPDIR=host.tmux)
     assert subprocess.run(["tmux", "new-session", "-d", "-s", "demo-agy", "sleep 30"],
-                          capture_output=True, text=True, env=env, timeout=10).returncode == 0
+                          capture_output=True, text=True, env=env, timeout=40).returncode == 0
     assert host.remote_tmux("has-session", "-t", "=demo-agy").returncode == 0
     # Execute the exact remote script built by attach_grouped_argv, replacing attach with an immediate detach check
     reg_bak = os.environ.get("CLANKER_REGISTRY")
@@ -1004,7 +1004,7 @@ def test_attach_grouped_script_runs_and_cleans_up_on_real_tmux(host):
     # Verify inside a real private tmux server: swap attach-session for has-session so it exits non-interactively
     script = argv[-1].replace('tmux -u attach-session -t "=$g"',
                               'tmux has-session -t "=$g" && echo ATTACHED_OK')
-    p = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env, timeout=10)
+    p = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env, timeout=40)
     assert p.returncode == 0 and "ATTACHED_OK" in p.stdout, p.stderr
     # EXIT trap removed the grouped session while keeping demo-agy alive and window-size=largest set
     assert host.remote_tmux("has-session", "-t", "=clanker-web-cafebabe").returncode != 0

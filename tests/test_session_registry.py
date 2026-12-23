@@ -9,8 +9,11 @@ no tmux, no live store, no network."""
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 
 import pytest
 
@@ -248,6 +251,97 @@ def test_a_nameless_background_job_still_gets_a_label(registry_dir):
     bg = serve.paneless_sessions(serve.read_session_registry(), set())
     assert bg[0]["session"] == "bg-4242" and bg[0]["preview"] == "background session"
     assert bg[0]["state"] == "waiting"
+
+
+def test_a_session_without_a_pane_says_how_it_opens(registry_dir):
+    """2026-12-23: these cards had no click at all. A background job opens (claude
+    attach); a Claude in a terminal outside tmux can only be read."""
+    a, b = "aaaaaaaa-1111-2222-3333-444444444444", "bbbbbbbb-1111-2222-3333-444444444444"
+    _write(registry_dir, 4242, status="busy", tmux=None, kind="bg", jobId="aaaaaaaa", sessionId=a, name="it's <b>")
+    _write(registry_dir, 9999, status="idle", tmux=None, kind="interactive", sessionId=b, name="Old game")
+    _write(registry_dir, 4343, status="idle", sessionId="cccccccc-1111-2222-3333-444444444444")   # has a pane
+    got = {s["open_id"]: s for s in serve.paneless_sessions(serve.read_session_registry(), {4343})}
+    assert {k: s["open"] for k, s in got.items()} == {"bg-aaaaaaaa": "attach", "bg-bbbbbbbb": "read"}
+    assert "outside tmux" in got["bg-bbbbbbbb"]["preview"]
+    assert serve.paneless_record("bg-aaaaaaaa")["pid"] == 4242
+    for bad in ("bg-cccccccc", "bg-dddddddd", "bg-AAAAAAAA", "aaaaaaaa", "", None, "bg-aaaaaaaa;ls"):
+        assert serve.paneless_record(bad) is None, bad
+    with pytest.raises(RuntimeError, match="outside tmux"):
+        serve._bg_home_open(serve.paneless_record("bg-bbbbbbbb"))
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_a_background_session_gets_a_hidden_tmux_home(tmp_path, monkeypatch):
+    """Real tmux on a private socket, a fake `claude attach`: one home for all viewers, not
+    listed, kept while a socket is open, removed by the cleanup after the last one."""
+    bind, sock = tmp_path / "bin", tmp_path / "s"
+    bind.mkdir()
+    for name, text in (
+            ("tmux", f'#!/bin/sh\nexec {shutil.which("tmux")} -S {sock} -f /dev/null "$@"\n'),
+            ("claude", '#!/bin/sh\n[ "$1" = attach ] && [ "$2" = aaaaaaaa ] || exit 1\n'
+                       'printf "\\033[?1049hattached cfg=${CLAUDE_CONFIG_DIR:-home} tmux=${TMUX:-none}"; exec sleep 60\n'),
+            # as on a real box: `claude` is not on a non-interactive login shell's PATH
+            ("sh-l", '#!/bin/sh\nshift\nPATH=/usr/bin:/bin\nexec /bin/sh -c "$1"\n')):
+        (bind / name).write_text(text)
+        (bind / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bind}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/nowhere")
+    import newsession
+    monkeypatch.setattr(newsession, "login_shell", lambda: str(bind / "sh-l"))
+    monkeypatch.setattr(serve.accounts, "slots_or_home", lambda *a, **k: ([], None))
+    monkeypatch.setattr(serve, "_active_bridges", set())
+    monkeypatch.setattr(serve, "_bg_viewers", {})
+    run = lambda *a: subprocess.run(["tmux", *a], capture_output=True, text=True)
+    rec = {"sessionId": "aaaaaaaa-1111-2222-3333-444444444444", "jobId": "aaaaaaaa"}
+    try:
+        run("new-session", "-d", "-s", "keep", "sleep 60")
+        home = serve._bg_home_open(rec)
+        assert home == "web-bg-aaaaaaaa" == serve._bg_home_open(rec)
+        assert run("list-sessions", "-F", "#{session_name}").stdout.split() == ["keep", home]
+        assert "attached cfg=home tmux=none" in run("capture-pane", "-p", "-t", f"={home}:").stdout
+        assert [p["session"] for p in serve.list_panes()] == ["keep"]
+        serve._bg_home_close(home)
+        serve.cleanup_web_sessions()
+        assert run("has-session", "-t", f"={home}").returncode == 0      # one viewer is left
+        serve._bg_home_close(home)
+        serve.cleanup_web_sessions()
+        assert run("list-sessions", "-F", "#{session_name}").stdout.split() == ["keep"]
+        monkeypatch.setattr(serve, "BG_ATTACH_WAIT", 1.0)
+        with pytest.raises(RuntimeError, match="did not open"):
+            serve._bg_home_open({**rec, "jobId": "gone"})
+        assert not serve._active_bridges and not serve._bg_viewers
+    finally:
+        run("kill-server")
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_the_wheel_reaches_a_mouse_program_and_never_a_shell(tmp_path, monkeypatch):
+    """View mode's scrolling: one wheel event per line, and nothing at all to a program
+    that does not ask for the mouse (it would show up as typed text)."""
+    monkeypatch.delenv("TMUX", raising=False)
+    tm = [shutil.which("tmux"), "-S", str(tmp_path / "s"), "-f", "/dev/null"]
+    run = lambda *a: subprocess.run([*tm, *a], capture_output=True, text=True)
+    screen = lambda s: run("capture-pane", "-p", "-t", f"={s}:").stdout
+    try:
+        run("new-session", "-d", "-s", "mouse", "printf '\\033[?1000h\\033[?1006hready '; stty -echo; exec cat -v")
+        run("new-session", "-d", "-s", "plain", "printf 'ready '; stty -echo; exec cat -v")
+        end = time.time() + 10
+        while time.time() < end and not ("ready" in screen("mouse") and "ready" in screen("plain")):
+            time.sleep(0.05)
+        time.sleep(0.3)                                  # stty runs after the word
+        for s in ("mouse", "plain"):
+            for n in (-3, 2):
+                assert run(*serve._wheel_cmd(f"={s}:", n)).returncode == 0
+            run("send-keys", "-t", f"={s}:", "fin", "Enter")
+        while time.time() < end and not ("fin" in screen("mouse") and "fin" in screen("plain")):
+            time.sleep(0.05)
+        got = screen("mouse")
+        assert got.count("^[[<64;10;10M") == 3 and got.count("^[[<65;10;10M") == 2
+        assert screen("plain").split() == ["ready", "fin"]
+        assert serve._wheel_cmd("x", 9999)[-1].count("<65;") == serve.WHEEL_MAX_LINES
+    finally:
+        run("kill-server")
 
 
 def test_a_job_name_cannot_carry_markup_into_the_card():

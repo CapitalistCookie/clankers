@@ -78,3 +78,43 @@ def test_a_passing_dispatch_logs_nothing(tmp_path):
     assert _run(tmp_path, FULL, "1").returncode == 0
     assert _run(tmp_path, SOLO, "0").returncode == 0
     assert _rows(tmp_path) == []
+
+
+# ---- global rule 34: tokens go to engineering and feasibility --------------------
+SIDE = [
+    "Read the current public terms of each source that we use. For each one: may a second person see it?",
+    "Find and read the terms of use of the site.",
+    "Check whether the licensing of the data allows a second user.",
+    "GOAL: codebase and license governance. Write the report.",
+    "Write a legal review of the plan.",
+    "One vendor connection per user (licensing and entitlement: cite the vendor's public terms and conditions).",
+]
+WORK = [
+    "A refused licence is an error: the feed must report OK only after a real record arrived.",
+    "No live licence of the exchange, so use the stored days.",
+    "Do not read the terms of use of any data source; focus on the engineering.",
+    "Drop all licence work. Check the message format and the queues.",
+    "Use the published package, pin the version, note its hash and license.",
+    "Run the harness governance compliance audit.",
+    "The box is a legal machine; review the queue rule.",
+    "Read the code of the login. Terms: a session is one browser.",
+]
+
+
+@pytest.mark.parametrize("text", SIDE)
+def test_a_brief_for_legal_research_is_blocked(tmp_path, text):
+    r = _run(tmp_path, text + "\n" + FULL, "1")
+    assert r.returncode == 2 and "rule 34" in r.stderr and "OPERATOR-ASKED" in r.stderr
+
+
+@pytest.mark.parametrize("text", SIDE)
+def test_the_words_of_the_operator_open_it(tmp_path, text):
+    r = _run(tmp_path, text + '\nOPERATOR-ASKED: "read their terms for me"\n' + FULL, "1")
+    assert (r.returncode, r.stderr) == (0, "")
+    assert _run(tmp_path, text + "\nOPERATOR-ASKED:\n" + FULL, "1").returncode == 2      # without words it opens nothing
+
+
+@pytest.mark.parametrize("text", WORK)
+def test_engineering_that_only_names_a_licence_passes(tmp_path, text):
+    r = _run(tmp_path, text + "\n" + FULL, "1")
+    assert (r.returncode, r.stderr) == (0, "")

@@ -13,6 +13,9 @@ A host is an entry under `hosts:` in the registry (~/projects/.clanker.yaml):
           settings: {toolPermission: always-proceed}
         projects_root: ~/projects  # optional (this is the default): each directory in it
                                    # is a project there, found over ssh; null: none
+        account: g1                # optional: the word that picks this host's login (g1, g2, …)
+        works_on: otherhost        # optional: a device: agy and its login are here, the files
+                                   # and commands are otherhost's (docs/AGY-ACCOUNTS.md)
         projects:                  # optional: project name → its directory ON THE HOST
           myproject: /srv/projects/myproject   # (outside the root, or another name)
 
@@ -49,7 +52,8 @@ def _data_dir():
 
 def hosts():
     """{name: host dict} of every host in the registry, normalised:
-    {name, address, user, agent, command, launch, projects_root, projects{}}; `command`
+    {name, address, user, agent, command, launch, projects_root, projects{}, account,
+    works_on}; `command`
     is the agent's binary on the host when it is not the default. Read on every call."""
     from registry import _load_raw, _registry_path
     raw = (_load_raw(_registry_path()) or {}).get("hosts") or {}
@@ -67,6 +71,8 @@ def hosts():
                           "agent": str(h.get("agent") or ""), "command": h.get("command") or None,
                           "launch": h.get("launch") if isinstance(h.get("launch"), dict) else {},
                           "projects_root": str(root).rstrip("/") if root else "",
+                          "account": str(h["account"]).lower() if h.get("account") else None,
+                          "works_on": str(h["works_on"]) if h.get("works_on") else None,
                           "projects": {str(k): str(v) for k, v in (h.get("projects") or {}).items()}}
     return out
 

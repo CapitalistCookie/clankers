@@ -148,6 +148,15 @@ def cmd_sync(args):
         sys.exit(2)
     sys.exit(sync_run(mode, force=args.force))
 
+def cmd_agy_tunnel(args):
+    """The tunnel of one agy device, kept up until it is stopped: what its systemd user
+    unit runs (docs/AGY-ACCOUNTS.md)."""
+    import agy_accounts
+    import agy_tunnel
+    say = lambda t: print(t, flush=True)
+    sys.exit(agy_tunnel.supervise(args.device, say=say, tick=lambda h: agy_accounts.watch(h, say)))
+
+
 def cmd_publish(args):
     from publishcmd import publish
     sys.exit(publish(check_only=args.check, push=args.push))
@@ -547,11 +556,22 @@ def _need_account(slot, what, usage):
 
 def _words(args):
     """(slot word, other words) of a session command, or exit 2 on two slots. A slot
-    is a Claude Code account (a1, a3, …); agy has none (owner 2026-11-29). The old
-    Antigravity slot words (g1 …) are refused, never taken for a name."""
+    is a Claude Code account (a1, a3, …) or an agy account (g1, g2, …: the registry's
+    hosts name them, docs/AGY-ACCOUNTS.md). With no agy account named there, g words
+    are refused, never taken for a name."""
     import accounts
     words = list(getattr(args, 'words', None) or [])
     old = [w for w in words if OLD_AGY_SLOT.match(w)]
+    if old and _agy_accounts():
+        known = _agy_accounts()
+        both = old + [w for w in words if accounts.SLOT_RX.match(w)]
+        if len(both) > 1:
+            _err(f"two accounts named: {' and '.join(both)} — name one")
+            sys.exit(2)
+        if old[0] not in known:
+            _err(f"no agy account '{old[0]}' (accounts: {', '.join(sorted(known))})")
+            sys.exit(2)
+        return old[0], [w for w in words if w != old[0]]
     if old:
         rest = " ".join(w for w in words if w not in old and w.lower() not in ("agy", "cc"))
         hint = "clanker ls agy" if getattr(args, "command", "") in ("ls", "list") else f"clanker agy {rest}".rstrip()
@@ -564,8 +584,32 @@ def _words(args):
     return slot, rest
 
 
-# the Antigravity slot words before 2026-11-29 (g1, g2 …): refused with the new form
+# the agy account words
 OLD_AGY_SLOT = __import__("re").compile(r"^g[1-9][0-9]?$")
+
+
+def _agy_accounts():
+    """{g1: host, …} of the agy accounts the registry names ({}: one login, no words)."""
+    import agy_accounts
+    try:
+        return agy_accounts.by_word()
+    except agy_accounts.SwitchError as e:
+        _err(str(e))
+        sys.exit(1)
+
+
+def _slot_agent(agent, slot):
+    """The agent an account word implies: g2 is agy's. Exit 2 on `cc g2`."""
+    if slot and OLD_AGY_SLOT.match(slot):
+        if agent == "cc":
+            _err(f"{slot} is an agy account; Claude Code's are a1, a2, …")
+            sys.exit(2)
+        return "agy"
+    return agent
+
+
+def _cc_slot(slot):
+    return bool(slot) and not OLD_AGY_SLOT.match(slot)
 
 
 def _remote_names(words, local):
@@ -596,9 +640,12 @@ def _take_agent(words):
 
 
 def _no_agy_account(slot, rest):
-    """agy has no accounts: a Claude account word with it is refused (exit 2)."""
+    """A Claude account word with agy is refused (exit 2)."""
     if not slot:
         return 0
+    if _agy_accounts():
+        _err(f"{slot} is a Claude Code account; agy's are {', '.join(sorted(_agy_accounts()))}")
+        return 2
     _err(f"{slot} is a Claude Code account; agy has none (it runs on its host's own login) — "
          f"agy: clanker agy {' '.join(rest)}".rstrip() + f" · Claude Code: clanker cc {' '.join(rest + [slot])}")
     return 2
@@ -676,7 +723,8 @@ def cmd_open(args):
     from newsession import _session_exists
     slot, rest = _words(args)
     agent, rest = _take_agent(rest)
-    if agent == "agy" and slot:
+    agent = _slot_agent(agent, slot)
+    if agent == "agy" and _cc_slot(slot):
         return _no_agy_account(slot, rest)
     projs = sf.projects()
     if rest == ["-"]:
@@ -757,7 +805,7 @@ def _open_target(args, rest, agent, slot, projs):
         return _open_agy(args, name, slot, row=rrows[name])
     if agent == "agy":
         if sf.agent_of(name) == "cc" or _is_claude(name):
-            return _move_work(args, name, "cc", "agy", None, None)
+            return _move_work(args, name, "cc", "agy", slot, None)
         _err(f"'{name}' is a shell here, not an agy session (clanker ls agy lists them)")
         return 1
     return _open_local(args, name, slot, projs)
@@ -780,14 +828,14 @@ def _open_unnamed(args, agent, slot, projs):
     if agent == "agy":
         hp = _host_projects()
         if here and _case(here, hp):
-            return _open_project(args, _case(here, hp), "agy", None, projs)
+            return _open_project(args, _case(here, hp), "agy", slot, projs)
         if not _reads():
             _err("no Antigravity host configured (registry: hosts: <name>: agent: agy)")
             return 2
         if _interactive() and hp:
             got = _pick(sorted(hp), "which project on the agy host?",
                         [f"{n:30} {hp[n]['host']['name']}" for n in sorted(hp)])
-            return _open_project(args, got, "agy", None, projs) if got else 1
+            return _open_project(args, got, "agy", slot, projs) if got else 1
         _say_down()
         _err("name the project: clanker open agy <project> — projects there: " + (", ".join(sorted(hp)) or "none"))
         return 2
@@ -836,7 +884,7 @@ def _open_project(args, p, agent, slot, projs):
         if got:
             return _open_local(args, got, slot, projs)
         return _start_cc(args, p, projs[p], [], slot)
-    return _open_agy_project(args, p, projs)
+    return _open_agy_project(args, p, projs, slot)
 
 
 def _cc_session_of(p):
@@ -888,9 +936,7 @@ def _open_named(args, p, label, agent, slot, projs):
         rrows = {r["name"]: r for r in _agy_rows()}
         for n in (f"{base}-agy", want):
             if n in rrows:
-                if slot:
-                    return _no_agy_account(slot, [n])
-                return _open_agy(args, n, None, row=rrows[n])
+                return _open_agy(args, n, slot, row=rrows[n])
     agent = agent or ("cc" if p in projs else "agy")
     if agent == "cc":
         if p not in projs:
@@ -898,12 +944,12 @@ def _open_named(args, p, label, agent, slot, projs):
                 return 1
             projs = sf.projects()
         return _start_cc(args, p, projs[p], [base], slot)
-    if slot:
+    if _cc_slot(slot):
         return _no_agy_account(slot, [p, base])
     rd = _agy_host_of(p, projs)
     if not rd:
         return 1
-    return _start_agy(args, rd["host"], p, [base])
+    return _start_agy(args, rd["host"], p, [base], slot)
 
 
 def _start_cc(args, p, place, label, slot, usage=None):
@@ -1023,15 +1069,19 @@ def _move_account(args, name, slot):
     return 0 if ok else 1
 
 
-def _open_agy_project(args, p, projs):
+def _open_agy_project(args, p, projs, slot=None):
     """Project p's agy session on its host: p-agy, else its only one, else a choice
     (terminal; a script: the one used last); none: a new one."""
     import agy
+    import agy_accounts
+    if _cc_slot(slot):
+        return _no_agy_account(slot, [p])
     rd = _agy_host_of(p, projs)
     if not rd:
         return 1
     h = rd["host"]
-    mine = agy.project_sessions(_agy_rows(), h["name"], p)
+    same = {x["name"] for x in agy.hosts().values() if agy_accounts.work_name(x) == h["name"]}
+    mine = agy.project_sessions(_agy_rows(), same, p)
     pick = next((r for r in mine if r["name"] == f"{p}-agy"), None)
     if not pick and mine:
         if len(mine) > 1 and _interactive():
@@ -1042,7 +1092,7 @@ def _open_agy_project(args, p, projs):
             if not got:
                 return 1
             if got == "(a new session)":
-                return _start_agy(args, h, p, [])
+                return _start_agy(args, h, p, [], slot)
             pick = next(r for r in mine if r["name"] == got)
         else:
             pick = mine[0]                    # the one a person was in last
@@ -1050,8 +1100,8 @@ def _open_agy_project(args, p, projs):
                 _say(f"{p} has {len(mine)} agy sessions on {h['name']} "
                      f"({', '.join(r['name'] for r in mine)}): opening {pick['name']}")
     if pick:
-        return _open_agy(args, pick["name"], None, row=pick)
-    return _start_agy(args, h, p, [])
+        return _open_agy(args, pick["name"], slot, row=pick)
+    return _start_agy(args, h, p, [], slot)
 
 
 def _agy_host_of(p, projs):
@@ -1070,14 +1120,47 @@ def _agy_host_of(p, projs):
     return None
 
 
-def _start_agy(args, h, project, label):
-    """Start agy in a new session on host h, then attach unless -d."""
+def _agy_account_host(h, slot, what, usage):
+    """The host to start agy on for work on h: the account named, else the only one,
+    else the one picked on a terminal. None after saying why (the second value: the
+    exit code)."""
+    import agy_accounts
+    mine = {a: x for a, x in _agy_accounts().items() if agy_accounts.work_name(x) == h["name"]}
+    if slot and slot not in mine:
+        _err(f"account {slot} works on {agy_accounts.work_name(_agy_accounts()[slot])}, not on {h['name']}")
+        return None, 2
+    if not slot and len(mine) > 1:
+        import agy
+        from fleet import pct
+        us = {u["id"]: u for u in agy.usage(_reads(), _agy_rows())}
+        names = sorted(mine)
+        labels = [f"{a:4} {mine[a]['name']:12} 5H {pct(us[a]['five_hour'])}  7D {pct(us[a]['seven_day'])}"
+                  + (f"  ! {us[a]['why'][:60]}" if us[a]["why"] else "") for a in names]
+        slot = _pick(names, f"account for {what}", labels) if _interactive() else None
+        if not slot:
+            if not _interactive():
+                _err(f"choose an account for {what}: {usage} ({', '.join(names)})")
+            return None, 2
+    dst = mine[slot] if slot else h
+    ok, why = agy_accounts.ready(dst)
+    if not ok:
+        _err(why)
+        return None, 1
+    return dst, 0
+
+
+def _start_agy(args, h, project, label, slot=None):
+    """Start agy in a new session for work on host h (on the account `slot`, or the one
+    picked), then attach unless -d."""
     import agy
     if getattr(args, "shell", False):
         _err("--shell: plain shells on a remote host are not clanker sessions")
         return 2
     # --resume <id> → agy --conversation <id>; bare --resume → agy --continue (its newest
     # conversation there: agy has no picker flag, the picker is /resume inside agy)
+    h, rc = _agy_account_host(h, slot, f"a new agy session of {project}", f"clanker new agy {project} <account>")
+    if not h:
+        return rc
     name, msg = agy.start(h["name"], project, label, resume=args.resume)
     (_say if name else _err)(msg)
     if not name:
@@ -1327,7 +1410,8 @@ def cmd_new(args):
     from newsession import spawn, _session_exists, _slug
     slot, rest = _words(args)
     agent, rest = _take_agent(rest)
-    if agent == "agy" and slot:
+    agent = _slot_agent(agent, slot)
+    if agent == "agy" and _cc_slot(slot):
         return _no_agy_account(slot, rest)
     if args.shell:
         if agent == "agy":
@@ -1456,7 +1540,7 @@ def _new_unknown_word(args, agent, rest, here, place, slot, projs, hp):
         return 1
     if not _create_there(h, word):
         return 1
-    return _start_agy(args, h, word, rest[1:])
+    return _start_agy(args, h, word, rest[1:], slot)
 
 
 def _new_in(args, agent, p, place, label, slot):
@@ -1465,7 +1549,7 @@ def _new_in(args, agent, p, place, label, slot):
     import session_flow as sf
     from newsession import _session_exists, _pane_command, _slug
     if agent == "agy":
-        if slot:
+        if _cc_slot(slot):
             return _no_agy_account(slot, [p] + list(label))
         projs = sf.projects()
         rd = _agy_host_of(p, projs)
@@ -1478,7 +1562,7 @@ def _new_in(args, agent, p, place, label, slot):
                 if n and n in rrows:
                     _say(f"session '{n}' exists — opening it")
                     return _open_agy(args, n, None, row=rrows[n])
-        return _start_agy(args, rd["host"], p, label)
+        return _start_agy(args, rd["host"], p, label, slot)
     try:
         name = sf.session_name(p, label, "cc")
     except ValueError as e:
@@ -1628,13 +1712,30 @@ def _finish(args, data):
 
 def _open_agy(args, name, slot, row=None):
     """`clanker open <agy session>` / `clanker agy …`: straight into its tmux on the
-    remote host. agy has no account: a slot word is refused."""
+    remote host. An agy account word moves it there first, after a y/n (a script: -y)."""
     import agy
-    if slot:
+    if _cc_slot(slot):
+        if _agy_accounts():
+            return _no_agy_account(slot, [name])
         _err(f"'{name}' is an Antigravity session: agy has no accounts (it runs on its host's own login) "
              f"— clanker open {name}")
         return 2
     row = row or agy.inspect(name)
+    if row and row["state"] == "away" and (not slot or row["slots"] == [slot]):
+        _err(f"{row['detail']}. '{name}' can continue from its transcript on another account: "
+             f"clanker open {name} <account>")
+        return 1
+    if slot and row and row["slots"] != [slot]:
+        rc = _move_agy(args, name, slot, row)
+        if rc:
+            return rc
+        if rc == 0:
+            _result(args, {"session": name, "action": "switched", "agent": "agy", "account": slot})
+            if args.detach or getattr(args, "json", False):
+                return 0
+            ok, msg = agy.attach(name)
+            (_say if ok else _err)(msg)
+            return 0 if ok else 1
     if getattr(args, "print_path", False):
         _err(f"'{name}' is a session on a remote host, not a project")
         return 1
@@ -1655,6 +1756,23 @@ def _open_agy(args, name, slot, row=None):
     if args.detach or getattr(args, "json", False):
         return 0
     ok, msg = agy.attach(name)
+    (_say if ok else _err)(msg)
+    return 0 if ok else 1
+
+
+def _move_agy(args, name, slot, row):
+    """A slot on an agy session moves it to that account, after a y/n. As _move_account:
+    0 moved, None not moved (attach anyway), else the exit code."""
+    import agy_accounts
+    now = ",".join(row["slots"]) or "another account"
+    if not getattr(args, "yes", False):
+        if not _interactive():
+            _err(f"'{name}' runs on {now}: moving it to {slot} needs -y in a script (clanker open {name} {slot} -y)")
+            return 2
+        if not _yes(f"'{name}' runs on {now} — move it to {slot}? (agy starts there and reads the work so far)", False):
+            _say(f"not moved: '{name}' stays on {now}")
+            return None
+    ok, msg = agy_accounts.switch(name, slot, progress=_progress)
     (_say if ok else _err)(msg)
     return 0 if ok else 1
 
@@ -2229,7 +2347,8 @@ HELP_GROUPS = [
 HIDDEN = {"init", "dashboard", "compile", "lint-wiki", "temporal", "model-versions", "decompose",
           "regression", "suggest-skills", "cross-project", "contracts", "export", "import", "snapshot",
           "new-watchdog", "audit-configs", "ecc", "completion", "_complete",
-          "scratch", "attach", "list", "work", "tmux", "projects", "create", "adopt", "remove", "registry"}
+          "scratch", "attach", "list", "work", "tmux", "projects", "create", "adopt", "remove", "registry",
+          "agy-tunnel"}
 
 
 def help_verbs():
@@ -2457,6 +2576,10 @@ def build_parser():
                         'global env keys, hook errors (24 h); exit 1 on any finding')
     p.add_argument('--json', action='store_true', help='with --harness: JSON instead of the table')
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser('agy-tunnel')             # no help: a unit runs it, not a person
+    p.add_argument('device')
+    p.set_defaults(func=cmd_agy_tunnel)
 
     p = sub.add_parser('sync', help='Repo ↔ installed-hook parity: --check (default) / --apply (install) / --pin (wire settings.json to dist copies)')
     p.add_argument('--check', action='store_true', help='parity table (default)')

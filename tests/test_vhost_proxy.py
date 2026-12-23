@@ -1208,3 +1208,87 @@ def test_proxy_http_skips_load_vhost_proxies_without_location(monkeypatch):
             await up_server.close()
 
     asyncio.run(_run())
+
+
+def test_allowed_users_limit_a_vhost_and_forwarded_headers_are_removed(monkeypatch):
+    """`allowed_users`: a second Clanker user with a real 3FA login gets no ticket for the limited vhost, and neither
+    its cookie of a different vhost nor a valid cookie of the limited one opens it. The upstream sees no request."""
+    _reset_vhost_state()
+    for name in ("owner", "guest"):
+        webauth.add_user(name, "longpassword123", force=True)
+        webauth.activate_totp(name, webauth.totp(webauth._load()[name]["totp_secret"]))
+    limited, clanker = "limited.example.test", "clanker.example.test"
+
+    def config(**more):
+        monkeypatch.setenv("CLANKER_VHOST_PROXIES", json.dumps([
+            {"slug": "limited", "host": limited, "upstream": upstream, **more},
+            {"slug": "shared", "host": "shared.example.test", "upstream": upstream},
+        ]))
+
+    async def _run():
+        nonlocal upstream
+        seen = []
+
+        async def h_any(req):
+            seen.append(req.headers.copy())
+            return web.json_response({"ok": True})
+
+        up_app = web.Application()
+        up_app.router.add_route("*", "/{path:.*}", h_any)
+        up_server = TestServer(up_app)
+        await up_server.start_server()
+        upstream = f"http://127.0.0.1:{up_server.port}"
+        monkeypatch.setenv("CLANKER_BASE_URL", f"https://{clanker}")
+        config(allowed_users=["owner"])
+        try:
+            async with TestClient(TestServer(_make_clanker_app()), cookie_jar=aiohttp.DummyCookieJar()) as client:
+                async def get(host, path, cookie="", **headers):
+                    return await client.get(path, headers={"Host": host, "Cookie": cookie, **headers}, allow_redirects=False)
+
+                async def login(name):
+                    r = await client.post("/auth/login", headers={"Host": clanker}, allow_redirects=False, data={
+                        "username": name, "password": "longpassword123",
+                        "code": webauth.totp(webauth._load()[name]["totp_secret"])})
+                    return "clanker_session=" + r.cookies["clanker_session"].value
+
+                async def open_vhost(session, slug, host):
+                    to = urlsplit((await get(clanker, f"/go/{slug}", session)).headers["Location"])
+                    r = await get(host, f"{to.path}?{to.query}")
+                    return "clanker_proxy_session=" + r.cookies["clanker_proxy_session"].value
+
+                owner, guest = await login("owner"), await login("guest")
+
+                # The guest has a valid login and may open the other vhost, but gets no ticket for the limited one.
+                r = await get(clanker, "/go/limited", guest)
+                assert r.status == 403 and "Location" not in r.headers and not vhost_proxy._SSO_TICKETS
+                shared = await open_vhost(guest, "shared", "shared.example.test")
+                assert (await get("shared.example.test", "/api/x", shared)).status == 200
+                seen.clear()
+                assert (await get(limited, "/api/x", shared)).status == 401
+                forged = "clanker_proxy_session=" + vhost_proxy.sign_proxy_cookie(
+                    serve._cookie_secret(), "limited", limited, "guest")
+                assert (await get(limited, "/api/x", forged)).status == 403
+                assert (await get(limited, "/", forged, Accept="text/html")).status == 403
+                assert (await get(limited, "/ws", forged, Upgrade="websocket", Connection="Upgrade")).status == 403
+                assert not seen
+
+                # The owner gets in. The upstream sees no identity or forwarded header of the client.
+                mine = await open_vhost(owner, "limited", limited)
+                r = await get(limited, "/api/x", mine, **{
+                    "Forwarded": "for=evil", "X-Forwarded-Host": "evil.test", "X-Forwarded-Proto": "evil",
+                    "X-Forwarded-Port": "evil", "X-Forwarded-Prefix": "evil", "Tailscale-User-Login": "evil@evil.test"})
+                assert r.status == 200 and len(seen) == 1
+                assert "evil" not in str(seen[0])
+                assert seen[0]["X-Forwarded-Host"] == limited
+
+                # The list is read for each request, and a list that is not correct allows nobody.
+                for wrong in ([], "owner", None, [1]):
+                    config(allowed_users=wrong)
+                    assert (await get(limited, "/api/x", mine)).status == 403, wrong
+                    assert (await get(clanker, "/go/limited", owner)).status == 403, wrong
+                assert len(seen) == 1
+        finally:
+            await up_server.close()
+
+    upstream = ""
+    asyncio.run(_run())
