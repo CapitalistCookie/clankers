@@ -17,7 +17,7 @@ HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 
 
 def _sid(tag):
-    """Unique per RUN: the hook's /tmp/clanker-session-<id> dedup marker has a
+    """Unique per RUN: the hook's dedup marker (/tmp/clanker-session-end-<uid>/) has a
     60s TTL shared across pytest invocations — a fixed id makes back-to-back
     runs (fast suite then full suite) silently skip the record write."""
     return f"p6-{tag}-{uuid.uuid4().hex[:10]}"

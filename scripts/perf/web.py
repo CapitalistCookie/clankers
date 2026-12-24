@@ -68,15 +68,17 @@ def page(pw, box, wire, size, runs):
                 pg.p.goto("about:blank")
             d0, c0, m0 = wire.down, wire.conns, pg.metrics()
             pg.open()
+            first = wire.down - d0
+            pg.p.wait_for_function("() => typeof D !== 'undefined'", timeout=20000)      # the analytics too
             pg.p.wait_for_timeout(700)
             m = pg.metrics()
             t = pg.p.evaluate("""() => { const n = performance.getEntriesByType('navigation')[0], f = performance.getEntriesByName('first-contentful-paint')[0];
               return {card: window.__card, fcp: f && f.startTime, reqs: performance.getEntriesByType('resource').length + 1, long: __lt.reduce((a, b) => a + b, 0)}; }""")
-            t.update(kb=(wire.down - d0) / 1024, conns=wire.conns - c0, main=(m["TaskDuration"] - m0["TaskDuration"]) * 1000 if kind == "warm" else m["TaskDuration"] * 1000)
+            t.update(first=first / 1024, kb=(wire.down - d0) / 1024, conns=wire.conns - c0, main=(m["TaskDuration"] - m0["TaskDuration"]) * 1000 if kind == "warm" else m["TaskDuration"] * 1000)
             got.append(t)
             pg.close()
-        for k, unit in (("card", "ms"), ("fcp", "ms"), ("kb", "KB"), ("reqs", ""), ("conns", ""), ("main", "ms"), ("long", "ms")):
-            name = {"card": "first session card on the screen", "fcp": "first paint", "kb": "bytes down the wire", "reqs": "requests", "conns": "connections",
+        for k, unit in (("card", "ms"), ("fcp", "ms"), ("first", "KB"), ("kb", "KB"), ("reqs", ""), ("conns", ""), ("main", "ms"), ("long", "ms")):
+            name = {"card": "first session card on the screen", "fcp": "first paint", "first": "bytes until the first card", "kb": "bytes in all", "reqs": "requests", "conns": "connections",
                     "main": "main thread busy", "long": "long tasks, sum"}[k]
             row(f"page {kind}: {name}", med([g[k] or 0 for g in got]), unit)
 

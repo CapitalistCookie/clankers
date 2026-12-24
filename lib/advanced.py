@@ -146,9 +146,8 @@ def harness_version_snapshot():
 
     reg_path = os.environ.get("CLANKER_REGISTRY", os.path.expanduser("~/projects/.clanker.yaml"))
     if os.path.exists(reg_path):
-        import yaml
-        with open(reg_path) as f:
-            reg = yaml.safe_load(f) or {}
+        from registry import load
+        reg = load(reg_path)
         snapshot["projects"] = len(reg.get("projects", {}))
         snapshot["archetypes"] = len(reg.get("archetypes", {}))
 

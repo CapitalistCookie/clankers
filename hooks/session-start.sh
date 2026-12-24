@@ -579,9 +579,16 @@ if session_id:
 envf = E.get("CLAUDE_ENV_FILE")
 if envf and name and os.path.isfile(REGISTRY):
     try:
-        with open(envf, "a") as f:
-            f.write(f"export CLANKER_PROJECT={shlex.quote(name)}\n")
-            f.write(f"export CLANKER_ARCHETYPE={shlex.quote(archetype)}\n")
+        lines = f"export CLANKER_PROJECT={shlex.quote(name)}\nexport CLANKER_ARCHETYPE={shlex.quote(archetype)}\n"
+        # Every Bash command of the session runs this file, and it stays over each resume and compaction:
+        # one had the two lines 392 times, 4 ms of every command (2026-12-24).
+        had = ""
+        if os.path.exists(envf):
+            with open(envf) as f:
+                had = f.read()
+        if not had.endswith(lines):
+            with open(envf, "a") as f:
+                f.write(lines)
     except Exception as e:
         hook_err(1, "CLAUDE_ENV_FILE exports", e)
 

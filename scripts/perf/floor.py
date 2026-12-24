@@ -48,7 +48,7 @@ FIRST_SCREEN = """() => { const h = innerHeight; const used = new Set(), out = [
   walk(document.querySelector('.dashboard'), root);
   const probe = document.createElement('div'); probe.appendChild(root); const css = [];
   const take = (rules) => { let s = ''; for (const r of rules) { if (r.selectorText) { let hit = false; try { hit = !!document.querySelector(r.selectorText.replace(/::?[a-z-]+(\\([^)]*\\))?/g, '') || '*') && (probe.querySelector(r.selectorText.replace(/::?[a-z-]+(\\([^)]*\\))?/g, '') || '*') || /^(:root|html|body|\\*)/.test(r.selectorText)); } catch (e) {} if (hit) s += r.cssText; } else if (r.media) { if (matchMedia(r.media.mediaText).matches) s += take(r.cssRules); } } return s; };
-  for (const sh of document.styleSheets) { if (sh.href && sh.href.includes('app.css')) css.push(take(sh.cssRules)); }
+  for (const sh of document.styleSheets) { if (!sh.href || sh.href.includes('page.css')) css.push(take(sh.cssRules)); }
   return '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>CLANKER</title><style>' + css.join('') + '</style></head><body>' + root.outerHTML + '</body></html>'; }"""
 
 

@@ -6,10 +6,12 @@
 
 A look is an answer of /api/status. Frames (JSON):
   {"now": T, "all": {key: card}, "top": {...}}             the first one
-  {"now": T, "set": {key: {field: value}}, "un": {key: [field]}, "gone": [key], "top": {...}}
+  {"now": T, "set": {key: {field: value}}, "un": {key: [field]}, "gone": [key], "use": {n: row}, "top": {...}}
 `set` has the changed fields of a card (all of them for a new card), `un` those it no longer
 has, `top` the changed fields outside the cards. Absent = nothing. A card says `since` (epoch
-seconds) in place of `since_s`: an age changes each second, the moment does not.
+seconds) in place of `since_s`: an age changes each second, the moment does not. So do the
+windows of `account_usage`: they have `at` and no `age_s`. `use` has the rows of that table that
+changed, by their place, while the accounts in it stay the same ones.
 """
 import asyncio
 import logging
@@ -40,7 +42,12 @@ def shape(status, now, was=None):
                     and abs(old["since"] - c["since"]) <= SINCE_SLACK:
                 c["since"] = old["since"]
         cards[k] = c
-    return cards, {k: v for k, v in status.items() if k != "sessions"}
+    top = {k: v for k, v in status.items() if k != "sessions"}
+    if top.get("account_usage"):
+        top["account_usage"] = [
+            {**row, "windows": [{f: v for f, v in w.items() if f != "age_s"} for w in row["windows"]]}
+            if row.get("windows") else row for row in top["account_usage"]]
+    return cards, top
 
 
 def difference(a, b):
@@ -61,6 +68,11 @@ def difference(a, b):
     if gone:
         out["gone"] = gone
     top = {k: v for k, v in top_b.items() if k not in top_a or top_a[k] != v}
+    if "account_usage" in top:
+        old, new = ([(r.get("id"), r.get("host")) for r in t.get("account_usage") or ()] for t in (top_a, top_b))
+        if new and old == new:                       # one figure changes at a time: not the whole table for it
+            rows = zip(top_a["account_usage"], top.pop("account_usage"))
+            out["use"] = {str(i): r for i, (o, r) in enumerate(rows) if o != r}
     if top:
         out["top"] = top
     return out or None

@@ -21,7 +21,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import time
 
@@ -41,6 +40,15 @@ class AccountsError(Exception):
 
 # ─── the accounts command ──────────────────────────────────────────────────
 
+def on_path(name):
+    """shutil.which for a plain name (shutil loads the compression libraries: 2 ms)."""
+    for d in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
 def accounts_cmd():
     """argv of the accounts command, or None in single-slot mode. Looked up on PATH,
     then in the user's own bin dirs: a systemd service or a cron job runs with a PATH
@@ -50,7 +58,7 @@ def accounts_cmd():
     if v is not None:
         v = v.strip()
         return None if not v or v.lower() == "none" else shlex.split(v)
-    p = shutil.which("claude-acct")
+    p = on_path("claude-acct")
     if not p:
         for d in ("~/bin", "~/.local/bin"):
             c = os.path.join(os.path.expanduser(d), "claude-acct")
@@ -140,34 +148,65 @@ def _single():
              "fence": None, "owner_note": None}]
 
 
-def slots(online=False, max_age=LIST_TTL):
+def _shared_rows(cmd, rows=None):
+    """The offline answer of the accounts command as a file, for LIST_TTL: written with `rows`,
+    else read: (epoch, rows), or None when it is too old or of another command or home."""
+    path = os.path.join(os.environ.get("CLANKER_DATA", "/data/clanker"), "cache", "accounts-list.json")
+    key = [list(cmd), home_dir()]
+    try:
+        if rows is None:
+            with open(path) as f:
+                d = json.load(f)
+            return (d["at"], d["rows"]) if d["key"] == key and 0 <= time.time() - d["at"] < LIST_TTL else None
+        if os.path.isdir(os.path.dirname(os.path.dirname(path))):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.{os.getpid()}"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump({"key": key, "at": time.time(), "rows": rows}, f)
+            os.replace(tmp, path)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def slots(online=False, max_age=LIST_TTL, shared=False):
     """Every slot the accounts command knows, shaped by _shape. online=True asks
     the CLI for each slot's login state (~0.6 s, for pickers); the default reads
-    the cached state (~0.1 s, for display). Raises AccountsError on failure."""
+    the cached state (~0.1 s, for display). shared=True (a view, never an action) takes the
+    answer that another clanker process got in the last LIST_TTL; the usage figures are read
+    from this box's files in any case. Raises AccountsError on failure."""
     cmd = accounts_cmd()
     if not cmd:
         return _single()
     key = (tuple(cmd), online, home_dir())
-    hit = _cache.get(key)
-    if hit and time.time() - hit[0] < max_age:
-        return hit[1]
-    p = _run(["list", "--json"] + ([] if online else ["--offline"]))
-    rows = _json(p, "list")
-    if p.returncode != 0 or not isinstance(rows, list):
-        raise AccountsError(f"list: rc {p.returncode}: {(p.stderr or '').strip()[:300]}")
+    for k in (key, key + ("shared",)) if shared else (key,):
+        hit = _cache.get(k)
+        if hit and time.time() - hit[0] < max_age:
+            return hit[1]
+    at, rows = (_shared_rows(cmd) if shared and not online else None) or (None, None)
+    if at:
+        key += ("shared",)                   # an action in this process still asks the command itself
+    else:
+        p = _run(["list", "--json"] + ([] if online else ["--offline"]))
+        rows = _json(p, "list")
+        if p.returncode != 0 or not isinstance(rows, list):
+            raise AccountsError(f"list: rc {p.returncode}: {(p.stderr or '').strip()[:300]}")
+        at = time.time()
+        if not online:
+            _shared_rows(cmd, rows)
     home_real = _real(home_dir())
     rows = [r for r in rows if isinstance(r, dict) and r.get("slot")]
     places = [p for p in (_place(r, home_real) for r in rows) if p["real"]]
     out = [_shape(r, home_real, places) for r in rows]
-    _cache[key] = (time.time(), out)
+    _cache[key] = (at, out)
     return out
 
 
-def slots_or_home(online=False):
+def slots_or_home(online=False, shared=False):
     """slots(), or — when the accounts command fails — the home slot alone, so a
     reader (dashboard, registry) still sees the home fleet. Returns (slots, error)."""
     try:
-        return slots(online=online), None
+        return slots(online=online, shared=shared), None
     except AccountsError as e:
         home = dict(_single()[0], id="?home", status="?", why="")
         return [home], str(e)
@@ -181,7 +220,7 @@ def slots_display():
     figures from the fast list, login state and plan from the checked list,
     cached LOGIN_TTL — so a never-checked `live?` slot is not shown as usable, and
     the dashboard and `clanker ls` say the same thing."""
-    sl, err = slots_or_home()
+    sl, err = slots_or_home(shared=True)
     if err or (len(sl) == 1 and sl[0].get("single")):
         return sl, err
     try:

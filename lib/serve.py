@@ -25,6 +25,7 @@ import termios
 import threading
 import time
 import uuid
+import weakref
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, quote
@@ -109,6 +110,7 @@ import ccpings
 import claude_registry
 import fswatch
 import livelist
+import webpage
 import pingledger
 import promptbox
 import tmuxctl
@@ -250,7 +252,7 @@ async def auth_middleware(request, handler):
     """Only a valid signed session cookie grants access. The cookie is issued
     solely by handle_login_submit after a successful username + password + TOTP
     login. No token bypass, no OAuth, no trusted header."""
-    if (request.path in ("/healthz", "/favicon.ico")
+    if (request.path in ("/healthz", "/favicon.ico", "/manifest.webmanifest")
             or request.path.startswith("/auth/")
             or request.path.startswith("/vendor/")):
         return await handler(request)
@@ -297,6 +299,19 @@ async def handle_favicon(request):
         content_type="image/svg+xml",
         headers={"Cache-Control": "public, max-age=86400"},
     )
+
+
+async def handle_manifest(request):
+    """GET /manifest.webmanifest — the dashboard as an installed app (unauthenticated)."""
+    import webapp
+    return web.json_response(webapp.manifest(), content_type="application/manifest+json")
+
+
+async def handle_app_icon(request):
+    """GET /vendor/<icon>.png — under /vendor/, so without a login and cached for days."""
+    import webapp
+    png = await asyncio.to_thread(webapp.icon, request.path.rsplit("/", 1)[1])
+    return web.Response(body=png, content_type="image/png")
 
 
 # ── Login: username + password + TOTP (RFC 6238) ──
@@ -372,6 +387,10 @@ button:hover {{ background: #a33a0a; }}
 <script>
 // a ping's link names a session after the #: the browser carries it through the redirects, not through a form
 document.querySelector('form').action += location.hash;
+// one login page, however many pings are tapped (app: web/onetab.js)
+const tabs = new BroadcastChannel('clanker-tabs');
+tabs.onmessage = (e) => {{ if (e.data.is === 'new' && document.hidden) window.close(); }};
+if (location.hash) tabs.postMessage({{ is: 'new', from: 'login' }});
 </script>
 </body></html>'''
 
@@ -661,26 +680,30 @@ async def handle_register_submit(request):
     raise resp
 
 
+def _security_headers(request, resp):
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if request.get("keeps"):                    # its name changes when its bytes do; private: it needs the login
+        resp.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+    elif request.path.startswith("/vendor/"):
+        resp.headers["Cache-Control"] = "public, max-age=604800"
+    elif request.path.startswith("/app/"):
+        resp.headers["Cache-Control"] = "no-cache"
+    else:
+        resp.headers["Cache-Control"] = "no-store, must-revalidate"
+    resp.headers["X-Clanker-Build"] = BUILD_ID
+    if _is_https(request):
+        resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+
 @web.middleware
 async def security_middleware(request, handler):
     """Add security headers to all responses (including raised HTTP redirects)."""
     def _apply_headers(resp):
-        # WebSocket responses are already prepared by the time the handler returns;
-        # setting headers on them is a no-op at best, so skip.
-        if isinstance(resp, web.WebSocketResponse):
-            return
-        resp.headers["X-Content-Type-Options"] = "nosniff"
-        resp.headers["X-Frame-Options"] = "DENY"
-        resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        if request.path.startswith("/vendor/"):
-            resp.headers["Cache-Control"] = "public, max-age=604800"
-        elif request.path.startswith("/app/"):
-            resp.headers["Cache-Control"] = "no-cache"
-        else:
-            resp.headers["Cache-Control"] = "no-store, must-revalidate"
-        resp.headers["X-Clanker-Build"] = BUILD_ID
-        if _is_https(request):
-            resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        # Already sent: a WebSocket, or the page, which handle_index sends in two parts.
+        if not resp.prepared:
+            _security_headers(request, resp)
 
     try:
         response = await handler(request)
@@ -712,7 +735,6 @@ class Cache:
 
 # TTL 300 > the refresher's 120s period: '/' serves warm cache always; the TTL
 # only matters as a staleness ceiling if the refresher task dies.
-_dashboard_cache = Cache(ttl=300)
 _status_cache = Cache(ttl=2)
 _status_locks = {}
 _agy_locks = {}
@@ -1672,47 +1694,99 @@ _OUTSIDE = "it runs in a terminal outside tmux: it can be read here, not typed i
 # Routes
 # ══════════════════════════════════════════════════════════════════════════════
 
-_APP_ASSET_RE = re.compile(r"(/app/[A-Za-z0-9_./-]+\.(?:js|css))(?!\?v=)")
+_analytics = {"version": "", "body": b"", "gzip": b"", "about": ""}      # what dashboard_refresher made last
+_analytics_locks = {}
+_shell = {"key": None, "parts": None}
 
 
-def _stamp_assets(html):
-    """Version-stamp all /app/*.js and /app/*.css URLs with the process BUILD_ID.
+async def _make_analytics():
+    """The data of the analytics (about 0.9 s: git processes for the registry, scans of the session store)."""
+    from dashboard_data import generate_dashboard_data
+    data = await asyncio.to_thread(generate_dashboard_data)
+    body = f"const D = {json.dumps(data)};".encode()
+    s = data.get("summary") or {}
+    _analytics.update(body=body, gzip=webpage.gzip(body), version=hashlib.sha256(body).hexdigest()[:12], about=(
+        f"Generated {str(data.get('generated_at') or '')[:16].replace('T', ' ')} UTC<br>"
+        f"{int(s.get('total_sessions') or 0):,} sessions / {int(s.get('projects') or 0):,} projects (90d)"))
 
-    The page itself is no-store, so every load carries current URLs; a build
-    change forces every intermediary (browser heuristics, Cloudflare edge,
-    bfcache-restored documents doing a late fetch) to refetch the assets.
-    Without this, 'did the deploy land on the phone' was unanswerable
-    (operator hit exactly that, 2026-07-19)."""
-    return _APP_ASSET_RE.sub(rf"\1?v={BUILD_ID}", html)
+
+def _page_shell():
+    """(before the first list, after it): made again when a file of the page, the data or the palette changes."""
+    import palette
+    from dashboard import _build_html
+    colours = palette.css()
+    key = (webpage.state(), _analytics["version"], colours)
+    if _shell["key"] != key:
+        rest = f"<style>{colours}</style>\n" + webpage.read_web("live.html")
+        _shell.update(key=key, parts=webpage.page(
+            _build_html("null"), rest, f"/analytics.js?v={_analytics['version']}", _analytics["about"]))
+    return _shell["parts"]
 
 
-_stamp_app_urls = _stamp_assets
+async def _first_list():
+    """The session list as the first frame of /ws/sessions has it."""
+    feed = _list_feeds.get(asyncio.get_running_loop())
+    if feed and feed.state:
+        return feed.whole()
+    now = time.time()
+    cards, top = livelist.shape(await _status(max_age=1e9), now)
+    return {"now": round(now), "all": cards, "top": top}
+
+
+FIRST_LIST_SECS = 1.0       # a page without its list asks for it itself
 
 
 async def handle_index(request):
-    """Serve the live dashboard from the warm cache (see dashboard_refresher).
-
-    The build costs ~0.9s (registry git subprocesses + session-store scans);
-    paying it inline on the first request after any idle >TTL stacked a full
-    second on top of tunnel RTT — the refresher pays it off-request instead."""
-    cached = _dashboard_cache.get()
-    if cached:
-        resp = web.Response(text=cached, content_type="text/html")
-        resp.enable_compression()
-        return resp
-
-    # Cold start only (first request racing the refresher's first build).
-    from dashboard import _build_html
-    from dashboard_data import generate_dashboard_data
-    data = await asyncio.to_thread(generate_dashboard_data)
-    data_json = json.dumps(data, indent=None)
-    base_html = _build_html(data_json)
-    html = _stamp_assets(
-        base_html.replace("</body>", _live_features_html() + "\n</body>"))
-    _dashboard_cache.set(html)
-    resp = web.Response(text=html, content_type="text/html")
-    resp.enable_compression()
+    """The page, with the session list in it (lib/webpage.py). What is before the list goes out at once."""
+    look = asyncio.ensure_future(_first_list())
+    before, after = _page_shell()
+    stream = webpage.Stream(request.headers.get("Accept-Encoding", ""))
+    resp = web.StreamResponse(headers={"Content-Type": "text/html; charset=utf-8", "Vary": "Accept-Encoding"})
+    if stream.gz:
+        resp.headers["Content-Encoding"] = "gzip"
+    _security_headers(request, resp)
+    await resp.prepare(request)
+    await resp.write(stream.part(before))
+    done, _ = await asyncio.wait({look}, timeout=FIRST_LIST_SECS)
+    first = None
+    if done:
+        try:
+            first = look.result()
+        except Exception as e:
+            log.warning("the first list: %s: %s", type(e).__name__, e)
+    await resp.write(stream.part(webpage.script_data(first) + after, last=True))
     return resp
+
+
+async def handle_analytics(request):
+    """The data of the analytics as a script. The page names it by its version."""
+    async with _loop_lock(_analytics_locks):
+        if not _analytics["body"]:                   # the refresher has not made it yet
+            await _make_analytics()
+    if request.query.get("v") == _analytics["version"]:
+        request["keeps"] = True
+    resp = web.Response(body=_analytics["body"], content_type="text/javascript", charset="utf-8", headers={"Vary": "Accept-Encoding"})
+    if "gzip" in request.headers.get("Accept-Encoding", ""):
+        resp.body = _analytics["gzip"]
+        resp.headers["Content-Encoding"] = "gzip"
+    return resp
+
+
+async def handle_asset(request):
+    """A file of /app/ or /vendor/, packed. A request that names the present build may keep it."""
+    root = webpage.WEB if request.path.startswith("/app/") else webpage.VENDOR
+    got = await asyncio.to_thread(webpage.packed, root, request.match_info["name"], request.headers.get("Accept-Encoding", ""))
+    if got is None:
+        raise web.HTTPNotFound()
+    body, ctype, key, how = got
+    if request.query.get("v") == webpage.build_id():
+        request["keeps"] = True
+    headers = {"ETag": f'"{key}{how}"', "Vary": "Accept-Encoding"}
+    if request.headers.get("If-None-Match") == headers["ETag"]:
+        return web.Response(status=304, headers=headers)
+    if how:
+        headers["Content-Encoding"] = how
+    return web.Response(body=body, content_type=ctype, charset="utf-8" if ctype.startswith("text/") else None, headers=headers)
 
 
 def _read_proc_env(pid, env_cache=None):
@@ -2031,10 +2105,11 @@ async def _list_events():
 
 
 async def handle_list(request):
-    """WebSocket: the session list, then what changes in it. The page may send {"type": "ping"}."""
+    """WebSocket: the session list, then what changes in it. The page may send {"type": "ping"}, or
+    {"type": "look"} after it did something that changes the list."""
     if not _ws_origin_ok(request):
         return web.Response(status=403, text="Origin not allowed")
-    ws = web.WebSocketResponse(heartbeat=30, compress=True)
+    ws = PageSocket(heartbeat=30, compress=True)
     await ws.prepare(request)
     loop = asyncio.get_running_loop()
     feed = _list_feeds.setdefault(loop, livelist.Feed(_list_look))
@@ -2058,6 +2133,8 @@ async def handle_list(request):
         async for msg in ws:
             if msg.type == web.WSMsgType.TEXT and '"ping"' in msg.data:
                 await ws.send_str('{"type":"pong"}')
+            elif msg.type == web.WSMsgType.TEXT and '"look"' in msg.data:
+                feed.touch()
     finally:
         out.cancel()
         feed.leave(q)
@@ -2129,6 +2206,39 @@ _reader_stop = [False]
 
 async def _reader_shutdown(app):
     _reader_stop[0] = True      # a waiting request must not hold up a restart
+
+
+class PageSocket(web.WebSocketResponse):
+    """A WebSocket of an open page. Known, because aiohttp waits for each one at its own end:
+    a restart with one open page took 42 to 91 s (2026-12-24)."""
+    open = weakref.WeakSet()
+
+    async def prepare(self, request):
+        w = await super().prepare(request)
+        self.open.add(self)
+        return w
+
+
+STOP_SECS = 5               # for what still runs at a stop; then it is cancelled
+
+
+_socket_tasks = weakref.WeakSet()      # the requests that a WebSocket serves, of the spectator and the proxy too
+
+
+@web.middleware
+async def socket_middleware(request, handler):
+    if request.headers.get("Upgrade", "").lower() == "websocket":
+        _socket_tasks.add(asyncio.current_task())
+    return await handler(request)
+
+
+async def _sockets_shutdown(app):
+    """The pages hear that the server goes, and connect again by themselves."""
+    ends = [asyncio.create_task(w.close(code=1012, message=b"The dashboard restarts")) for w in list(PageSocket.open)]
+    if ends:
+        await asyncio.wait(ends, timeout=2)
+    for t in list(_socket_tasks):
+        t.cancel()
 
 
 async def _reader_local(request, _reader, rec, q):
@@ -2588,7 +2698,7 @@ async def handle_session_new(request):
                 cwd = projs[project]
             try:                    # the name ends in its agent: review → review-cc (2026-12-08)
                 sname = session_flow.session_name(project, [name] if name else [])
-            except ValueError as e:
+            except (ValueError, TimeoutError) as e:
                 return {"error": str(e)}
         chk = subprocess.run(["tmux", "has-session", "-t", f"={sname}"],
                              capture_output=True, timeout=5)
@@ -3053,7 +3163,7 @@ async def handle_ws_sysmon(request):
     global _sysmon_streams, _sysmon_last_touch
     if not _ws_origin_ok(request):
         return web.Response(status=403, text="Origin not allowed")
-    ws = web.WebSocketResponse(heartbeat=30)
+    ws = PageSocket(heartbeat=30)
     await ws.prepare(request)
     _sysmon_last_touch = time.time()   # S7: an open stream re-arms the fast warm cadence
     if _sysmon_streams >= MAX_SYSMON_STREAMS:
@@ -3298,6 +3408,23 @@ def _remote_take_back(host_name, user, session_name, queue=True):
         return {"error": str(e)[:200]}
     except ValueError:
         return {"error": (p.stderr or "no answer").strip()[-200:]}
+
+
+def screen_delta(old, new):
+    """The screen `new` for a page that has `old`: [[first, n], "text", ...]. [first, n]: n lines of the old
+    one from there; a text: a new line."""
+    was, at, out = old.split("\n"), {}, []
+    for i, line in enumerate(was):
+        at.setdefault(line, i)
+    for line in new.split("\n"):
+        run = out[-1] if out and isinstance(out[-1], list) else None
+        if run and sum(run) < len(was) and was[sum(run)] == line:
+            run[1] += 1
+        elif line in at:
+            out.append([at[line], 1])
+        else:
+            out.append(line)
+    return out
 
 
 class _PaneWatcher:
@@ -3583,7 +3710,7 @@ async def handle_view(request):
     if not _ws_origin_ok(request):
         return web.Response(status=403, text="Origin not allowed")
 
-    ws = web.WebSocketResponse(heartbeat=30)
+    ws = PageSocket(heartbeat=30)
     await ws.prepare(request)
 
     session_name = request.match_info["session"]
@@ -3656,6 +3783,7 @@ async def handle_view(request):
 
     # Chat's closed live panel shows only the status rows: {"type": "rows", "n": 3}; 0 = the whole screen.
     rows = {"n": 0, "sent": None}
+    by_line = request.query.get("lines") == "1"          # a page that is older than this server takes whole screens
 
     async def capture_reader():
         import reader as _reader
@@ -3676,10 +3804,15 @@ async def handle_view(request):
                 if ws not in watcher.cursors:
                     cursor = ""
                 if (item, cursor) != rows["sent"]:
+                    screen = {"data": item}
+                    if by_line and rows["sent"]:
+                        d = screen_delta(rows["sent"][0], item)
+                        if sum(len(x) if isinstance(x, str) else 8 for x in d) < len(item):
+                            screen = {"d": d}
                     rows["sent"] = (item, cursor)
                     x, y, on = (cursor.strip().split(",") + ["", "", ""])[:3]
-                    await ws.send_str(json.dumps({"type": "content", "data": item,
-                                                  **({"cursor": [int(x), int(y)]} if on == "1" else {})}))
+                    await ws.send_str(json.dumps({"type": "content", **screen,
+                                                  **({"cursor": [int(x), int(y)]} if on == "1" else {})}, separators=(",", ":")))
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -3879,7 +4012,7 @@ async def handle_terminal(request):
     if not _ws_origin_ok(request):       # fail-closed CSWSH guard (see _ws_origin_ok)
         return web.Response(status=403, text="Origin not allowed")
 
-    ws = web.WebSocketResponse(heartbeat=30)
+    ws = PageSocket(heartbeat=30)
     await ws.prepare(request)
 
     session_name = request.match_info["session"]
@@ -4229,7 +4362,10 @@ def _session_link(name=None):
 
 async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, agent="cc", click=None, wake=True):
     """POST one ntfy message. Returns (delivered, muted_until) — 'delivered'
-    only on a 200 (evidence, never assumption); a 429 arms the 30-min mute."""
+    only on a 200 (evidence, never assumption); a 429 arms the 30-min mute. Without a topic nothing
+    leaves: the default server is the public one."""
+    if not NTFY_TOPIC:
+        return False, muted_until
     if _ntfy_muted(title, agent=agent):
         log.info("Muted (%s): %s", agent, title)
         return False, muted_until
@@ -4801,26 +4937,17 @@ async def orch_supervise(app):
 
 
 async def dashboard_refresher(app):
-    """Keep the dashboard HTML cache warm OFF-request.
-
-    generate_dashboard_data costs ~0.9s (registry git subprocesses + session
-    store scans). Built inline, the first request after any idle > cache TTL
-    stacked that on top of tunnel RTT — the recurring 'dashboard takes forever'
-    (2026-07-19). Refresh every 120s < the 300s TTL, so '/' always serves warm."""
-    from dashboard import _build_html
-    from dashboard_data import generate_dashboard_data
-    first = True
+    """Keep the data of the analytics and the packed files of the page ready, so that no request waits for them."""
+    packed = None
     while True:
         try:
-            t0 = time.time()
-            data = await asyncio.to_thread(generate_dashboard_data)
-            html = _stamp_assets(
-                _build_html(json.dumps(data, indent=None)).replace(
-                    "</body>", _live_features_html() + "\n</body>"))
-            _dashboard_cache.set(html)
-            (log.info if first else log.debug)(
-                "dashboard cache warmed in %.2fs", time.time() - t0)
-            first = False
+            t0, state = time.time(), webpage.state()
+            async with _loop_lock(_analytics_locks):
+                await _make_analytics()
+            if state != packed:
+                await asyncio.to_thread(webpage.pack_files)
+                packed = state
+            log.debug("the page's data made in %.2fs", time.time() - t0)
         except Exception as e:
             log.warning("dashboard refresh failed: %s", e)
         await asyncio.sleep(120)
@@ -4869,33 +4996,22 @@ async def stop_background(app):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Live features HTML injection
-# ══════════════════════════════════════════════════════════════════════════════
-
-_LIVE_HTML_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "live.html")
-
-
-def _live_features_html():
-    """Markup appended before </body> for the live features (terminal, sysmon,
-    tiled view, orchestration)."""
-    import palette
-    with open(_LIVE_HTML_PATH, encoding="utf-8") as f:
-        return f"<style>{palette.css()}</style>\n" + f.read()
-
-
-# ══════════════════════════════════════════════════════════════════════════════
 # App setup
 # ══════════════════════════════════════════════════════════════════════════════
 
 def create_app():
     vhost_mw = vhost_proxy.make_vhost_middleware(_cookie_secret, _is_https, BUILD_ID)
-    middlewares = [vhost_mw, security_middleware, auth_middleware]
+    middlewares = [socket_middleware, vhost_mw, security_middleware, auth_middleware]
 
     app = web.Application(middlewares=middlewares)
     app.router.add_get("/", handle_index)
     app.router.add_get("/go/{slug}", handle_go)
     app.router.add_get("/healthz", handle_healthz)   # unauthenticated (see auth_middleware)
     app.router.add_get("/favicon.ico", handle_favicon)  # unauthenticated SVG icon
+    app.router.add_get("/manifest.webmanifest", handle_manifest)
+    import webapp
+    for icon in webapp.ICONS:                        # before the static /vendor/ below
+        app.router.add_get("/vendor/" + icon, handle_app_icon)
     app.router.add_get("/api/status", handle_status)
     app.router.add_get("/ws/sessions", handle_list)
     app.router.add_get("/api/reader/{session}", handle_reader)
@@ -4916,11 +5032,10 @@ def create_app():
 
     # Vendored JS/CSS (xterm, qrcode) served locally — no external CDN dependency,
     # so the page never blocks on a slow/unreachable jsdelivr. Public (auth-exempt).
-    app.router.add_static("/vendor/", os.path.join(os.path.dirname(__file__), "vendor"))
-    # The dashboard SPA's own CSS/JS (extracted from the Python HTML strings).
-    # Behind auth like the page itself (not exempted below); the static handler's
-    # Last-Modified/ETag pairs with the /app/ no-cache header so reloads 304 cheaply.
-    app.router.add_static("/app/", os.path.join(os.path.dirname(__file__), "web"))
+    app.router.add_get("/vendor/{name:.+}", handle_asset)
+    # The dashboard's own CSS/JS, behind auth like the page itself (not exempted below).
+    app.router.add_get("/app/{name:.+}", handle_asset)
+    app.router.add_get("/analytics.js", handle_analytics)
 
     app.router.add_get("/auth/login", handle_login)
     app.router.add_post("/auth/login", handle_login_submit)
@@ -4939,6 +5054,7 @@ def create_app():
     app.on_startup.append(start_background)
     _reader_stop[0] = False
     app.on_shutdown.append(_reader_shutdown)
+    app.on_shutdown.append(_sockets_shutdown)
     app.on_cleanup.append(stop_background)
     vhost_proxy.init_app(app)
     return app
@@ -4983,7 +5099,7 @@ def run_server(host=None, port=None, ntfy_topic=None):
     if NTFY_TOPIC:
         print(f"  Ntfy:  {NTFY_SERVER}/{NTFY_TOPIC}")
     print(f"  {'─' * 50}\n")
-    web.run_app(app, host=HOST, port=PORT, print=None)
+    web.run_app(app, host=HOST, port=PORT, print=None, shutdown_timeout=STOP_SECS)
 
 
 if __name__ == "__main__":

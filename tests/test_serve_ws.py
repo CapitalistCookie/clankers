@@ -23,7 +23,7 @@ import tempfile
 import time
 
 import pytest
-from aiohttp import web, WSMsgType
+from aiohttp import ClientSession, web, WSMsgType
 from aiohttp.test_utils import TestClient, TestServer
 
 # Import-time isolation dance (see test_serve_state.py): importing serve pulls
@@ -73,7 +73,7 @@ async def _collect(ws, want, timeout=6.0, limit=200):
     return None, frames
 
 
-def _run(coro_factory, monkeypatch, hb=0.2, recheck=2):
+def _run(coro_factory, monkeypatch, hb=0.2, recheck=2, query=""):
     """Boot the handler on a test server and run one client coroutine."""
     monkeypatch.setattr(serve, "VIEW_HEARTBEAT_SECS", hb)
     monkeypatch.setattr(serve, "VIEW_EMPTY_RECHECK", recheck)
@@ -89,7 +89,7 @@ def _run(coro_factory, monkeypatch, hb=0.2, recheck=2):
         await client.start_server()
         try:
             origin = f"http://{server.host}:{server.port}"
-            ws = await client.ws_connect(f"/ws/view/{SESSION}",
+            ws = await client.ws_connect(f"/ws/view/{SESSION}{query}",
                                          headers={"Origin": origin})
             try:
                 return await coro_factory(ws)
@@ -154,6 +154,28 @@ def test_content_frames_follow_pane_changes(monkeypatch):
         return True
 
     assert _run(scenario, monkeypatch, hb=30) is True
+
+
+def test_a_page_that_asks_for_lines_gets_only_what_changed(monkeypatch):
+    monkeypatch.setattr(serve, "list_panes", lambda: _panes())
+    screen = {"text": "\n".join(f"a long line of the program, number {i}" for i in range(30))}
+    monkeypatch.setattr(serve, "capture_pane_ansi", lambda target, scrollback=False, **kw: screen["text"])
+
+    async def scenario(ws):
+        full, _ = await _collect(ws, lambda f: f.get("type") == "content")
+        assert full["data"] == screen["text"] and "d" not in full
+        screen["text"] = screen["text"].split("\n", 1)[1] + "\nnew"
+        one, _ = await _collect(ws, lambda f: f.get("type") == "content")
+        assert one["d"] == [[1, 29], "new"] and "data" not in one
+        await ws.send_str(json.dumps({"type": "rows", "n": 3}))          # another part of the screen: from what this page has
+        some, _ = await _collect(ws, lambda f: f.get("type") == "content")
+        assert "new" in json.dumps(some)
+        screen["text"] = "all\nother"
+        other, _ = await _collect(ws, lambda f: f.get("type") == "content" and "other" in json.dumps(f))
+        assert other
+        return True
+
+    assert _run(scenario, monkeypatch, hb=30, query="?lines=1") is True
 
 
 def test_moved_target_is_reresolved(monkeypatch):
@@ -225,6 +247,8 @@ def test_heartbeat_threshold_is_under_the_client_stall_window():
     stall_ms = int(m.group(1))
     assert serve.VIEW_HEARTBEAT_SECS * 1000 * 2 < stall_ms, (
         f"heartbeat {serve.VIEW_HEARTBEAT_SECS}s too slow for STALL_MS={stall_ms}")
+    # The session list has a second way, /api/status: it takes that one after one missed heartbeat.
+    assert serve.VIEW_HEARTBEAT_SECS * 1000 * 1.5 < int(re.search(r"const LIST_STALL_MS = (\d+)", js).group(1))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1361,3 +1385,49 @@ def test_the_cursor_comes_with_the_screen_when_somebody_types_into_it(tmux, monk
         return True
 
     assert _run(scenario, monkeypatch, hb=0.2) is True
+
+
+def test_a_restart_does_not_wait_for_an_open_page(monkeypatch):
+    """aiohttp waits 60 s for each open WebSocket when it stops: a restart with one open page took
+    42 to 91 s (2026-12-24). The page hears that the server goes (1012), and the stop is short."""
+    async def go():
+        async def sockets(request):
+            ws = serve.PageSocket()
+            await ws.prepare(request)
+            async for _ in ws:
+                pass
+            return ws
+
+        async def foreign(request):          # the spectator's: a class that the dashboard does not know
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            async for _ in ws:
+                pass
+            return ws
+        app = web.Application(middlewares=[serve.socket_middleware])
+        app.router.add_get("/ws", sockets)
+        app.router.add_get("/foreign", foreign)
+        app.on_shutdown.append(serve._sockets_shutdown)
+        runner = web.AppRunner(app, shutdown_timeout=60)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        async with ClientSession() as s:
+            pages = [await s.ws_connect(f"http://127.0.0.1:{runner.addresses[0][1]}/{p}")
+                     for p in ("ws", "ws", "foreign")]
+            heard = [asyncio.create_task(p.receive()) for p in pages]
+            t = time.monotonic()
+            await runner.cleanup()
+            took = time.monotonic() - t
+            return took, [(await h).data for h in heard]
+    took, codes = asyncio.run(go())
+    assert codes[:2] == [1012] * 2
+    assert took < 10
+
+
+def test_every_socket_of_the_server_is_known_at_the_stop():
+    with open(serve.__file__, encoding="utf-8") as f:
+        src = f.read()
+    assert "= web.WebSocketResponse(" not in src
+    assert "middlewares = [socket_middleware, " in src
+    assert "app.on_shutdown.append(_sockets_shutdown)" in src and "shutdown_timeout=STOP_SECS" in src

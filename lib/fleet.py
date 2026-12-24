@@ -11,7 +11,6 @@ Antigravity (agy) sessions on remote hosts (lib/agy.py) join the same rows with
 agent "agy" and their host; each host's quota (its one login) joins the usage table. collect()
 reads both, the remote hosts in a thread while the local fleet is read.
 """
-import difflib
 import json
 import os
 import re
@@ -36,11 +35,19 @@ SHELLS = ("bash", "zsh", "sh", "dash", "fish")
 
 # ─── tmux ──────────────────────────────────────────────────────────────────
 
+TMUX_WAIT_S = 15          # it answers in milliseconds; on a box at load 200 it took over 5 s
+
+
 def _tmux(args):
+    """What tmux prints; "" without a server or without tmux. TimeoutError when it does not
+    answer: that is no news about the sessions, and not "there are none"."""
     try:
-        p = subprocess.run(["tmux"] + args, capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
+        p = subprocess.run(["tmux"] + args, capture_output=True, text=True, timeout=TMUX_WAIT_S)
+    except OSError:
         return ""
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(f"tmux did not answer in {TMUX_WAIT_S} s (is the box overloaded?): "
+                           "the sessions here are not known") from None
     return p.stdout if p.returncode == 0 else ""
 
 
@@ -84,7 +91,7 @@ def rows(sl=None, now=None):
     import session_flow
     now = now or time.time()
     if sl is None:
-        sl, _err = accounts.slots_or_home()
+        sl, _err = accounts.slots_or_home(shared=True)
     recs = claude_registry.read_all(sl)
     try:
         projs = session_flow.projects()
@@ -155,20 +162,22 @@ def collect(sl=None, now=None):
     """(rows, usage, down): every session row, local and remote, most urgent first;
     every account worth showing, Claude's then Antigravity's; the remote hosts that
     did not answer [{host, user, error}]. The remote hosts are read in a thread while
-    the local fleet is read, so a slow host costs its own time only."""
+    the local fleet is read, so a slow host costs its own time only. `sl`: the slots, or a
+    function that reads them (then that too runs beside the remote read)."""
     import agy
-    from concurrent.futures import ThreadPoolExecutor
-    if sl is None:
-        sl, _err = accounts.slots_or_home()
-    with ThreadPoolExecutor(max_workers=1) as ex:
-        fut = ex.submit(agy.read_all)
-        rs = rows(sl, now)
+    from remote import in_parallel
+    slots = sl if callable(sl) else (lambda: accounts.slots_or_home(shared=True)[0] if sl is None else sl)
+
+    def near():
+        got = slots()
+        return got, rows(got, now)
+
+    def far():
         try:
-            reads = fut.result()
+            return agy.read_all(), []
         except Exception as e:            # never lose the local fleet to a remote fault
-            reads, down0 = [], [{"host": "?", "user": None, "error": f"{type(e).__name__}: {e}"}]
-        else:
-            down0 = []
+            return [], [{"host": "?", "user": None, "error": f"{type(e).__name__}: {e}"}]
+    (sl, rs), (reads, down0) = in_parallel(lambda f: f(), [near, far])
     ars, down = agy.rows(now=now, reads=reads)
     allrows = sorted(rs + ars, key=lambda r: (RANK.get(r["state"], 9), r["name"].lower()))
     return allrows, usage(sl, rs) + agy.usage(reads, ars), down0 + down
@@ -388,10 +397,15 @@ def render_rows(rs, now, show_shells=False, paint=None):
 def width():
     """The terminal's width (80 when unknown, e.g. in a pipe)."""
     try:
-        import shutil
-        return max(40, shutil.get_terminal_size((100, 24)).columns)
-    except (OSError, ValueError):
-        return 100
+        cols = int(os.environ["COLUMNS"])
+    except (KeyError, ValueError):
+        cols = 0
+    if cols <= 0:
+        try:
+            cols = os.get_terminal_size(sys.__stdout__.fileno()).columns or 100
+        except (AttributeError, OSError, ValueError):
+            cols = 100
+    return max(40, cols)
 
 
 def summary(shown, paint=None):
@@ -436,6 +450,7 @@ def resolve(words, names):
     only (`construction management` → constructionmanagement), unique prefix. When
     none fits, `suggestions` holds the closest names (typos: maintanence →
     maintainence)."""
+    import difflib
     names = list(names)
     raw = " ".join(words).strip()
     if not raw:

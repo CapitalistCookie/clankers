@@ -1,16 +1,5 @@
 <!-- ─── Live Features: terminal, reader, sysmon, tiled view, orchestration ─── -->
 <!-- Vendor bundles (xterm, marked, DOMPurify) are lazy-loaded on demand by utils.js. -->
-<script defer src="/app/utils.js"></script>
-<script defer src="/app/livewatch.js"></script>
-<script defer src="/app/highlight.js"></script>
-<script defer src="/app/reader.js"></script>
-<script defer src="/app/sysmon.js"></script>
-<script defer src="/app/tiled.js"></script>
-<script defer src="/app/orch.js"></script>
-<script defer src="/app/live.js"></script>
-<script defer src="/app/keys.js"></script>
-
-<div class="notif-badge" id="notif-badge" onclick="openWaitingSession()" role="button" tabindex="0"></div>
 <button class="fab-btop" id="fab-btop" onclick="openSysmon()" title="System monitor — hypervisor" aria-label="Open System Monitor">
   <span class="ic" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 15v-3"/><path d="M12 15V9"/><path d="M17 15v-5"/></svg></span>
   <span>sys</span>

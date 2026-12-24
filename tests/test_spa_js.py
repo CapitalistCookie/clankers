@@ -4,9 +4,8 @@ The SPA's JS used to be inline JS assembled inside Python strings — a class of
 bug (Python consuming a backslash and splitting a JS regex literal) shipped
 invisibly unless the REAL rendered page was checked. The JS now lives in real
 files under lib/web/ (served at /app/), so we node --check those directly. We
-also re-check whatever inline <script> blocks survive in the rendered page —
-which, post-extraction, must be ONLY the dynamic data bootstrap. Caught a live
-bug on 2026-07-19.
+also check the one inline <script> of the served page (the first view) and the
+packed script. Caught a live bug on 2026-07-19.
 """
 
 import glob
@@ -26,6 +25,7 @@ os.environ["CLANKER_DATA"] = tempfile.mkdtemp(prefix="clk-spajs-test-")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 from dashboard import _build_html  # noqa: E402
 import serve  # noqa: E402
+import webpage  # noqa: E402
 
 if _OLD_DATA is None:
     os.environ.pop("CLANKER_DATA", None)
@@ -57,20 +57,16 @@ def test_all_inline_scripts_parse():
         with open(path) as f:
             _node_check(f.read(), os.path.basename(path))
 
-    # 2) Whatever inline <script> blocks survive in the rendered page. After the
-    #    extraction that must be ONLY the data bootstrap (const D = {...}); the
-    #    rest is now loaded via <script defer src="/app/..."> (which carry a src=
-    #    attribute and so don't match the bare-<script> regex below).
-    html = _build_html("{}").replace(
-        "</body>", serve._live_features_html() + "\n</body>")
+    # 2) The inline <script> blocks of the served page: the first view (list.js and the
+    #    first list, lib/webpage.py) and nothing else.
+    html = "null".join(serve._page_shell())
     blocks = re.findall(r"<script>(.*?)</script>", html, re.S)
-    assert len(blocks) == 1, (
-        f"expected exactly one inline <script> (the data bootstrap), got "
-        f"{len(blocks)} — did inline JS creep back in?")
-    assert blocks[0].strip().startswith("const D ="), (
-        f"the lone inline script should be the data bootstrap, got: "
-        f"{blocks[0].strip()[:80]!r}")
-    _node_check(blocks[0], "inline-bootstrap")
+    assert len(blocks) == 1, f"expected exactly one inline <script>, got {len(blocks)}"
+    assert "function firstList(" in blocks[0]
+    _node_check(blocks[0], "inline-first-view")
+
+    # 3) The page's one script, as it is packed.
+    _node_check(webpage.asset(webpage.WEB, "page.js")[0].decode(), "page")
 
 
 def test_self_hosted_fonts_and_lazy_vendor_assets():
@@ -84,10 +80,8 @@ def test_self_hosted_fonts_and_lazy_vendor_assets():
     with open(live_html_path, encoding="utf-8") as f:
         live_html = f.read()
 
-    # Zero inline <script> tags in live.html (every <script> must carry src= and empty body)
-    assert not re.findall(r"<script(?![^>]*\bsrc=)[^>]*>", live_html)
-    bodies = re.findall(r"<script[^>]*>(.*?)</script>", live_html, re.S)
-    assert all(not b.strip() for b in bodies)
+    # Zero <script> tags in live.html: the scripts are packed (webpage.SCRIPTS)
+    assert "<script" not in live_html
 
     # Lazy-loaded vendor assets must NOT be eagerly referenced
     assert "/vendor/xterm.min.css" not in live_html
@@ -95,19 +89,9 @@ def test_self_hosted_fonts_and_lazy_vendor_assets():
     assert "/vendor/purify.min.js" not in live_html
     assert "/vendor/highlight.min.js" not in live_html
 
-    # Exact modular load order
-    expected = [
-        "/app/utils.js",
-        "/app/livewatch.js",
-        "/app/highlight.js",
-        "/app/reader.js",
-        "/app/sysmon.js",
-        "/app/tiled.js",
-        "/app/orch.js",
-        "/app/live.js",
-    ]
-    positions = [live_html.index(src) for src in expected]
-    assert positions == sorted(positions), f"wrong script order in live.html: {expected}"
+    # Exact order in the page's script
+    order = ("utils", "livewatch", "highlight", "reader", "sysmon", "tiled", "orch", "live", "keys", "onetab")
+    assert webpage.SCRIPTS == order
 
     # No tofu emojis in live.html
     for emoji in ("\U0001f4d6", "\U0001f5a5", "\U0001f50d", "\u25a4"):
@@ -115,8 +99,10 @@ def test_self_hosted_fonts_and_lazy_vendor_assets():
 
 
 def test_css_regressions():
-    with open(os.path.join(_WEB, "app.css"), encoding="utf-8") as f:
-        css = f.read()
+    css = ""
+    for name in ("first.css", "app.css"):
+        with open(os.path.join(_WEB, name), encoding="utf-8") as f:
+            css += f.read()
 
     assert "left: -9999px" not in css
 

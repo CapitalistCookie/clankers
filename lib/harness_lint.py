@@ -112,9 +112,8 @@ def load_config(registry_path: str) -> dict:
     """The `harness_lint:` block of the registry file, with defaults."""
     cfg = {}
     try:
-        import yaml
-        with open(registry_path) as f:
-            cfg = (yaml.safe_load(f) or {}).get("harness_lint") or {}
+        from registry import load
+        cfg = load(registry_path).get("harness_lint") or {}
     except (OSError, ImportError, ValueError):
         cfg = {}
     except Exception:

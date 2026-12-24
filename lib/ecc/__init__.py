@@ -30,11 +30,8 @@ _FALSE = {"0", "false", "off", "no", ""}
 
 def _registry_default():
     try:
-        import yaml
-        reg = os.environ.get("CLANKER_REGISTRY", os.path.expanduser("~/projects/.clanker.yaml"))
-        with open(reg) as f:
-            data = yaml.safe_load(f) or {}
-        return bool(data.get("defaults", {}).get("ecc_features"))
+        from registry import load
+        return bool(load().get("defaults", {}).get("ecc_features"))
     except Exception:
         return False
 

@@ -390,3 +390,16 @@ def test_state_line_for_a_project_inside_a_bigger_repo(env, tmp_path):
     ctx, _ = _run(env, inner)
     assert re.search(r" · NOW edited 1 commit / \d+ seconds? ago \+ uncommitted edits · ",
                      _state(ctx)), ctx
+
+
+def test_the_project_lines_are_written_once(env):
+    """Each Bash command of the session runs that file; a resume and a compaction run the hook again."""
+    repo = env.projects / "alpha"
+    repo.mkdir(parents=True, exist_ok=True)
+    lines = "export CLANKER_PROJECT=alpha\nexport CLANKER_ARCHETYPE=research\n"
+    for source in ("startup", "resume", "compact"):
+        _run(env, repo, source=source)
+    assert env.envfile.read_text() == lines
+    env.envfile.write_text(lines + "export CLANKER_PROJECT=other\n")      # the last value counts
+    _run(env, repo, source="resume")
+    assert env.envfile.read_text().endswith("=other\n" + lines)

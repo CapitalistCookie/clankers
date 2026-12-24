@@ -55,8 +55,8 @@ def hosts():
     {name, address, user, agent, command, launch, projects_root, projects{}, account,
     works_on}; `command`
     is the agent's binary on the host when it is not the default. Read on every call."""
-    from registry import _load_raw, _registry_path
-    raw = (_load_raw(_registry_path()) or {}).get("hosts") or {}
+    from registry import load
+    raw = load().get("hosts") or {}
     out = {}
     if not isinstance(raw, dict):
         return out
@@ -175,12 +175,41 @@ def run(host, script, user=None, timeout=RUN_TIMEOUT, input=None, retry_down=Fal
         raise RemoteError(f"{host['name']}: no answer in {timeout} s")
     except OSError as e:
         raise RemoteError(f"{host['name']}: ssh failed to start: {e}")
+    said = p.stderr.strip().splitlines()
+    if p.returncode < 0 or p.returncode == 255 and not said:
+        # Somebody ended this ssh: a stop of the dashboard ends every process of the service. That
+        # says nothing about the host. (ssh always gives the reason when it cannot connect.)
+        raise RemoteError(f"{host['name']}: ssh was stopped before the answer")
     if p.returncode == 255:
-        why = (p.stderr.strip().splitlines() or ["ssh failed"])[-1][:200]
+        why = said[-1][:200]
         _mark(host, user, why)
         raise RemoteError(f"{host['name']}: {why}")
     _mark(host, user, None)
     return p
+
+
+def in_parallel(fn, items):
+    """[fn(x) for x in items], each call in its own thread, all of them ended; then the first
+    exception, if one was raised. (concurrent.futures: 8 ms to import, with logging.)"""
+    import threading
+    items, got = list(items), {}
+
+    def one(i):
+        try:
+            got[i] = fn(items[i]), None
+        except BaseException as e:
+            got[i] = None, e
+    ts = [threading.Thread(target=one, args=(i,)) for i in range(1, len(items))]
+    for t in ts:
+        t.start()
+    if items:
+        one(0)
+    for t in ts:
+        t.join()
+    for i in range(len(items)):
+        if got[i][1] is not None:
+            raise got[i][1]
+    return [got[i][0] for i in range(len(items))]
 
 
 def q(s):

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -S
 """Fake interactive `claude` for the session-account tests. No network, no account.
 
 It does what the account code reads from a real Claude Code REPL:

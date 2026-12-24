@@ -205,6 +205,17 @@ def test_another_login_in_the_same_slot_and_one_login_in_two(box):
     assert box.windows("a1") == {}
 
 
+def test_a_login_that_changes_twice_in_one_step_of_the_file_clock_is_seen(box):
+    """2026-12-24, on a fast machine: the second write had the time of the first, and the old login stayed."""
+    box.login("U1")
+    box.push(answered=NOW - 50), box.endpoint(NOW - 40, account="U1")
+    p, t = box.tmp / "home" / ".claude.json", time.time_ns() + 60 * 10**9
+    for uuid, seen in (("U1", True), ("U2", False), ("U1", True)):
+        box.login(uuid)
+        os.utime(p, ns=(t, t))
+        assert ("seven_day" in box.windows()) is seen
+
+
 def test_claudes_own_state_file_fills_in_and_a_half_written_one_does_no_harm(box):
     cached = {"fetchedAtMs": (NOW - 100) * 1000, "accountUuid": "U1", "utilization": fixture("claude-endpoint")["answer"]}
     box.login("U1", cachedUsageUtilization=cached)
@@ -273,13 +284,15 @@ def test_every_view_has_the_fresh_figure_and_no_cached_warning(box):
 
 
 def test_the_page_says_the_age_or_that_it_is_not_known(tmp_path):
-    js = open(os.path.join(REPO, "lib", "web", "live.js")).read()
+    js = open(os.path.join(REPO, "lib", "web", "list.js")).read()
     part = js[js.index("// ─── Account Usage Strip ───"):js.index("let accountRows = [];")]
     fn = "function pctTxt(v) { return (typeof v === 'number') ? Math.round(v * 100) + '%' : '?'; }\n" \
-         "const _escapeHtml = s => String(s);\n"
+         "const _escapeHtml = s => String(s);\nconst clockSkew = 100;\n"
     base = {"label": "7d", "used": 0.44, "last": 0.44, "resets_at": None, "at": "2026-12-24T12:00:00Z"}
     ws = [dict(base, state="ok", age_s=30), dict(base, state="ok", age_s=960), dict(base, state="old", used=None, age_s=9999),
-          dict(base, state="none", used=None), dict(base, label="Fable 7d", state="ok", age_s=10)]
+          dict(base, state="none", used=None), dict(base, label="Fable 7d", state="ok", age_s=10),
+          # by the socket: the moment without an age, and this clock is 100 s ahead of the server's
+          dict(base, state="ok", at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 100 - 960)))]
     p = tmp_path / "t.js"
     p.write_text(fn + part + f"\nconst ws = {json.dumps(ws)};\nconsole.log(JSON.stringify([ws.map(windowNote), "
                  "shownWindows({windows: ws}).length, shownWindows({}).map(w => w.label), usageMeter(ws[2]), usageMeter(ws[4])]));")
@@ -288,7 +301,8 @@ def test_the_page_says_the_age_or_that_it_is_not_known(tmp_path):
     notes, shown, none, old, fable = json.loads(r.stdout)
     assert notes[0] == "" and notes[1] == "16 min ago"
     assert notes[2].startswith("not known since ") and notes[2].endswith("12:00 (was 44%)")
-    assert shown == 4 and none == ["5h", "7d"]
+    assert notes[5] == "16 min ago"
+    assert shown == 5 and none == ["5h", "7d"]
     assert '<span class="acct-pct">?</span>' in old and "Fable 7d" in fable
 
 

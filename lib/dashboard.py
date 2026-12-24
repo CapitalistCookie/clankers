@@ -26,7 +26,7 @@ def generate_dashboard(output_path=None, watch=False):
 
     # Standalone file is opened over file:// — absolute /app/ URLs don't resolve
     # there, so inline the assets to keep it self-contained. The SERVED dashboard
-    # (serve.py) keeps the <link>/<script defer> form and gets them from /app/.
+    # is this page with other links and with the session list (lib/webpage.py).
     html = _inline_static_assets(_build_html(data_json))
 
     with open(output_path, "w") as f:
@@ -95,7 +95,10 @@ def _build_html(data_json):
 <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
 <title>CLANKER — Harness Dashboard</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.ico">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/vendor/apple-touch-icon.png">
 <link rel="stylesheet" href="/vendor/fonts.css">
+<link rel="stylesheet" href="/app/first.css">
 <link rel="stylesheet" href="/app/app.css">
 </head>
 <body>
@@ -223,12 +226,14 @@ def _inline_static_assets(html):
     over file:// (absolute /app/ URLs don't resolve there). Plain str.replace
     (never %/format/f-string) so the assets' own braces/backslashes go in verbatim."""
     web = os.path.join(os.path.dirname(__file__), "web")
-    with open(os.path.join(web, "app.css")) as f:
-        css = f.read()
+    css = ""
+    for name in ("first.css", "app.css"):
+        with open(os.path.join(web, name)) as f:
+            css += f.read()
     with open(os.path.join(web, "app.js")) as f:
         js = f.read()
     html = html.replace(
-        '<link rel="stylesheet" href="/app/app.css">',
+        '<link rel="stylesheet" href="/app/first.css">\n<link rel="stylesheet" href="/app/app.css">',
         "<style>\n" + css + "</style>")
     html = html.replace(
         '<script defer src="/app/app.js"></script>',

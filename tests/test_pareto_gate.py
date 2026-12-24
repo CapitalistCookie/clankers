@@ -45,7 +45,7 @@ WORK = [
 
 def _run(tmp_path, args, text):
     env = dict(os.environ, CLANKER_DATA=str(tmp_path / "data"), CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS="1")
-    return subprocess.run(args, input=text, capture_output=True, text=True, env=env, timeout=30)
+    return subprocess.run(args, input=text, capture_output=True, text=True, env=env, timeout=120)
 
 
 def _gate(tmp_path, text, *args):

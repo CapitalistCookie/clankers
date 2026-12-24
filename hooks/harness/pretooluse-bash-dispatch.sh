@@ -50,6 +50,58 @@
 #     decisions are unchanged.
 set -uo pipefail
 
+# CLANKER_HOOKS_DIR: the gates of an other agent's host (hooks/agy-hook.py). A gate that is not installed there is skipped.
+H="${CLANKER_HOOKS_DIR:-$HOME/.claude/hooks}"
+
+# Operator/machine config layer (publint law: no operator literals in hook
+# bodies). Gates run as children of this dispatcher and inherit the exports —
+# GPU_HOST / GPU_USER for gates 1 and 2. Generic installs without this file
+# simply run with the gates inert-by-default.
+# CLANKER_HARNESS_ENV overrides the file path — the parity harness points it at
+# /dev/null so operator values can't clobber fixture env (2026-07-22: sourcing
+# unconditionally broke the git-target parity case ever since harness.env
+# introduced an operator CHECK_GIT_TARGET_REPOS — latent since 07-17).
+HF_RC=0
+HF="${CLANKER_HARNESS_ENV:-$HOME/.claude/harness.env}"
+if [ -f "$HF" ]; then
+    . "$HF" 2>/dev/null || HF_RC=$?
+fi
+
+# ── stdin, and the fast path (2026-12-24) ──────────────────────────────────────
+# Most commands concern no gate. For them this file ends here, without a fork: `read -N` takes
+# stdin (a socket under Claude Code, so not </dev/stdin), and nothing_to_do proves two things:
+#   1. The payload is JSON that the jq call below accepts, so that a malformed one still gets
+#      its exit 2 there. Proved for the form that Claude Code sends: one line, objects two deep,
+#      no \u escape. An escape becomes the marker S, so that one outside a string does not vanish.
+#   2. No word that a gate's prefilter needs is anywhere in the payload.
+# Everything else, valid or not, takes the full path below, as before.
+# LC_ALL=C: bytes, not characters (in UTF-8, 16 KB with one accent took more than a second). The time
+# grows faster than the size: above 32 KB jq is the shorter way.
+nothing_to_do() {
+    local LC_ALL=C t s n v o
+    [[ ${#INPUT} -lt 32768 && $INPUT == '{'*'"tool_input":{'* && $INPUT != *[$'\001'-$'\037']* && $INPUT != *'\u'* ]] || return 1
+    case "$INPUT" in *python*|*gpu-train*|*commit*|*ssh*|*tmux*) return 1 ;; esac
+    if [[ -n "${GPU_HOST:-}" ]]; then
+        [[ $GPU_HOST != *[!A-Za-z0-9._:@-]* && $INPUT != *"$GPU_HOST"* ]] || return 1
+    fi
+    [[ ${INPUT#*'"tool_input"'} != *'"tool_input"'* ]] || return 1      # jq takes the last of two equal keys
+    t=${INPUT//'\\'/S}; t=${t//\\[\"\/bfnrt]/S}
+    s='"[^"\\]*"' n='-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?|true|false|null'
+    v="($s|$n)" o="\\{($s:($s|$n)(,$s:($s|$n))*)?\\}"
+    [[ $t =~ ^\{$s:($v|$o)(,$s:($v|$o))*\}$ ]]
+}
+read_input() {
+    local LC_ALL=C
+    IFS= read -r -N 1000000000 INPUT 2>/dev/null
+    while [[ $INPUT == *$'\n' ]]; do INPUT=${INPUT%$'\n'}; done      # as $(cat) does
+}
+if (( BASH_VERSINFO[0] >= 5 )); then
+    read_input
+    (( HF_RC == 0 )) && nothing_to_do && exit 0
+else
+    INPUT=$(cat 2>/dev/null || true)
+fi
+
 # ---- hook-error log: the same block in every clanker bash hook ------------------
 # A failure that the hook swallows (the hook stays fail-open for the session)
 # appends one JSON line {ts, hook, session_id, cwd, rc, stderr_tail} to
@@ -91,23 +143,7 @@ hook_err() {
 }
 # ---- end of hook-error log --------------------------------------------------------
 
-# CLANKER_HOOKS_DIR: the gates of an other agent's host (hooks/agy-hook.py). A gate that is not installed there is skipped.
-H="${CLANKER_HOOKS_DIR:-$HOME/.claude/hooks}"
-
-# Operator/machine config layer (publint law: no operator literals in hook
-# bodies). Gates run as children of this dispatcher and inherit the exports —
-# GPU_HOST / GPU_USER for gates 1 and 2. Generic installs without this file
-# simply run with the gates inert-by-default.
-# CLANKER_HARNESS_ENV overrides the file path — the parity harness points it at
-# /dev/null so operator values can't clobber fixture env (2026-07-22: sourcing
-# unconditionally broke the git-target parity case ever since harness.env
-# introduced an operator CHECK_GIT_TARGET_REPOS — latent since 07-17).
-HF="${CLANKER_HARNESS_ENV:-$HOME/.claude/harness.env}"
-if [ -f "$HF" ]; then
-    . "$HF" 2>/dev/null || hook_err $? "source $HF"
-fi
-
-INPUT=$(cat 2>/dev/null || true)
+(( HF_RC == 0 )) || hook_err "$HF_RC" "source $HF"
 HOOK_ERR_IN="$INPUT"
 
 # ── stdin parse (fail-closed on malformed payload) ─────────────────────────────
@@ -216,9 +252,10 @@ if [[ "$CMD" =~ $re_python ]]; then
     run_gate check-compute 5 bash "$H/check-compute.sh"
 fi
 
+# (python3 -S: the gates import standard modules only; the site packages cost 18 ms a start.)
 # 2. gpu-vm-guard (deny / advisory) — gate needs GPU_HOST or gpu-train in cmd.
 if [[ "$CMD" == *gpu-train* || ( -n "$GPU_HOST" && "$CMD" == *"$GPU_HOST"* ) ]]; then
-    run_gate gpu-vm-guard 15 python3 "$H/gpu-vm-guard.py"
+    run_gate gpu-vm-guard 15 python3 -S "$H/gpu-vm-guard.py"
 fi
 
 # 3. pre-commit-verification (advisory) — re-detects commit precisely; superset: git…commit.
@@ -229,14 +266,14 @@ fi
 # 4. ssh-tunnel-port-guard (deny) — gate needs ssh + `-L/-D <arg>`.
 re_ld='-[LD][[:space:]]*[^[:space:]]'
 if [[ "$CMD" == *ssh* && "$CMD" =~ $re_ld ]]; then
-    run_gate ssh-tunnel-port-guard 10 python3 "$H/ssh-tunnel-port-guard.py"
+    run_gate ssh-tunnel-port-guard 10 python3 -S "$H/ssh-tunnel-port-guard.py"
 fi
 
 # 5. tmux-server-guard (deny) — gate needs "tmux" in cmd (tmux kill-server, kill-session -a,
 #    pkill/killall/kill of tmux, systemctl of a tmux unit). Incident 2026-11-20: a
 #    `TMUX_TMPDIR=… tmux kill-server` inside the live tmux killed every session on the box.
 if [[ "$CMD" == *tmux* ]]; then
-    run_gate tmux-server-guard 10 python3 "$H/tmux-server-guard.py"
+    run_gate tmux-server-guard 10 python3 -S "$H/tmux-server-guard.py"
 fi
 
 # ── merged advisory emit ────────────────────────────────────────────────────────

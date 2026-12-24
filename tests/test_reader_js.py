@@ -109,6 +109,24 @@ def test_the_page_is_never_wiped_by_an_error_and_starts_again_for_a_new_conversa
     """)
 
 
+def test_the_next_request_comes_at_once_and_a_flood_is_read_in_steps():
+    _run_full_js(_CHAT + r"""
+    S.openTerminal('a');
+    const gaps = [];
+    for (let i = 0; i < 9; i++) {
+      const t0 = Date.now(), q = await news();
+      gaps.push(Date.now() - t0);
+      q.answer({ units: [say('m' + i, i)], agent: 'cc', src: 's1', offset: i, status: 'busy', reset: !i });
+    }
+    await settle();
+    const steps = gaps.slice(5).reduce((a, b) => a + b, 0) / 4;
+    check('two messages close together: no rest ' + gaps, Math.min(gaps[1], gaps[2]) < 100);
+    check('then a step for each answer ' + gaps, steps > 90);
+    check('all of it is there', [0, 8].every(i => text(feed()).includes('m' + i)));
+    S.closeTerminal();
+    """)
+
+
 def test_without_a_conversation_the_screen_fills_the_chat_and_notes_are_folded():
     _run_full_js(_CHAT + r"""
     S.openTerminal('shell');

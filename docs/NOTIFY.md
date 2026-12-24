@@ -52,6 +52,40 @@ Five or more sessions that are due at the same time become one ping. For this, a
 
 Tap a ping to open its session on the dashboard. The session card also shows a question that has no answer yet.
 
+## What a tap opens
+
+A browser opens the link of a ping in a new tab, and a page cannot bring an older tab to the front.
+Thus `lib/web/onetab.js` keeps one tab in a different way: the new tab stays, takes the text that you
+typed but did not send, and the older dashboard tabs close.
+
+| Device | A tap on a ping |
+|---|---|
+| Android, installed app | The app window shows the session. No tab opens. The page loads again, and your text stays |
+| Android, Chrome tab | A new tab shows the session, and the older dashboard tab closes. One tab remains |
+| Windows, macOS, Linux, browser tab | The same. A tab that you opened yourself can remain, because it has steps for **Back** |
+| Windows, macOS, Linux, installed app | When the browser gives the link to the app, the open window shows the session without a new load |
+| iPhone, iPad | Not tested on a device. An installed web app does not get links from other apps: the link opens in Safari |
+
+An older tab does not close in these conditions:
+
+- You can see it, for example in a second window.
+- It has more than one step in its history. A browser does not let such a page close its tab.
+- A message in it is not sent, or its text is put aside.
+
+**Back** closes the session and shows the list. On a phone, the page does this without a step in the history (`CloseWatcher`).
+On a computer, **Back** does nothing in a tab that a ping opened: use the X.
+
+To install the app on Android (one time):
+
+1. Open the dashboard in Chrome and log in.
+2. Open the menu (three dots). Select **Add to Home screen**, then **Install**.
+3. Close the dashboard tabs that are open in Chrome.
+4. Tap a ping. If the session opens in a Chrome tab and not in the app, open the Android settings of the app
+   Clanker, select **Open by default**, and add the address of the dashboard.
+
+Android does not send the link to the app itself. Chrome gets it and gives it to the app. Thus Chrome must be the
+default browser. The manifest and the icons come from `lib/webapp.py`, and they need no login.
+
 ## Devices
 
 | Device | How | Limit |

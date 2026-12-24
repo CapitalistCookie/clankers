@@ -19,13 +19,16 @@ under test.
 """
 import json
 import os
+import random
 import shutil
 import subprocess
+import sys
 import tempfile
 
 import pytest
 
 _WEB = os.path.join(os.path.dirname(__file__), "..", "lib", "web")
+_LIST = os.path.abspath(os.path.join(_WEB, "list.js"))
 _LIVE = os.path.abspath(os.path.join(_WEB, "live.js"))
 _UTILS = os.path.abspath(os.path.join(_WEB, "utils.js"))
 _WATCH = os.path.abspath(os.path.join(_WEB, "livewatch.js"))
@@ -128,7 +131,7 @@ const sandbox = {
   navigator: { vibrate: () => {}, userAgent: 'node', maxTouchPoints: 0 },
   location: { protocol: 'https:', host: 'example.invalid', href: 'https://example.invalid/',
               hash: '', pathname: '/', search: '' },
-  matchMedia: (q) => ({ matches: q.includes('coarse') ? touch : q.includes('fine') ? !touch : true, addEventListener() {}, addListener() {} }),
+  matchMedia: (q) => ({ matches: q.includes('coarse') ? touch : q.includes('fine') ? !touch : !q.includes('display-mode'), addEventListener() {}, addListener() {} }),
   document: {
     hidden: false,
     body: makeEl('body'),
@@ -152,6 +155,7 @@ sandbox.self = sandbox;
 sandbox.globalThis = sandbox;
 
 vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(%(list)s, 'utf8'), sandbox, { filename: 'list.js' });
 vm.runInContext(fs.readFileSync(%(utils)s, 'utf8'), sandbox, { filename: 'utils.js' });
 vm.runInContext(fs.readFileSync(%(watch)s, 'utf8'), sandbox, { filename: 'livewatch.js' });
 vm.runInContext(fs.readFileSync(%(live)s, 'utf8'), sandbox, { filename: 'live.js' });
@@ -198,7 +202,7 @@ process.exit(failed.length ? 1 : 0);
 
 
 def _run_js(body, report=_REPORT):
-    src = (_HARNESS % {"utils": json.dumps(_UTILS), "watch": json.dumps(_WATCH), "live": json.dumps(_LIVE), "keys": json.dumps(_KEYS)})
+    src = (_HARNESS % {"list": json.dumps(_LIST), "utils": json.dumps(_UTILS), "watch": json.dumps(_WATCH), "live": json.dumps(_LIVE), "keys": json.dumps(_KEYS)})
     src += body + report
     with tempfile.NamedTemporaryFile("w", suffix="-livejs-test.js",
                                      delete=False) as f:
@@ -344,9 +348,9 @@ def test_every_session_has_its_own_draft():
     check('b is empty', box().value === '');
     type('for b'); T.leave(); connect('a');
     check('a kept its own', box().value === 'for a');
-    check('kept over a reload', JSON.stringify(JSON.parse(session.clanker_drafts)) === '{"a":"for a","b":"for b"}');
+    check('kept over a reload, and on a phone for the page of the next ping', JSON.stringify(JSON.parse(store.clanker_drafts)) === '{"a":"for a","b":"for b"}');
     T.composeSend();
-    check('a sent draft is gone', JSON.stringify(JSON.parse(session.clanker_drafts)) === '{"b":"for b"}');
+    check('a sent draft is gone', JSON.stringify(JSON.parse(store.clanker_drafts)) === '{"b":"for b"}');
     """)
 
 
@@ -693,7 +697,7 @@ def test_done_and_asks_you_on_the_cards_and_the_badge():
 def _run_full_js(body, extra_sandbox=""):
     files = [
         os.path.abspath(os.path.join(_WEB, name))
-        for name in ("utils.js", "livewatch.js", "highlight.js", "reader.js", "sysmon.js", "tiled.js", "orch.js", "live.js")
+        for name in ("list.js", "utils.js", "livewatch.js", "highlight.js", "reader.js", "sysmon.js", "tiled.js", "orch.js", "live.js")
     ]
     src = r"""
 const fs = require('fs');
@@ -733,7 +737,7 @@ function makeEl(id, tag) {
       c.parentNode = this;
       const idx = ref ? this.children.indexOf(ref) : -1;
       if (idx >= 0) { this.children.splice(idx, 0, c); this.childNodes.splice(idx, 0, c); }
-      else { this.children.unshift(c); this.childNodes.unshift(c); }
+      else { this.children.push(c); this.childNodes.push(c); }
       return c;
     },
     removeChild(c) {
@@ -745,6 +749,7 @@ function makeEl(id, tag) {
     get firstChild() { return this.children[0] || null; },
     get firstElementChild() { return this.children[0] || null; },
     get lastElementChild() { return this.children[this.children.length - 1] || null; },
+    get nextElementSibling() { const c = this.parentNode ? this.parentNode.children : []; return c[c.indexOf(this) + 1] || null; },
     get className() { return [...this.classList._s].join(' '); },
     set className(v) { this.classList._s = new Set(String(v || '').split(/\s+/).filter(Boolean)); },
     focus() {}, blur() {}, click() { this.dispatch('click', { preventDefault() {} }); },
@@ -878,6 +883,7 @@ vm.runInContext(`
   };
 `, sandbox);
 const S = sandbox.__s;
+const listSocket = FakeSocket.all.shift();       // the session list has the first; the rest are the sessions'
 const el = (id) => sandbox.document.getElementById(id);
 const dispatchKey = (key) => (docHandlers.keydown || []).forEach(fn => fn({ key, target: sandbox.document.activeElement || sandbox.document.body, preventDefault() {}, stopPropagation() {} }));
 const popstate = (st, hash) => { sandbox.history.state = st; sandbox.location.hash = hash; winHandlers.popstate.forEach(f => f({ state: st })); };
@@ -929,6 +935,94 @@ def test_agy_cards_and_mobile_reader_parity():
     S.closeTerminal();
     """)
     assert out["total"] == 8
+
+
+def test_the_list_comes_by_its_socket_and_the_page_counts_the_ages():
+    """/ws/sessions (lib/livelist.py): the page has the list of the server after each frame, on the
+    server's clock, asks /api/status only while the socket does not bring it, and is quiet when hidden."""
+    out = _run_full_js("""
+    const list = () => Object.fromEntries(vm.runInContext('_lastStatusSessions', sandbox).map(s => [s.session, s]));
+    const badge = () => (el('live-sessions').innerHTML.match(/>(?:done|working|waiting)[^<]*</g) || []).join('');
+    const asked = [], real = Date.now;
+    sandbox.fetch = (u) => { asked.push(u); return new Promise(() => {}); };
+    check('its own socket', listSocket.url === 'wss://example.invalid/ws/sessions');
+    const T = 5000000;                                 // the server's clock is far from this one
+    const card = (n, o) => Object.assign({ session: n, target: n, command: 'claude', state: 'done', since: T - 7300, preview: 'p' }, o);
+    listSocket.deliver({ now: T, all: { a: card('a'), b: card('b', { state: 'working', since: T - 30, agents: 2 }) }, top: { accounts: true, account_usage: [] } });
+    check('the whole list, with its ages', Object.keys(list()).join() === 'a,b' && badge() === '>working 30s<>done 2h<');
+    const before = list().b;
+    listSocket.deliver({ now: T, set: { b: { state: 'waiting', since: T }, c: card('c') }, un: { b: ['agents'] }, gone: ['a'] });
+    const now = list();
+    check('only what changed', Object.keys(now).join() === 'b,c' && now.b.state === 'waiting' && now.b.preview === 'p' && !('agents' in now.b));
+    check('a changed card is a new object', now.b !== before && before.state === 'working');
+    Date.now = () => real() + 65000;
+    check('an age is counted here', sandbox.stateWithAge(now.b) === 'waiting 1m');
+    Date.now = real;
+    sent.length = 0; asked.length = 0;
+    sandbox.fetchStatus();
+    check('after an action: the server looks, nobody polls', sent.length === 1 && sent[0].type === 'look' && !asked.length);
+    listSocket.drop(1006);
+    sandbox.fetchStatus();
+    check('without the socket: /api/status', asked.join() === '/api/status' && Object.keys(list()).length === 2);
+    await new Promise(r => setTimeout(r, 700));
+    const again = FakeSocket.last;
+    check('it connects again', again !== listSocket && again.url === listSocket.url);
+    again.deliver({ now: T, set: { z: card('z') } });
+    check('no change without the whole list', !list().z);
+    again.deliver({ now: T, all: { z: card('z') }, top: {} });
+    check('and has the list as it is now', Object.keys(list()).join() === 'z');
+    const off = (id, why) => ({ id, usable: false, why });
+    again.deliver({ now: T, top: { account_usage: [off('a1', 'x'), off('a2', 'y')] } });
+    again.deliver({ now: T, use: { 1: off('a2', 'logged out') } });
+    check('one new row of the usage', /a1.*x.*a2.*logged out/.test(el('account-usage').innerHTML) && !/y</.test(el('account-usage').innerHTML));
+    sandbox.document.hidden = true; docHandlers.visibilitychange.forEach(f => f());
+    check('hidden: no socket', again.readyState === 3);
+    sandbox.document.hidden = false; docHandlers.visibilitychange.forEach(f => f());
+    check('seen again: at once', FakeSocket.last !== again && FakeSocket.last.url === again.url);
+    """)
+    assert out["total"] == 13
+
+
+def test_a_card_that_does_not_change_stays_in_the_page():
+    """_place (live.js) gives the list its new cards: the same order as a new drawing, and each card
+    whose HTML is the same is the node that it was (the focus, a tap that is under way)."""
+    out = _run_full_js(r"""
+    class Node {
+      constructor(html) { this.html = html; this.up = null; }
+      get nextElementSibling() { const c = this.up.children; return c[c.indexOf(this) + 1] || null; }
+      remove() { this.up.children.splice(this.up.children.indexOf(this), 1); this.up = null; }
+    }
+    const nodes = (h) => (h.match(/<[^>]*>/g) || []).map(x => new Node(x));
+    let made = 0;
+    const box = {
+      children: [],
+      set innerHTML(h) { this.children = nodes(h); this.children.forEach(n => { n.up = this; }); },
+      get lastElementChild() { return this.children[this.children.length - 1] || null; },
+      insertBefore(n, ref) { if (n.up) n.remove(); this.children.splice(ref ? this.children.indexOf(ref) : this.children.length, 0, n); n.up = this; },
+      appendChild(n) { this.insertBefore(n, null); },
+    };
+    const create = sandbox.document.createElement;
+    sandbox.document.createElement = (t) => t !== 'template' ? create(t)
+      : { content: {}, set innerHTML(h) { made++; this.content.firstElementChild = nodes(h)[0]; } };
+    let seed = 7;
+    const rnd = (n) => (seed = (seed * 48271) % 2147483647) % n;
+    let right = true, kept = true, least = true;
+    for (let i = 0; i < 400; i++) {
+      const want = Array.from({ length: rnd(9) + 1 }, () => ' <' + rnd(12) + '> ');
+      const had = new Map(box.children.map(n => [n.html, n])), were = box.children.map(n => n.html);
+      made = 0;
+      sandbox._place(box, want);
+      const have = box.children.map(n => n.html);
+      right = right && have.join() === want.map(h => h.trim()).join();
+      kept = kept && [...had].every(([h, n]) => !have.includes(h) || box.children.includes(n) || were.filter(x => x === h).length > 1);
+      const spare = were.slice(), news = have.filter(h => { const k = spare.indexOf(h); if (k >= 0) spare.splice(k, 1); return k < 0; });
+      least = least && (i === 0 || made === news.length);
+    }
+    check('the cards in their order', right);
+    check('what stays is the same node', kept);
+    check('only what is new is made', least);
+    """)
+    assert out["total"] == 3
 
 
 def test_live_sessions_filter_pills_search_and_grouping():
@@ -1366,6 +1460,62 @@ def test_chat_goes_to_sleep_behind_the_terminal_and_wakes_up():
     S.closeTerminal();
     """)
 
+# ── A terminal's screen, line by line ──
+
+def _screens():
+    """Screens as a program writes them: it scrolls, a line changes, the prompt stays at the bottom, colours go on over lines."""
+    rnd, out = random.Random(5), []
+    foot = ["\x1b[38;5;246m" + "─" * 40, "❯ ", "─" * 40 + "\x1b[39m", "  \x1b[2mfor shortcuts\x1b[0m"]
+    body = [f"\x1b[3{i % 7}mline {i}" for i in range(20)]
+    for i in range(120):
+        what = rnd.random()
+        if what < .6:
+            body = body[rnd.randint(1, 3):] + [rnd.choice(["", "  }", f"\x1b[1mnew {i}\x1b[22m <b>&", f"\x1b]8;;http://x/{i}\x1b\\link\x1b]8;;\x1b\\ \x1b[4mu"])]
+        elif what < .8 and body:
+            body[rnd.randrange(len(body))] = f"✻ {i}s"
+        elif what < .9:
+            body = body[:rnd.randint(0, 9)] + [f"old {i}"] + body
+        else:
+            body = [rnd.choice(["a", "", f"all {i}"]) for _ in range(rnd.randint(0, 25))]
+        out.append("\n".join(body + (foot if i % 11 else [])))
+    return out
+
+
+def test_the_page_makes_each_screen_from_the_one_before_it():
+    sys.path.insert(0, os.path.join(_WEB, ".."))
+    import serve
+    screens = _screens()
+    frames = [{"data": screens[0]}] + [{"d": serve.screen_delta(a, b)} for a, b in zip(screens, screens[1:])]
+    scroll = "\n".join(f"line {i}" for i in range(40))
+    assert serve.screen_delta(scroll, scroll.split("\n", 1)[1] + "\nnew") == [[1, 39], "new"]
+    out = _run_full_js("const screens = " + json.dumps(screens) + ", frames = " + json.dumps(frames) + """;
+    const U = sandbox.ClankerUtils, box = sandbox.document.createElement('pre'), memo = {};
+    let text, was = [], made = 0;
+    const create = sandbox.document.createElement;
+    sandbox.document.createElement = (t) => { made++; return create(t); };
+    let same = 0, drawn = 0, lines = 0;
+    screens.forEach((want, i) => {
+      text = U.screenOf(text, frames[i]);
+      if (text === want) same++;
+      was = U.patchLines(box, was, U.renderAnsiToLineList(text, true, false, memo));
+      const fresh = U.renderAnsiToLineList(want, true);
+      lines += fresh.length;
+      if (JSON.stringify(box.children.map(c => [c.className, c.innerHTML])) === JSON.stringify(fresh.map(l => [l.cls, l.inner]))) drawn++;
+    });
+    check('each text is the whole screen', same === screens.length);
+    check('each picture is what a fresh page draws', drawn === screens.length);
+    check('most lines keep their node: ' + made + ' of ' + lines, made < lines / 2);
+    const list = (a) => a.map(t => ({ cls: 'tline', inner: t }));
+    was = U.patchLines(box, was, list(['a', 'b', 'c', 'foot']));
+    const [, b, c, foot] = box.children;
+    was = U.patchLines(box, was, list(['b', 'c', 'd', 'foot']));
+    check('one line up: three nodes stay', box.children[0] === b && box.children[1] === c && box.children[3] === foot && box.children.length === 4);
+    was = U.patchLines(box, [], list(['b', 'c']));
+    check('no keys: all is drawn again', box.children.length === 2 && box.children[0] !== b);
+    """)
+    assert out["total"] == 5
+
+
 # ── The wall of tiles (tiled.js) ──
 
 _WALL = r"""
@@ -1425,7 +1575,7 @@ def test_a_message_from_a_tile_is_one_frame_with_one_verdict():
     const until = async (f) => { for (let i = 0; i < 2000 && !f(); i++) await new Promise(r => setTimeout(r, 5)); };
     sandbox.openTiledView();
     sandbox.tiledStatus([row('one', 'done'), row('two', 'done')]);
-    const tile = el('tiled-grid').children[0], ws = FakeSocket.all.find(s => s.url.endsWith('/one'));
+    const tile = el('tiled-grid').children[0], ws = FakeSocket.all.find(s => s.url.includes('/view/one?'));
     const box = () => tile.children[tile.children.length - 1];
     const press = (key, more) => box().querySelector('textarea').dispatch('keydown', Object.assign({ key, preventDefault() {}, stopPropagation() {} }, more));
     tile.dispatch('click', { target: { closest: () => null } });

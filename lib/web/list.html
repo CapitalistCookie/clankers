@@ -1,0 +1,44 @@
+<!-- The first view: the tabs and the session list. list.js fills it in; lib/webpage.py puts both into the page. -->
+<div id="live-nav-slot" class="live-nav-slot">
+  <div class="view-tabs" role="tablist" aria-label="Dashboard view">
+    <button type="button" class="view-tab-btn" data-view-tab="all" onclick="setViewTab('all')">All</button>
+    <button type="button" class="view-tab-btn" data-view-tab="live" onclick="setViewTab('live')">Live Fleet <span class="tab-count" id="tab-live-count"></span></button>
+    <button type="button" class="view-tab-btn" data-view-tab="analytics" onclick="setViewTab('analytics')">Analytics</button>
+  </div>
+</div>
+<div id="live-slot" class="live-slot">
+  <div class="grid live-panel" style="grid-template-columns:1fr; margin-bottom:16px;">
+    <div class="panel" data-label="LIVE">
+      <div class="panel-head">
+        <h2>Live Sessions <span class="sub" id="live-count"></span></h2>
+        <div class="panel-actions">
+          <button type="button" class="hdr-action-btn primary" onclick="openNewSession()">+ New Session</button>
+          <button type="button" class="hdr-action-btn" onclick="openTiledView()">Tiled View</button>
+          <button type="button" class="hdr-action-btn" onclick="openOrch()">Orchestration</button>
+          <button type="button" class="hdr-action-btn icon-btn" id="notif-perm-btn" onclick="toggleBrowserNotifications()" title="Browser notifications"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="M18.63 13A17.89 17.89 0 0 1 18 8"/><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M18 8a6 6 0 0 0-9.33-5"/><line x1="1" y1="1" x2="23" y2="23"/></svg></button>
+        </div>
+      </div>
+      <div id="account-usage"></div>
+      <div class="live-toolbar" id="live-toolbar">
+        <div class="live-search-wrap">
+          <input type="search" id="live-search" class="live-search" placeholder="Filter sessions…" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Filter live sessions">
+          <button type="button" id="live-search-clear" class="live-search-clear" onclick="clearLiveSearch()" title="Clear search" aria-label="Clear search" style="display:none">&times;</button>
+        </div>
+        <div class="live-pills" id="live-pills" role="group" aria-label="Filter by state or agent">
+          <button type="button" class="live-pill active" data-live-filter="all" onclick="setLiveFilter('all')">All <span class="pill-n" data-pill-count="all">0</span></button>
+          <button type="button" class="live-pill" data-live-filter="waiting" onclick="setLiveFilter('waiting')">Needs You <span class="pill-n" data-pill-count="waiting">0</span></button>
+          <button type="button" class="live-pill" data-live-filter="working" onclick="setLiveFilter('working')">Working <span class="pill-n" data-pill-count="working">0</span></button>
+          <button type="button" class="live-pill" data-live-filter="done" onclick="setLiveFilter('done')">Done <span class="pill-n" data-pill-count="done">0</span></button>
+          <button type="button" class="live-pill" data-live-filter="cc" onclick="setLiveFilter('cc')">cc <span class="pill-n" data-pill-count="cc">0</span></button>
+          <button type="button" class="live-pill" data-live-filter="agy" onclick="setLiveFilter('agy')">agy <span class="pill-n" data-pill-count="agy">0</span></button>
+        </div>
+        <div class="live-group-wrap" role="group" aria-label="Group sessions">
+          <button type="button" class="live-grp-btn" data-live-group="flat" onclick="setLiveGroup('flat')">Flat</button>
+          <button type="button" class="live-grp-btn" data-live-group="project" onclick="setLiveGroup('project')">Project</button>
+          <button type="button" class="live-grp-btn" data-live-group="host" onclick="setLiveGroup('host')">Host</button>
+        </div>
+      </div>
+      <div id="live-sessions"></div>
+    </div>
+  </div>
+</div>

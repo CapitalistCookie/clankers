@@ -84,7 +84,7 @@ class Box:
     def run(self, *args, env=None, timeout=90, cwd=None):
         """`clanker <args>` from inside the box's project (bootproj): every Claude
         session runs in a project (lib/session_flow.py)."""
-        return subprocess.run([sys.executable, CLANKER, *args], capture_output=True, text=True,
+        return subprocess.run([sys.executable, "-S", CLANKER, *args], capture_output=True, text=True,
                               env=dict(self.env, **(env or {})), timeout=timeout, stdin=subprocess.DEVNULL,
                               cwd=cwd or self.proj)
 

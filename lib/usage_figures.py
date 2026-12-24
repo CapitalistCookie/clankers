@@ -19,7 +19,6 @@ Rules:
 - A reading older than OLD_S is no figure: `used` is None, `last` says what it was.
 - A reading from the future (a wrong clock) and a half-written file count as absent.
 """
-import hashlib
 import json
 import math
 import os
@@ -205,7 +204,11 @@ def cache_dir(slot):
     """Where the refresher keeps this account's answer (the same rule as its cache_dir())."""
     if slot.get("home"):
         return usage_dir()
-    return os.path.join(usage_dir(), "cfg-" + hashlib.sha256(str(slot.get("real")).encode()).hexdigest()[:10])
+    try:
+        from _sha2 import sha256         # hashlib loads all of OpenSSL (3 ms) for the same digest
+    except ImportError:
+        from hashlib import sha256
+    return os.path.join(usage_dir(), "cfg-" + sha256(str(slot.get("real")).encode()).hexdigest()[:10])
 
 
 def read_json(path):
@@ -217,7 +220,29 @@ def read_json(path):
         return {}
 
 
+def _top_keys(path, keys):
+    """Those keys of Claude Code's state file: 400 KB of JSON, indented by two. There a line
+    that starts with two spaces and a quote is a key of the top level (a string holds no line
+    break), so only the wanted values are parsed. A file in another form is read whole.
+    {} when it cannot be read or is half-written."""
+    try:
+        with open(path) as f:
+            text = f.read()
+        if not (text.startswith('{\n  "') and text.rstrip().endswith("\n}")):
+            raise ValueError
+        out = dict.fromkeys(keys)
+        for k in keys:
+            line = f'\n  "{k}": '
+            at = text.rfind(line)
+            if at >= 0:
+                out[k] = json.JSONDecoder().raw_decode(text, at + len(line))[0]
+        return out
+    except (OSError, ValueError):
+        return read_json(path)
+
+
 _state_files = {}       # path -> (mtime_ns, uuid, cached answer): 400 KB, rewritten often, two fields needed
+STATE_FRESH_NS = 10**9  # a file written so shortly before a read can change again with the same time (its clock has steps of ms)
 
 
 def _claude_state(slot):
@@ -229,7 +254,7 @@ def _claude_state(slot):
         return None, None
     hit = _state_files.get(p)
     if not hit or hit[0] != m:
-        d = read_json(p)
+        d = _top_keys(p, ("oauthAccount", "cachedUsageUtilization"))
         if not d and hit:
             return hit[1], hit[2]            # caught half-written: the last good read stands
         uuid = (d.get("oauthAccount") or {}).get("accountUuid")
@@ -237,7 +262,7 @@ def _claude_state(slot):
         got = None
         if c and (not uuid or c.get("accountUuid") == uuid):
             got = {"at": epoch(c.get("fetchedAtMs")), "windows": windows_in(c.get("utilization"))}
-        hit = _state_files[p] = (m, uuid, got)
+        hit = _state_files[p] = (m if time.time_ns() - m > STATE_FRESH_NS else None, uuid, got)
     return hit[1], hit[2]
 
 

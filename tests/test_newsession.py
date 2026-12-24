@@ -18,6 +18,7 @@ _REAL_RUN = subprocess.run   # grabbed before the autouse fixture fakes it
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_REPO, "lib"))
 import accounts  # noqa: E402
+import memoryns  # noqa: E402
 import newsession  # noqa: E402
 
 calls = []
@@ -57,10 +58,14 @@ def fake_registered(name, timeout=60.0, exclude_pids=(), interval=0.5, info=None
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch, tmp_path):
     calls.clear()
+    # a launch seeds the project's memory dir in the slot; here the slot is the user's own
+    # ~/.claude (single-slot mode): one mkdir there took 57 s on a busy disk
+    seed = memoryns.ensure_memory_stub
+    monkeypatch.setattr(memoryns, "ensure_memory_stub", lambda cwd, config_dir=None: seed(cwd, config_dir=str(tmp_path / "claude")))
     monkeypatch.setattr(newsession, "wait_registered", fake_registered)
     monkeypatch.setattr(newsession, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(newsession, "_LAST_FILE", str(tmp_path / ".last_new_session"))
-    monkeypatch.setattr(newsession.shutil, "which", lambda _: "/usr/bin/tmux")
+    monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/tmux")
     monkeypatch.setattr(newsession.subprocess, "run", fake_run)
     monkeypatch.setattr(newsession.os, "execvp",
                         lambda *a: calls.append(["EXECVP", *a[1]]))
@@ -147,7 +152,7 @@ def test_attach_missing_session():
 
 
 def test_attach_without_tmux_installed(monkeypatch):
-    monkeypatch.setattr(newsession.shutil, "which", lambda _: None)
+    monkeypatch.setattr(shutil, "which", lambda _: None)
     ok, msg = newsession.attach(name="x")
     assert not ok and "tmux" in msg
     name, msg = newsession.spawn(name="x")

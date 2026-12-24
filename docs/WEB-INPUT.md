@@ -25,6 +25,16 @@ Antigravity (agy) sessions have the same functions.
 | `{type: "take", who, have, draft}` | Give back what is in the prompt or in the queue. `draft: true`: only what is in the prompt. |
 | `{type: "cursor", on}` | Screen frames also give the position of the cursor. |
 
+## The screen, to the page
+
+The server sends a screen as `{type: "content", data}`. A page that asks for `?lines=1` gets
+`d` in place of `data` when that is shorter: the new screen, made from the screen before it on
+this connection. In `d`, a text is a new line, and `[first, n]` are `n` lines of the screen before,
+from line `first`. `screen_delta` in `lib/serve.py` makes it and `screenOf` in `lib/web/utils.js`
+reads it. The first screen of a connection is always `data`.
+
+## The answers
+
 Each frame with a `seq` gets one `ack`. The `ack` of `take` has `took`:
 
 | `took.from` | Meaning |

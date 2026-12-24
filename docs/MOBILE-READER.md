@@ -69,9 +69,12 @@ shows one line with the reason.
 - `lib/palette.json` is the only file with hex colours for an open session. The server writes
   it into the page as CSS variables (`--pal-red`, `--ansi-1`). To copy your own palette into
   it, use `python3 lib/palette.py <file>`. To use another file without a copy, set
-  `CLANKER_PALETTE` for the dashboard. The page has the new colours after 2 minutes at most.
+  `CLANKER_PALETTE` for the dashboard. The next load of the page has the new colours.
 - Chat draws the text plain. `highlight.js` adds the colours when a unit is less than 700 px
-  from the screen. It works 8 ms at a time and does each block one time.
+  from the screen, in the time that the page has left between its frames. It reads each block one time.
+- A colour is a range in a CSS highlight (`::highlight(c-red)`), not an element: the text keeps its
+  nodes and the page does no layout. A unit that is far from the screen has no ranges. A browser
+  without highlights gets `<span class="c-red">` with the same colours. The rows of a diff are elements.
 - The colours do not change the size of a line. Do not give a token a bold font, an italic
   font or a padding.
 - The vendored highlighter loads at the first code, not with the page.
@@ -94,8 +97,8 @@ shows one line with the reason.
 3. **Text of a program is not text of the person.** Task notices, summaries, hook
    text and command output are one grey line each. A tap opens the line.
 4. **A message is visible at once.** It has a mark until the transcript has it.
-5. **Transcript text is not trusted.** Markdown and the HTML of the highlighter go
-   through DOMPurify. All other text goes into text nodes.
+5. **Transcript text is not trusted.** Markdown goes through DOMPurify. All other
+   text goes into text nodes. The page uses no HTML of the highlighter, only the names of the parts.
 6. **Chat has no write path of its own.** Text and keys use `/ws/view`.
 7. **The page has a limit.** At the end of the feed it keeps at most 1500 units and
    loads older ones again when you scroll.

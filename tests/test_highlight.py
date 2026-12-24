@@ -20,41 +20,63 @@ node = pytest.mark.skipif(shutil.which("node") is None, reason="node not install
 def _js(body):
     src = r"""
 const fs = require('fs'), vm = require('vm'), root = %s + '/lib/';
-const passed = [];
-const sandbox = { console, DOMPurify: { sanitize: (h) => { passed.push(h); return h; } } };
-sandbox.window = sandbox; vm.createContext(sandbox);
-const load = (f) => vm.runInContext(fs.readFileSync(root + f, 'utf8'), sandbox);
-load('web/highlight.js');
-const C = sandbox.ChatColours;
+const context = () => { const s = { console }; s.window = s.self = s; return vm.createContext(s); };
+const sandbox = context();
+const load = (f, s) => vm.runInContext(fs.readFileSync(root + f, 'utf8'), s || sandbox);
+load('web/highlight.js'); load('web/highlight-worker.js');
+const C = { ...sandbox.ChatColours, ...sandbox.ColourWorker };
 const check = (name, ok) => { if (!ok) { console.error('FAIL ' + name); process.exitCode = 1; } };
-const plain = (h) => h.replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#x27;/g, "'").replace(/&amp;/g, '&');
+// [[text, colour], ...] of runs [from, to, colour, ...]
+const words = (t, r) => Array.from({ length: r.length / 3 }, (_, i) => [t.slice(r[3 * i], r[3 * i + 1]), C.COLOURS[C.shade(r[3 * i + 2], '')]]);
+const has = (t, r, word, colour) => words(t, r).some(([w, c]) => w === word && c === colour);
 """ % json.dumps(os.path.abspath(_ROOT)) + body
     r = subprocess.run(["node", "-e", src], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
 
 
 @node
-def test_every_language_and_no_text_is_lost_or_becomes_markup():
+def test_every_language_has_the_colours_of_its_parts():
+    """The runs are those of the HTML that highlight.js itself makes: the innermost part with a colour."""
     _js(r"""
-    check('no highlighter: plain', C.html('x = 1', 'python') === '');
+    check('no highlighter: plain', C.runs('x = 1', 'python') === null);
     load('vendor/highlight.min.js'); vm.runInContext('window.hljs = hljs', sandbox);
-    const NAMES = 'python py js ts tsx json jsonl yaml yml toml bash sh shell diff patch html css sql rust rs go c cpp h markdown md dockerfile ini conf'.split(' ');
-    const HOSTILE = '<img src=x onerror="a()"><script>b()</script>\n</code></pre><svg onload=c()>\n+"\'&lt;b&gt; /* </span> */ # </span>\n-`${x}` ```\n';
-    for (const n of NAMES) {
-      const lang = C.known(n);
-      check(n + ' is known', lang);
-      for (const h of [C.html(HOSTILE, lang), C.diffRows(HOSTILE), C.numbered('1\t' + HOSTILE.replace(/\n/g, '\n2\t'), lang), C.lines(C.html(HOSTILE, lang)).join('\n')]) {
-        check(n + ' only spans', h.replace(/<span class="[\w -]*">|<\/span>/g, '').indexOf('<') < 0);
-        check(n + ' spans are closed', h.split('<span').length === h.split('</span>').length);
-      }
-      check(n + ' same text', plain(C.html(HOSTILE, lang)) === HOSTILE && plain(C.lines(C.html(HOSTILE, lang)).join('\n')) === HOSTILE);
-      check(n + ' each line closes its spans', C.lines(C.html(HOSTILE, lang)).every(l => l.split('<span').length === l.split('</span>').length));
+    const other = context();
+    load('vendor/highlight.min.js', other); const plain = vm.runInContext('hljs', other);
+    const COLOUR = {};
+    Object.entries({ red: 'keyword doctag selector-tag template-tag deletion', orange: 'operator tag name section selector-pseudo property attribute',
+      yellow: 'type class attr built_in selector-class selector-id', green: 'title addition', aqua: 'string regexp code link',
+      blue: 'variable template-variable bullet', purple: 'number literal symbol meta char', grey1: 'comment quote' })
+      .forEach(([c, names]) => names.split(' ').forEach(n => { COLOUR[n] = c; }));
+    const un = (h) => h.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#x27;/g, "'").replace(/&amp;/g, '&');
+    function ofHtml(html) {                         // the colour of each character
+      const open = [['', '']], out = [];
+      html.split(/(<span class="[^"]*">|<\/span>)/).forEach(p => {
+        const m = /^<span class="(?:hljs-)?([\w-]*)/.exec(p), up = open[open.length - 1];
+        if (m) open.push([m[1], m[1] === 'keyword' && open.some(o => o[0] === 'meta') ? 'purple' : COLOUR[m[1]] || up[1]]);
+        else if (p === '</span>') open.pop();
+        else for (const c of un(p)) out.push(up[1]);
+      });
+      return out;
     }
-    check('all of it went through DOMPurify', passed.length >= NAMES.length * 5);
+    const NAMES = 'python py js ts tsx json jsonl yaml yml toml bash sh shell diff patch html css sql rust rs go c cpp h markdown md dockerfile ini conf'.split(' ');
+    const TEXTS = ['<img src=x onerror="a()"><script>b(1)</script>\n</code></pre><svg onload=c()>\n+"\'&lt;b&gt; /* </span> */ # </span>\n-`${x}` ```\n',
+      '#!/bin/sh\n#include <a.h>\n@cache\ndef f(a: int = 3) -> str:  # TODO: x\n  return f"{a!r} b" + r\'\\d\'\n<style>.a > b { color: #fff }</style>\n',
+      '# T\n\n```js\nconst a = `x ${b + 1}`; // no\n```\n- [x](http://a.b) **b**\nkey: "v" # c\nFROM a AS b\nRUN set -e && echo $A\n', ''];
+    let coloured = 0;
+    for (const n of NAMES) for (const t of TEXTS) {
+      const lang = C.known(n), r = C.runs(t, lang), have = Array.from([...t], () => '');
+      check(n + ' is known', lang);
+      let end = 0;
+      for (let i = 0; i < r.length; i += 3) {
+        check(n + ' in order and in the text', r[i] >= end && r[i + 1] > r[i] && r[i + 1] <= t.length);
+        end = r[i + 1];
+        for (let k = r[i]; k < end; k++) { have[k] = C.COLOURS[C.shade(r[i + 2], '')]; coloured++; }
+      }
+      check(n + ' same colours', have.join() === ofHtml(plain.highlight(t, { language: lang, ignoreIllegals: true }).value).join());
+    }
+    check('there are some', coloured > 3000);
     check('an unknown or hostile language is none', ['nosuchlang', '', 'js"onx="', '__proto__', 'constructor'].every(n => !C.known(n)));
-    check('a long block stays plain', C.html('x'.repeat(C.SIZE_MAX + 1), 'python') === '');
-    sandbox.DOMPurify = null;
-    check('no DOMPurify: plain', C.html('x = 1', 'python') === '');
+    check('a long block stays plain', C.runs('x'.repeat(C.SIZE_MAX + 1), 'python') === null);
     """)
 
 
@@ -75,13 +97,16 @@ def test_a_file_by_its_name_and_text_without_a_language_only_when_it_is_certain(
 def test_a_diff_and_a_numbered_file_keep_their_text():
     _js(r"""
     load('vendor/highlight.min.js'); vm.runInContext('window.hljs = hljs', sandbox);
-    const d = '--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n same\n-old\n+new <b>\n\n';
-    const h = C.diffRows(d);
-    check('same text', plain(h) === d);
-    check('one green row, one red row', h.split('d-add').length === 2 && h.split('d-del').length === 2);
+    const d = '--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n same\n-old\n+new <b>\n\n', r = C.diffRuns(d);
+    check('a red row, a green row, a grey head', has(d, r, '-old', 'red') && has(d, r, '+new <b>', 'green') && has(d, r, '--- a/x', 'grey1'));
     const f = '9\tdef f():\n10\t    `two\n11\tlines`\n\n<system-reminder>x'.replace(/`/g, '"'.repeat(3));
     const n = C.numbered(f, 'python');
-    check('numbers are apart from the code', plain(n) === f && n.includes('<span class="d-no">10\t</span>') && n.includes('hljs-keyword'));
+    check('numbers are apart from the code', has(f, n, '10\t', 'grey1') && has(f, n, '11\t', 'grey1') && has(f, n, 'def', 'red'));
+    check('a text of two lines is one', has(f, n, '`two'.replace('`', '"'.repeat(3)), 'aqua') && has(f, n, 'lines' + '"'.repeat(3), 'aqua'));
+    const at = C.byLine([1, 9, 5, 10, 11, 6], ['abc', '', 'defgh', 'i']);
+    check('by line', JSON.stringify(at) === '[[1,3,5],[],[0,4,5],[]]' || console.error(JSON.stringify(at)));
+    check('red on green is orange, a comment in a row is brighter', C.COLOURS[C.shade(C.runs('if', 'python')[2], 'd-add')] === 'orange'
+      && C.COLOURS[C.shade(8, 'd-del')] === 'grey2' && C.COLOURS[C.shade(8, '')] === 'grey1');
     """)
 
 
@@ -137,7 +162,7 @@ def test_another_palette_and_a_bad_one(tmp_path, monkeypatch, caplog):
     import serve
     here = palette.css()
     assert here.startswith(":root{--pal-") and "--ansi-15:#" in here and "--ansi-background:#" in here
-    assert here in serve._live_features_html()
+    assert here in serve._page_shell()[1]
     p = palette.read(palette.HERE)
     long = {g: {k: {"hex": v, "what": "a note"} for k, v in p[g].items()} for g in ("accents", "greys", "backgrounds")}
     long["accents"]["red"]["hex"] = "#FF0000"

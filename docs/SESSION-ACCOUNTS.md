@@ -51,7 +51,8 @@ Status (2026-10-29): built, tested and walked on the box. Not deployed. Branch `
 | Switch, copy rule, rollback | `lib/session_switch.py` |
 | CLI words, picker, `ls`, help, completion | `bin/clanker`; fleet rows and forgiving names: `lib/fleet.py` |
 | Dashboard fields, `/api/accounts`, `/api/session/switch`, reconciler | `lib/serve.py` |
-| Chips, header, ⇄ picker, new-session select | `lib/web/live.js`, `lib/web/app.css` |
+| Chips, account strip | `lib/web/list.js`, `lib/web/first.css` |
+| Header, ⇄ picker, new-session select | `lib/web/live.js`, `lib/web/app.css` |
 | Slot in WHERE, F5 for each slot, usage harvest | `scripts/statusline.py`, `scripts/statusline-usage-refresh.py` |
 | User lease (`lease --user`), D-002 | `~/projects/infra/accounts` |
 

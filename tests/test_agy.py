@@ -54,7 +54,7 @@ class Host:
             self.env["FAKE_SSH_DOWN"] = "1"
 
     def clanker(self, *args, timeout=60):
-        return subprocess.run([sys.executable, CLANKER, *args], capture_output=True, text=True,
+        return subprocess.run([sys.executable, "-S", CLANKER, *args], capture_output=True, text=True,
                               env=self.env, timeout=timeout, stdin=subprocess.DEVNULL)
 
     def remote_sock(self):
@@ -65,6 +65,19 @@ class Host:
         env = {k: v for k, v in self.env.items() if not k.startswith("TMUX")}
         return subprocess.run(["tmux", "-S", self.remote_sock(), *args], capture_output=True, text=True,
                               env=env, timeout=40)
+
+    def boot(self, timeout):
+        """Runs the boot script of the host. It waits while a tmux plugin of the user works; here only one of this
+        host counts: the live tmux of the machine saves every minute, for 10 to 26 s on a loaded box (measured)."""
+        d = os.path.join(self.tmp, "bootbin")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "pgrep"), "w") as f:
+            f.write(f'#!/bin/bash\nfor p in $({shutil.which("pgrep")} "$@"); do\n'
+                    f'  tr "\\0" "\\n" 2>/dev/null < /proc/$p/environ | grep -qxF "HOME={self.home}" && exit 0\ndone\nexit 1\n')
+        os.chmod(os.path.join(d, "pgrep"), 0o755)
+        env = {k: v for k, v in self.env.items() if not k.startswith("TMUX")}
+        return subprocess.run(["/bin/bash", os.path.join(self.home, ".config", "clanker", "agy-sessions.sh")], capture_output=True, text=True,
+                              timeout=timeout, env={**env, "HOME": self.home, "TMUX_TMPDIR": self.tmux, "PATH": d + os.pathsep + env["PATH"]})
 
     def calls(self):
         try:
@@ -252,14 +265,12 @@ def test_the_boot_unit_brings_the_mapped_sessions_back_as_shells(host):
     assert host.clanker("new", "agy", "model4301", "two", "-d").returncode == 0     # `new` keeps the host's list
     assert host.clanker("sync", "--host", "gemini").returncode == 0
     host.remote_tmux("kill-server")
-    env = {k: v for k, v in host.env.items() if not k.startswith("TMUX")}
-    boot = lambda: subprocess.run(["/bin/bash", script], env={**env, "HOME": host.home, "TMUX_TMPDIR": host.tmux}, capture_output=True, text=True, timeout=40)
-    p = boot()
+    p = host.boot(40)
     assert p.returncode == 0, p.stderr
     panes = lambda: host.remote_tmux("list-panes", "-a", "-F", "#{session_name} #{pane_current_command} #{pane_current_path} #{pane_id}").stdout.splitlines()
     first = panes()
     assert [x.split()[:3] for x in first] == [["model4301-agy", "bash", host.proj], ["two-agy", "bash", host.proj]]
-    assert boot().returncode == 0 and panes() == first          # what is there stays
+    assert host.boot(40).returncode == 0 and panes() == first          # what is there stays
     assert host.clanker("close", "two-agy", "-y", "--force").returncode == 0
     assert "two-agy" not in open(script).read() and "model4301-agy" in open(script).read()
     os.unlink(os.path.join(host.home, ".config/systemd/user/default.target.wants/clanker-agy-sessions.service"))
@@ -283,9 +294,7 @@ def test_the_boot_script_lets_tmux_continuum_restore_first(host):
     # only now: on a busy box the plugin of the first server took the name "two-agy" before `new` did
     with open(os.path.join(host.home, ".tmux.conf"), "w") as f:
         f.write("run-shell -b 'bash ~/.tmux/plugins/tmux-continuum/scripts/continuum_restore.sh'\n")
-    env = {k: v for k, v in host.env.items() if not k.startswith("TMUX")}
-    p = subprocess.run(["/bin/bash", os.path.join(host.home, ".config/clanker/agy-sessions.sh")], capture_output=True, text=True,
-                       timeout=150, env={**env, "HOME": host.home, "TMUX_TMPDIR": host.tmux})      # it waits for such a plugin of any test run
+    p = host.boot(150)
     assert p.returncode == 0, p.stderr
     got = host.remote_tmux("list-panes", "-a", "-F", "#{session_name} #{pane_current_path}").stdout.split("\n")
     assert sorted(x for x in got if x) == ["by-hand /", f"model4301-agy {host.proj}", f"three-agy {host.proj}", "two-agy /"]
@@ -864,6 +873,24 @@ def test_the_lasting_reader_says_what_a_plain_read_says(host, monkeypatch):
     n = calls()
     assert "unreachable" in agy.read_host(h)["error"] and calls() == n         # as down as for everybody
     agy.keep_readers(False)
+
+
+def test_an_ssh_that_was_stopped_is_no_news_of_the_host(host, monkeypatch):
+    # 2026-12-24: a restart of the dashboard ended its ssh, the old process marked the host as
+    # down, and the new one read that a second later. A client of a master that gets SIGTERM
+    # exits 255 without a word (measured, OpenSSH 10); an ssh of its own dies of the signal.
+    import remote
+    for k in ("CLANKER_REGISTRY", "CLANKER_DATA", "CLANKER_SSH", "FAKE_SSH_HOME", "FAKE_SSH_TMUX"):
+        monkeypatch.setenv(k, host.env[k])
+    h = remote.hosts()["gemini"]
+    for end in ("exit 255", "kill -TERM $$"):
+        with pytest.raises(remote.RemoteError, match="stopped"):
+            remote.run(h, end)
+        assert remote.down_since(h) is None
+    monkeypatch.setenv("FAKE_SSH_DOWN", "1")
+    with pytest.raises(remote.RemoteError, match="No route to host"):
+        remote.run(h, "true")
+    assert "No route to host" in remote.down_since(h)[1]
 
 
 def test_the_forms_the_operator_typed(host):

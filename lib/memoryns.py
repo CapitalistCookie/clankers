@@ -87,10 +87,8 @@ def canonical_name(project_path, fallback=None):
     ARCS must key off the PROJECT, not whichever session seeded first)."""
     project_path = os.path.abspath(os.path.expanduser(project_path))
     try:
-        import yaml
-        reg_path = os.environ.get("CLANKER_REGISTRY",
-                                  os.path.expanduser("~/projects/.clanker.yaml"))
-        data = yaml.safe_load(open(reg_path)) or {}
+        from registry import load
+        data = load()
         for name, v in (data.get("projects") or {}).items():
             if not isinstance(v, dict):
                 continue

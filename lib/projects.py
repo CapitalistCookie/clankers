@@ -25,12 +25,8 @@ to the live project — purely at the resolution layer, never mutating stored da
 """
 import functools
 import os
-import shutil
 import subprocess
 import time
-
-# Resolve git once at import so each subprocess call skips a PATH lookup (S8).
-GIT = shutil.which("git") or "/usr/bin/git"
 
 _SCAN_TTL = 300
 _scan_cache = {}   # S1: {roots-tuple: (data, ts)} — 300s TTL memo for scan_projects().
@@ -49,18 +45,79 @@ def project_roots():
     return roots
 
 
+class _AskGit(Exception):
+    """A repository that only git itself can judge."""
+
+
+# With one of these set, git does not simply look upwards from the directory.
+_GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+            "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM")
+
+
+def _read(path):
+    with open(path, errors="surrogateescape") as f:
+        return f.read(65536)
+
+
+def _find_common_dir(cwd):
+    """What `git -C cwd rev-parse --git-common-dir` names, from the files that git reads
+    (no process: 0.1 ms, not 3 to 6), or None outside a repository. Only the usual shapes: a
+    plain `.git` directory, and the `.git` file of a worktree or submodule, owned by this
+    user, repository format 0. _AskGit for everything else, so git's own checks (another
+    owner, a bare or damaged repository, an extension) stay git's."""
+    if any(k in os.environ for k in _GIT_ENV):
+        raise _AskGit
+    me = os.geteuid()
+    d = os.path.realpath(cwd)
+    if not os.path.isdir(d):
+        return None                          # git -C fails too
+    dev = os.stat(d).st_dev
+    while True:
+        dot = os.path.join(d, ".git")
+        if os.path.exists(dot):
+            break
+        if os.path.lexists(dot) or os.path.exists(os.path.join(d, "HEAD")):
+            raise _AskGit                    # a dangling link; perhaps a bare repository
+        up = os.path.dirname(d)
+        if up == d or os.stat(up).st_dev != dev:
+            return None                      # git stops at the root and at a mount point
+        d = up
+    gitdir = dot
+    if os.path.isfile(dot):
+        text = _read(dot)
+        if not text.startswith("gitdir: "):
+            raise _AskGit
+        gitdir = os.path.join(d, text[8:].rstrip("\r\n"))
+    common = gitdir
+    if os.path.exists(os.path.join(gitdir, "commondir")):
+        common = os.path.join(gitdir, _read(os.path.join(gitdir, "commondir")).rstrip("\r\n"))
+    head = _read(os.path.join(gitdir, "HEAD"))
+    config = _read(os.path.join(common, "config")).lower()
+    if (any(os.lstat(p).st_uid != me for p in (d, dot, gitdir))
+            or not (head.startswith("ref: refs/") or (len(head.strip()) == 40 and head.strip().isalnum()))
+            or not all(os.access(os.path.join(common, x), os.X_OK) for x in ("objects", "refs"))
+            or "repositoryformatversion = 0" not in config or "[extensions" in config):
+        raise _AskGit
+    return common
+
+
 def _main_repo_path(cwd):
     """Realpath of the MAIN repo directory for a path inside a git repo —
     collapsing linked worktrees and following symlinks — or None if not in a repo.
     `--git-common-dir` points at the main repo's `.git` for any worktree."""
     try:
-        p = subprocess.run([GIT, "-C", cwd, "rev-parse", "--git-common-dir"],
-                           capture_output=True, text=True, timeout=3)
-    except Exception:
-        return None
-    common = p.stdout.strip()
-    if p.returncode != 0 or not common:
-        return None
+        common = _find_common_dir(cwd)
+        if common is None:
+            return None
+    except (_AskGit, OSError, ValueError):
+        try:
+            p = subprocess.run(["git", "-C", cwd, "rev-parse", "--git-common-dir"],
+                               capture_output=True, text=True, timeout=3)
+        except Exception:
+            return None
+        common = p.stdout.strip()
+        if p.returncode != 0 or not common:
+            return None
     # Relative (".git") for the main worktree, absolute for a linked worktree.
     common = os.path.realpath(os.path.join(cwd, common))
     if os.path.basename(common) == ".git":
@@ -106,10 +163,8 @@ def _aliases():
     legacy/variant name (e.g. Eigenstate-V2) fold to a live project."""
     path = os.environ.get("CLANKER_REGISTRY", os.path.expanduser("~/projects/.clanker.yaml"))
     try:
-        import yaml
-        with open(path) as f:
-            data = yaml.safe_load(f) or {}
-        al = data.get("aliases", {})
+        from registry import load
+        al = load(path).get("aliases", {})
         return {str(k): str(v) for k, v in al.items()} if isinstance(al, dict) else {}
     except Exception:
         return {}

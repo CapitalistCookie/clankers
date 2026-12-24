@@ -25,7 +25,6 @@ runs on it. Nothing rotates logins (Google's FAQ calls "automating account rotat
 unsupported under consumer plans). The quota beside the host is the newest payload's
 `quota` from any of its sessions.
 """
-import inspect as _source
 import json
 import os
 import re
@@ -110,6 +109,16 @@ def screen_line(text):
     return ["", False]
 
 
+def _source_of(fn):
+    """The text of a top-level function of this file: inspect.getsource without its 7 ms import."""
+    with open(__file__, encoding="utf-8") as f:
+        lines = f.read().split("\n")[fn.__code__.co_firstlineno - 1:]
+    end = next(i for i, ln in enumerate(lines) if i and ln and not ln[0].isspace())
+    while not lines[end - 1].strip():
+        end -= 1
+    return "\n".join(lines[:end]) + "\n"
+
+
 # Single inline Python pass on the remote host:
 # 1. Parses each ~/.cache/agy-state/*.json in full (up to 8 MiB — never chops JSON
 #    mid-object like `head -c 262144` did when subagents[].role grew past 256 KiB),
@@ -123,7 +132,7 @@ def screen_line(text):
 # 3. Prints _SMARK, then for each pane of an agy session {pane, screen: screen_line()}.
 # An agy outside tmux has no pane: its state file is pid-<n>.json, and it is a session as long
 # as that process is an agy.
-_TURN_PY = _source.getsource(screen_line) + r"""
+_TURN_PY = _source_of(screen_line) + r"""
 import json, os, sys, time
 
 H = os.path.expanduser("~")
@@ -670,14 +679,12 @@ def projects(h, rd=None):
 def read_all(only=None):
     """[{host, user, panes, states, projects, error}] for every agy host, read in
     parallel (a slow host does not hold up the others)."""
-    from concurrent.futures import ThreadPoolExecutor
     jobs = [h for n, h in hosts().items() if not only or n == only]
     if not jobs:
         return []
     need = {h["works_on"] for h in jobs if h.get("works_on")} - {h["name"] for h in jobs}
     extra = [h for n, h in hosts().items() if n in need]        # only for their project lists
-    with ThreadPoolExecutor(max_workers=min(8, len(jobs) + len(extra))) as ex:
-        res = list(ex.map(lambda h: dict(read_host(h), host=h), jobs + extra))
+    res = remote.in_parallel(lambda h: dict(read_host(h), host=h), jobs + extra)
     by = {r["host"]["name"]: r for r in res}
     for r in res:
         w = by.get(r["host"].get("works_on"))

@@ -58,9 +58,8 @@ def load_template(name: str) -> dict:
 def load_config(registry_path: str) -> dict:
     """The registry's `settings_templates:` block: {"overrides": {repo: template}}."""
     try:
-        import yaml
-        with open(registry_path) as f:
-            block = (yaml.safe_load(f) or {}).get("settings_templates") or {}
+        from registry import load
+        block = load(registry_path).get("settings_templates") or {}
     except Exception:
         block = {}
     return {"overrides": {str(k): str(v) for k, v in (block.get("overrides") or {}).items()}}

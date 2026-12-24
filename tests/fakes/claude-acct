@@ -1,19 +1,23 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -S
 """Fake box accounts command (claude-acct) for the session-account tests.
 
 $FAKE_ACCT_DIR/slots.json holds the `list --json` rows; a row may carry
 "refuse": [...] (a user lease is refused) and "warn": [...] (its warnings).
 Leases live in leases.json; every call is logged to calls.log.
 """
-import json
 import os
 import sys
-import uuid
 
 D = os.environ["FAKE_ACCT_DIR"]
 argv = sys.argv[1:]
 with open(os.path.join(D, "calls.log"), "a") as f:
     f.write(" ".join(argv) + "\n")
+if argv[0] == "list":              # most calls: the rows as they are, without the imports
+    print(open(os.path.join(D, "slots.json")).read())
+    sys.exit(0)
+import json  # noqa: E402
+import uuid  # noqa: E402
+
 rows = json.load(open(os.path.join(D, "slots.json")))
 LP = os.path.join(D, "leases.json")
 try:
@@ -40,9 +44,7 @@ def save():
 
 leases = [l for l in leases if alive(l.get("pid"))]
 cmd = argv[0]
-if cmd == "list":
-    print(json.dumps(rows))
-elif cmd == "lease":
+if cmd == "lease":
     row = next((r for r in rows if r["slot"] == argv[1]), None)
     if row is None:
         print("claude-acct: unknown slot", file=sys.stderr)

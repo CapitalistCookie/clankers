@@ -10,27 +10,35 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_C
 cd "$(git rev-parse --show-toplevel)"
 rc=0; fail_steps=""
 fail() { rc=1; fail_steps="$fail_steps $1"; }
-echo "[ci/full] tests…";    python3 -m pytest tests/ -q || fail tests
+# The steps do not need each other, so they run side by side: the tests as fast.sh
+# runs them (one worker took 398 s), the others in the background. Each one's output and result
+# are read when it has ended; the publish below waits for all of them.
+OUT="$(mktemp -d)"; trap 'rm -rf "$OUT"' EXIT
+bg() { ( "${@:2}" >"$OUT/$1" 2>&1; echo $? >"$OUT/$1.rc" ) & }
+done_step() { cat "$OUT/$1"; [ "$(cat "$OUT/$1.rc" 2>/dev/null)" = 0 ] || fail "$1"; }
+SELFTEST="$HOME/.claude/hooks/context-gauge.sh"
+bg publint bash ci/publint.sh
+command -v gitleaks >/dev/null 2>&1 && bg gitleaks gitleaks detect --source . --config .gitleaks.toml
+[ -f "$SELFTEST" ] && bg selftest:context-gauge.sh bash "$SELFTEST" --selftest
+echo "[ci/full] tests…";    bash ci/fast.sh || fail tests
+wait
 if command -v gitleaks >/dev/null 2>&1; then
   # git mode: scans committed content + history (what actually ships). A
   # filesystem scan would flag gitignored __pycache__/*.pyc, where the synthetic
   # test fixtures compile with real newlines the source-shaped allowlist misses.
   # Acknowledged HISTORICAL findings are fingerprint-ignored in .gitleaksignore.
-  echo "[ci/full] gitleaks…"; gitleaks detect --source . --config .gitleaks.toml || fail gitleaks
+  echo "[ci/full] gitleaks…"; done_step gitleaks
 else
   echo "[ci/full] gitleaks not installed — skipping secret scan"
 fi
-echo "[ci/full] publint…";  bash ci/publint.sh || fail publint
+echo "[ci/full] publint…";  done_step publint
 # Live-harness hook selftests: these scripts gate every session on this box —
 # a broken edit must fail CI loudly, not wait to be noticed at 2am.
 # (memory-lint.sh left this list on 2026-09-24: the hook is retired with
 # auto-memory.)
-for st in "$HOME/.claude/hooks/context-gauge.sh"; do
-  if [ -f "$st" ]; then
-    echo "[ci/full] selftest $(basename "$st")…"
-    bash "$st" --selftest || fail "selftest:$(basename "$st")"
-  fi
-done
+if [ -f "$SELFTEST" ]; then
+  echo "[ci/full] selftest context-gauge.sh…"; done_step selftest:context-gauge.sh
+fi
 # Auto-publish the public mirror on a green build of main (item 7). Best-effort:
 # the mirror is downstream of CI, gated by publish's own content checks — a
 # publish failure is logged but must NOT flip rc (CI's gate is fast.sh, not this).

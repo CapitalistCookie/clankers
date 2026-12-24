@@ -311,6 +311,7 @@ def test_the_link_goes_out_as_ntfys_click_header(monkeypatch):
 
     monkeypatch.setattr(serve, "_get_ntfy_token", token)
     monkeypatch.delenv("CLANKER_NTFY_MUTE", raising=False)
+    monkeypatch.setattr(serve, "NTFY_TOPIC", "test-topic")
     for click in ("https://dash.example/#s=a", None):
         assert asyncio.run(serve._send_ntfy(Http(), "t", "high", "x", "b", 0, 0, click=click))[0]
     assert seen[0]["Click"] == "https://dash.example/#s=a" and "Click" not in seen[1]
@@ -1024,3 +1025,10 @@ def test_cc_agy_and_the_watchdog_run_side_by_side(cc, monkeypatch):
 
     asyncio.run(go())
     assert cc.titles() == ["s1 finished — your turn"]
+
+
+def test_without_a_topic_nothing_leaves_the_box(monkeypatch):
+    """The default server is the public ntfy.sh: a title and a text of a session must not go there."""
+    monkeypatch.setattr(serve, "NTFY_TOPIC", "")
+    http = types.SimpleNamespace(post=lambda *a, **k: pytest.fail("a post without a topic"))
+    assert asyncio.run(serve._post_ntfy(http, "t", "3", "x", "body", 100, 0, agent="agy")) == (False, 0)

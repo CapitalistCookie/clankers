@@ -16,7 +16,6 @@ import os
 import pwd
 import re
 import shlex
-import shutil
 import subprocess
 import time
 
@@ -134,6 +133,7 @@ def _slug(name):
 
 
 def _tmux():
+    import shutil
     return shutil.which("tmux")
 
 

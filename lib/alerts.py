@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import subprocess
 from datetime import datetime, timezone
 
@@ -89,6 +88,7 @@ def alert_last_raised(alert, path=None):
 def _write_alert(path, alert):
     """Replace an alert file atomically (a reader never sees half a file);
     the temp name does not end in .json, so listings skip it."""
+    import shutil
     tmp = f"{path}.tmp-{os.getpid()}"
     try:
         with open(tmp, "w") as f:

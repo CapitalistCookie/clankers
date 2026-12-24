@@ -42,10 +42,8 @@ _BOOL_KEYS = {"enabled", "auto_nudge", "auto_spawn", "auto_merge", "worktrees", 
 
 def _registry_default():
     try:
-        import yaml
-        reg = os.environ.get("CLANKER_REGISTRY", os.path.expanduser("~/projects/.clanker.yaml"))
-        with open(reg) as f:
-            return bool((yaml.safe_load(f) or {}).get("defaults", {}).get("orchestration"))
+        from registry import load
+        return bool(load().get("defaults", {}).get("orchestration"))
     except Exception:
         return False
 

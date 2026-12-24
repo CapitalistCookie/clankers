@@ -382,7 +382,7 @@ def test_agy_status_exposes_error_limit_subagents_and_agents():
     assert (by["ok-agy"]["state"], by["ok-agy"]["substate"]) == ("done", "")
 
 
-def test_law9_dynamic_clanker_data_and_stamp_assets(monkeypatch, tmp_path):
+def test_law9_dynamic_clanker_data(monkeypatch, tmp_path):
     import serve
 
     d1 = str(tmp_path / "d1")
@@ -391,11 +391,3 @@ def test_law9_dynamic_clanker_data_and_stamp_assets(monkeypatch, tmp_path):
     assert serve._data_dir() == d1 and serve.DATA_DIR == d1
     monkeypatch.setenv("CLANKER_DATA", d2)
     assert serve._data_dir() == d2 and serve.DATA_DIR == d2
-
-    sample = '<link href="/app/app.css"><script src="/app/utils.js"></script><script src="/app/live.js"></script>'
-    stamped = serve._stamp_assets(sample)
-    assert f'/app/app.css?v={serve.BUILD_ID}' in stamped
-    assert f'/app/utils.js?v={serve.BUILD_ID}' in stamped
-    assert f'/app/live.js?v={serve.BUILD_ID}' in stamped
-    # Idempotent: does not double-stamp
-    assert serve._stamp_assets(stamped) == stamped

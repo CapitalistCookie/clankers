@@ -28,6 +28,8 @@ def applied(have, frame):
     for k, fields in frame.get("set", {}).items():
         cards.setdefault(k, {}).update(fields)
     top.update(frame.get("top", {}))
+    for i, row in frame.get("use", {}).items():
+        top["account_usage"][int(i)] = row
     return cards, top
 
 
@@ -36,7 +38,8 @@ def test_the_differences_give_the_same_list():
 
     def status():
         names = rnd.sample("abcdefgh", rnd.randint(0, 8))
-        return {"accounts": rnd.random() < .5, "sessions": [
+        slots = [{"id": s, "used": rnd.randint(0, 2)} for s in ("a1", "a2", "a3")[rnd.random() < .1:]]
+        return {"accounts": rnd.random() < .5, "account_usage": slots, "sessions": [
             {"session": n, "state": rnd.choice(("idle", "working")), "since_s": rnd.randint(0, 9),
              **({"host": "far"} if n < "c" else {}), **({"open_id": "bg-1"} if n == "h" else {}),
              **({"tasks": None} if rnd.random() < .5 else {})} for n in names]}
@@ -59,6 +62,21 @@ def test_an_age_that_goes_on_is_no_change():
     assert livelist.difference(a, b) is None and a[0]["far/x"]["since"] == 990
     c = livelist.shape(card(1, "working"), 1006, b[0])
     assert livelist.difference(b, c) == {"set": {"far/x": {"state": "working", "since": 1005}}}
+
+
+def test_the_age_of_a_usage_figure_is_no_change():
+    row = lambda age: {"id": "a1", "windows": [{"id": "five_hour", "used": 0.4, "at": "2026-12-24T10:00:00Z", "age_s": age}]}
+    st = lambda age: {"sessions": [], "account_usage": [row(age), {"id": "a2", "windows": None}]}
+    a, b = livelist.shape(st(10), 1000), livelist.shape(st(15), 1005)
+    assert livelist.difference(a, b) is None and a[1]["account_usage"][0]["windows"][0]["at"]
+    assert st(10)["account_usage"][0]["windows"][0]["age_s"] == 10
+
+
+def test_one_new_usage_figure_sends_its_row_and_not_the_table():
+    st = lambda used, *ids: ({}, {"accounts": True, "account_usage": [{"id": i, "used": used if i == "a2" else 1} for i in ids]})
+    a = st(5, "a1", "a2", "a3")
+    assert livelist.difference(a, st(6, "a1", "a2", "a3")) == {"use": {"1": {"id": "a2", "used": 6}}}
+    assert set(livelist.difference(a, st(6, "a2", "a3"))) == {"top"} == set(livelist.difference(a, st(6)))       # other accounts
 
 
 def test_a_page_hears_a_change_at_once_and_nothing_while_nothing_changes(monkeypatch):
@@ -95,6 +113,9 @@ def test_a_page_hears_a_change_at_once_and_nothing_while_nothing_changes(monkeyp
                 await asyncio.sleep(0.08)
             await one.send_str('{"type":"ping"}')
             assert (await one.receive_json(timeout=1)) == {"type": "pong"}      # and no frame before it
+            cards[0]["state"] = "working"
+            await one.send_str('{"type":"look"}')                               # the page did something
+            assert (await one.receive_json(timeout=1))["set"] == {"a": {"state": "working"}}
             assert set(looks) == {1e9}                                          # an agy host is not waited for
             await one.close()
             await two.close()

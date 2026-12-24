@@ -104,7 +104,11 @@ END_REASON=$(echo "$INPUT" | jq -r '.reason // empty' 2>/dev/null || true)
 # Prevent duplicate logging (Stop + SessionEnd might both fire)
 # Dedup files expire after 60 seconds — only prevents the same hook firing twice
 # in quick succession, not across sessions or manual tests
-DEDUP_FILE="/tmp/clanker-session-${SESSION_ID:-$$}"
+# In a folder of their own: the clean-up below listed all of /tmp, 0.5 s of CPU at each
+# session end with 71,714 entries there (2026-12-24).
+DEDUP_DIR="/tmp/clanker-session-end-$UID"
+mkdir -p "$DEDUP_DIR" 2>/dev/null
+DEDUP_FILE="$DEDUP_DIR/clanker-session-${SESSION_ID:-$$}"
 if [ -f "$DEDUP_FILE" ]; then
     AGE=$(( $(date +%s) - $(stat -c %Y "$DEDUP_FILE" 2>/dev/null || echo 0) ))
     if [ "$AGE" -lt 60 ]; then
@@ -114,7 +118,7 @@ fi
 touch "$DEDUP_FILE" 2>/dev/null
 
 # Clean up old dedup files (>5 min)
-find /tmp -maxdepth 1 -name "clanker-session-*" -mmin +5 -delete 2>/dev/null || true
+find "$DEDUP_DIR" -maxdepth 1 -name "clanker-session-*" -mmin +5 -delete 2>/dev/null || true
 
 # Extract metrics using Python
 OUTFILE="$SESSIONS_DIR/$(date -u +%Y-%m-%d).jsonl"

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -S
 """Fake `tmux` for the session-account tests: sessions, panes and keys, with the
 launch lines it is sent actually RUN (`bash -c <line>`), so the environment the
 launch line builds is the environment the fake `claude` process gets.
@@ -13,14 +13,16 @@ State lives in $FAKE_TMUX_DIR/state.json; every call is logged to calls.log.
   npm relink (`env: 'claude': No such file or directory`); later launches run.
 - A target may be a pane id (%3). kill-session ends the processes the session ran.
 - rename-session moves a session to its new name in place (its pane id and processes stay).
+
+The suite starts this about 1,500 times, and most calls only look: json and subprocess
+(two thirds of its CPU) are imported by the calls that write or launch.
 """
 import fcntl
-import json
 import os
-import signal
-import subprocess
 import sys
 import time
+
+SIGTERM = 15                       # signal.SIGTERM, without the import
 
 D = os.environ["FAKE_TMUX_DIR"]
 STATE = os.path.join(D, "state.json")
@@ -30,14 +32,16 @@ with open(os.path.join(D, "calls.log"), "a") as f:
 lock = open(os.path.join(D, "lock"), "a")
 fcntl.flock(lock, fcntl.LOCK_EX)
 try:
-    st = json.load(open(STATE))
-except (OSError, ValueError):
+    # the state is this file's own JSON (save): a Python expression but for these three names
+    st = eval(open(STATE, encoding="utf-8").read(), {"null": None, "true": True, "false": False})
+except (OSError, ValueError, SyntaxError):
     st = {"sessions": {}}
 
 
 def save():
-    with open(STATE + ".tmp", "w") as f:
-        json.dump(st, f)
+    import json
+    with open(STATE + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
     os.replace(STATE + ".tmp", STATE)
 
 
@@ -92,6 +96,7 @@ def launch(name, s, line):
         s["err"] = "env: ‘claude’: No such file or directory"
         return
     s["err"] = ""
+    import subprocess
     env = dict(os.environ, FAKE_TMUX_PANE=s["pane"])
     p = subprocess.Popen(["bash", "-c", line], cwd=s["cwd"], env=env, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -176,7 +181,7 @@ elif cmd == "send-keys":
             elif key == "Enter":
                 cp = claude_pid(s)
                 if cp and s.get("typed", "").strip() == "/exit":
-                    os.kill(cp, signal.SIGTERM)
+                    os.kill(cp, SIGTERM)
                     s["typed"] = ""
                 elif not cp and s.get("pending"):
                     if os.environ.get("FAKE_TMUX_TRUST") == "1":
@@ -200,7 +205,7 @@ elif cmd == "kill-session":
         b = st["sessions"].pop(t).get("bash_pid")
         if alive(b):
             try:
-                os.killpg(b, signal.SIGTERM)
+                os.killpg(b, SIGTERM)
             except OSError:
                 pass
         save()

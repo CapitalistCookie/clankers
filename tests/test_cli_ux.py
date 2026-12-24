@@ -4,10 +4,9 @@ sessions' statuslines to `clanker ls` and the dashboard.
 
 The end-to-end tests reuse the tmp box of test_session_accounts.py (fake tmux, claude
 and claude-acct; nothing live is touched)."""
-import importlib.machinery
-import importlib.util
 import json
 import os
+import subprocess
 import sys
 
 import pytest
@@ -16,7 +15,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "lib"))
 import accounts  # noqa: E402
 import fleet  # noqa: E402
-from test_session_accounts import Box  # noqa: E402
+from test_session_accounts import FAKES, Box  # noqa: E402
 
 
 @pytest.fixture
@@ -27,11 +26,8 @@ def box(tmp_path):
 
 
 def _load_cli():
-    loader = importlib.machinery.SourceFileLoader("clanker_cli", os.path.join(REPO, "bin", "clanker"))
-    spec = importlib.util.spec_from_loader("clanker_cli", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+    import clanker_cli                   # bin/clanker only starts it
+    return clanker_cli
 
 
 # ─── the account as a word ─────────────────────────────────────────────────
@@ -192,7 +188,7 @@ def test_dashboard_takes_login_state_from_the_checked_list(box, monkeypatch):
     calls = []
     real = accounts.slots
 
-    def fake(online=False, max_age=accounts.LIST_TTL):
+    def fake(online=False, max_age=accounts.LIST_TTL, shared=False):
         calls.append(online)
         rows = [dict(r) for r in real(online=online, max_age=0)]
         if not online:
@@ -308,6 +304,26 @@ def test_cc_is_open_with_the_agent_word_and_new_with_a_name(box):
     assert "late-cc" in [x["tmux"].split(":")[0] for x in box.records(box.a3_real)]
     r = box.run("open", "cc", "bootproj", "a3", "-d", cwd=box.tmp)            # = clanker cc bootproj a3
     assert r.returncode == 0 and "runs on a3 already" in r.stderr and len(box.records(box.a3_real)) == 3
+
+
+def test_a_tmux_that_does_not_answer_is_an_error_and_not_an_empty_list(box):
+    """2026-12-24, load 200: tmux took more than 5 s, and `clanker ls` said with exit 0 that there
+    are no sessions; `clanker new` would have taken a name that is in use."""
+    assert box.run("new", "a1", "bootproj", "l1").returncode == 0
+    slow = os.path.join(box.tmp, "slow")
+    os.makedirs(slow)
+    with open(os.path.join(slow, "tmux"), "w") as f:
+        f.write('#!/bin/sh\n[ "$1" = list-panes ] && exec sleep 60\n' + f'exec {FAKES}/tmux "$@"\n')
+    os.chmod(f.name, 0o755)
+    code = ("import runpy, sys; sys.path[:0] = [%r]; import fleet; fleet.TMUX_WAIT_S = 0.5; "
+            "sys.argv = ['clanker', *sys.argv[1:]]; runpy.run_path(%r, run_name='__main__')"
+            % (os.path.join(REPO, "lib"), os.path.join(REPO, "bin", "clanker")))
+    for args in (["ls"], ["ls", "--json"], ["new", "a1", "bootproj", "-d"]):
+        r = subprocess.run([sys.executable, "-c", code, *args], capture_output=True, text=True, timeout=60,
+                           env={**box.env, "PATH": slow + os.pathsep + box.env["PATH"]}, cwd=box.proj)
+        assert r.returncode == 1 and "tmux did not answer" in r.stderr and "Traceback" not in r.stderr, (args, r.stderr)
+        assert not r.stdout.strip(), (args, r.stdout)
+    assert "l1-cc" in box.run("ls").stdout
 
 
 def test_ls_says_done_or_what_it_asks(box):

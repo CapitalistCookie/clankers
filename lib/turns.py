@@ -19,7 +19,6 @@ session (permission, question form) is not decided here: the registry says it
 ("decision"). Reads are bounded (the file's last TAIL_BYTES) and cached by the
 file's size and mtime, so a refresh every 2 s re-reads nothing unchanged.
 """
-import glob
 import json
 import os
 import re
@@ -57,6 +56,8 @@ def asks(text):
     t = _prose(text)
     lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
     for ln in reversed(lines[-QUESTION_LINES:]):
+        if "?" not in ln:
+            continue                     # no question here (the pattern below tries every start of a long line)
         s = _TRAIL.sub("", ln)
         # a dot inside a word ("CLAUDE.md", "v0.7.0") does not end the sentence
         m = re.search(r"((?:[^.!?:\n]|\.(?=\w))*\?)(?=\s|$)", s)
@@ -67,25 +68,26 @@ def asks(text):
 
 
 # What a message says when it needs the person but does not end on a question. Read from
-# 1,788 real wake messages of 2026-12-21..23 (docs/NOTIFY.md).
-_SENTENCE = re.compile(r"[^.!?\n]+(?:\.(?=\w)[^.!?\n]*)*(?:[.!?]+|\n|\Z)")
-_TO_YOU = re.compile(
+# 1,788 real wake messages of 2026-12-21..23 (docs/NOTIFY.md). Text: re compiles each at its
+# first use, and only the pings use them (3 ms of every `clanker ls`).
+_SENTENCE = (r"[^.!?\n]+(?:\.(?=\w)[^.!?\n]*)*(?:[.!?]+|\n|\Z)")
+_TO_YOU = (
     r"\b(may|can|shall|should|could) (i|we)\b|\b(do|did|would|will|could|can|are|have) you\b|\b(yes or no)\b"
     r"|\b(want|like) me to\b|\b(may|can|should|shall|could) (it|they|the|this|that|these|someone|our|its|two|gpu)\b.*\?"
     r"|\b(which|what|when|where|how|who)\b.*\b(you|your|i|we)\b.*\?"
-    r"|\byour?\b.*\?|\bshould\b.*\?|\b(is|are) (it|that|this|these|those)\b.*\b(ok|okay|fine|all right)\b.*\?", re.I)
-_NEEDS = re.compile(
+    r"|\byour?\b.*\?|\bshould\b.*\?|\b(is|are) (it|that|this|these|those)\b.*\b(ok|okay|fine|all right)\b.*\?")
+_NEEDS = (
     r"\b(wait(s|ing)?|blocked|hangs?|depends?) (for|on) (you\b|your (answer|approval|decision|go|ok|reply|yes|call|input|choice|word|sign))"
     r"|\bneed(s|ed)? (you to|from you|you for|your (answers?|approval|decisions?|ok|yes|word|go|two|usage|call|input|choice))\b|\b(need|needs|needed) from you\b|\bstill needs? you\b"
     r"|\byour (approval|answer|decision|ok|go-ahead|permission|sign-?in)\b[^.\n]*\b(is|are) (still )?(open|missing|needed|pending|required)\b"
     r"|\byour (call|decision):|\b(decision|question)s? for you\b|\byour call\b|\bonly you can\b|\b(two|three|one|some|a few|\d+) (quick )?(things?|decisions?|questions?) (from|for) you\b"
     r"|\b(one|two|three|\d+) decisions? (is|are)? ?(waiting|open|needed)\b"
     r"|(?:^|[:,;] |\b(?:or|just|please|and) )(reply|answer|say|type) (with )?[\"\u201c']|\byou(?:'ll| will)? (need|have) to\b|\bplease (approve|answer|decide|confirm|choose|pick|sign|log|reply|tell)\b"
-    r"|\b(then )?tell me (it's done|when (you|it)|which one)", re.I)
-_NOT_NEEDED = re.compile(r"^no\b|\b(nothing|no one|nobody|no longer|not|never|none|without|don't|doesn't|didn't|isn't|aren't|won't|no need)\b", re.I)
+    r"|\b(then )?tell me (it's done|when (you|it)|which one)")
+_NOT_NEEDED = (r"^no\b|\b(nothing|no one|nobody|no longer|not|never|none|without|don't|doesn't|didn't|isn't|aren't|won't|no need)\b")
 
 
-_QUOTED_ASK = re.compile(r"[\"\u201c][^\"\u201d\n]*\?[\"\u201d]")      # a report that quotes a question asks nothing
+_QUOTED_ASK = r"[\"\u201c][^\"\u201d\n]*\?[\"\u201d]"      # a report that quotes a question asks nothing
 
 
 def needs_you(text):
@@ -94,16 +96,16 @@ def needs_you(text):
     statement that the work waits for them ("Waiting on you: approve GC-003"). "Nothing
     is waiting on you" is none, and so is a heading that asks itself ("Was it us?")."""
     t = _prose(text)
-    t = _QUOTED_ASK.sub(" ", re.sub(r"\*\*|__", "", t))
+    t = re.sub(_QUOTED_ASK, " ", re.sub(r"\*\*|__", "", t))
     found = None
-    for m in _SENTENCE.finditer(t):
+    for m in re.finditer(_SENTENCE, t):
         s = m.group(0).strip(" \t\n-*>#|")
         if not s:
             continue
         if s.endswith("?"):
-            if _TO_YOU.search(s) or _NEEDS.search(s):
+            if re.search(_TO_YOU, s, re.I) or re.search(_NEEDS, s, re.I):
                 found = s
-        elif _NEEDS.search(s) and not _NOT_NEEDED.search(s):
+        elif re.search(_NEEDS, s, re.I) and not re.search(_NOT_NEEDED, s, re.I):
             found = s
     return found[-200:] if found else None
 
@@ -150,27 +152,31 @@ def transcript_path(rec):
     p = os.path.join(projects, _enc(rec.get("cwd")), f"{sid}.jsonl")
     if os.path.isfile(p):
         return p
+    import glob
     hits = glob.glob(os.path.join(projects, "*", f"{sid}.jsonl"))   # the cwd moved since the start
     return max(hits, key=os.path.getmtime) if hits else None
 
 
-def _tail_entries(path):
-    size = os.path.getsize(path)
-    with open(path, "rb") as f:
-        f.seek(max(0, size - TAIL_BYTES))
-        raw = f.read()
-    lines = raw.splitlines()
-    if size > TAIL_BYTES:
-        lines = lines[1:]                # the first line is cut
-    out = []
-    for ln in lines:
-        try:
-            e = json.loads(ln)
-        except ValueError:
-            continue
-        if isinstance(e, dict):
-            out.append(e)
-    return out
+class _tail_entries:
+    """The entries at the end of a transcript, newest first (for `reversed`): the reader
+    stops at the last turn, so the 256 KB before it are not parsed."""
+    def __init__(self, path):
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            f.seek(max(0, size - TAIL_BYTES))
+            raw = f.read()
+        self.lines = raw.splitlines()
+        if size > TAIL_BYTES:
+            self.lines = self.lines[1:]          # the first line is cut
+
+    def __reversed__(self):
+        for ln in reversed(self.lines):
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(e, dict):
+                yield e
 
 
 def _text_of(entry):
@@ -188,8 +194,7 @@ def claude_turn(entries):
     that Claude Code itself ran (/model, /effort: <local-command-stdout> follows it) is no
     message to Claude: what was said before it counts."""
     local = False
-    for i in range(len(entries) - 1, -1, -1):
-        e = entries[i]
+    for e in reversed(entries):
         t = e.get("type")
         if t == "user" and not e.get("isMeta") and not e.get("isCompactSummary"):
             c = (e.get("message") or {}).get("content")
