@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 
 import reader  # noqa: E402
@@ -189,9 +191,9 @@ def test_parse_agy_all_line_types_and_stringified_args():
         {"name": "manage_task", "detail": "list"},
     ]
 
-    # Empty PLANNER_RESPONSE (DONE or CANCELED) is skipped
+    # Empty PLANNER_RESPONSE is skipped
     assert reader.parse_agy_line({
-        "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "CANCELED"
+        "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE"
     }) is None
 
     # PLANNER_RESPONSE status=ERROR with no content produces an error note + error=True
@@ -267,8 +269,46 @@ def test_parse_agy_all_line_types_and_stringified_args():
     }
 
     # 5. Ignored system lines
-    assert reader.parse_agy_line({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "sys"}) is None
-    assert reader.parse_agy_line({"source": "SYSTEM", "type": "CHECKPOINT", "content": "ckpt"}) is None
+
+
+@pytest.mark.parametrize("rec,label,text", [
+    # the shapes of agy 1.6.4 (host transcripts of 2026-12-18)
+    ({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=T sender=c1/task-100 "
+      "priority=MESSAGE_PRIORITY_HIGH content=Task id \"c1/task-100\" finished with result:\nCommand exited with code 0.\n\n"
+      "Command output:\n12 passed\n</SYSTEM_MESSAGE>"}, "Background task: command exited with code 0", "12 passed"),
+    ({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=T sender=c1/task-9 "
+      "priority=MESSAGE_PRIORITY_LOW content=Task id \"c1/task-9\" was canceled with result:\nTool execution was canceled\n"
+      "</SYSTEM_MESSAGE>"}, "Background task: canceled", "Tool execution"),
+    ({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=T sender=c2 "
+      "priority=MESSAGE_PRIORITY_HIGH content=The audit is through.\nTwo faults.\n</SYSTEM_MESSAGE>"},
+     "Message from another agent: The audit is through.", "Two faults."),
+    ({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=T sender=system "
+      "priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents have been stopped\n</SYSTEM_MESSAGE>"},
+     "System reminder", "[Notice]"),
+    ({"source": "SYSTEM", "type": "CHECKPOINT", "content": "# Resuming from a compaction"},
+     "Summary of the earlier conversation", "# Resuming"),
+    ({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "CANCELED", "content": "Half of it"},
+     "You interrupted the agent", "Half of it"),
+    ({"source": "MODEL", "type": "GENERIC", "status": "CANCELED", "content": "Step was canceled"},
+     "You interrupted the agent", ""),
+])
+def test_what_agy_puts_in_itself_is_a_note_as_for_claude(rec, label, text):
+    u = reader.parse_agy_line(rec)
+    assert (u["role"], u["label"]) == ("note", label) and text in u["text"]
+
+
+def test_an_agy_answer_comes_whole(tmp_path, monkeypatch):
+    # agy cuts each long text in transcript.jsonl to about 4 KB; transcript_full.jsonl beside it has all of it
+    import subprocess
+    import remote
+    d = tmp_path / ".gemini"
+    d.mkdir()
+    rec = {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "x" * 9000}
+    (d / "transcript_full.jsonl").write_text(json.dumps(rec) + "\n")
+    (d / "transcript.jsonl").write_text(json.dumps(dict(rec, content="x" * 4000, truncated_fields=["content"])) + "\n")
+    monkeypatch.setattr(remote, "run", lambda h, c, **k: subprocess.run(["sh", "-c", c], capture_output=True, text=True))
+    out = reader.parse_remote_tail({"name": "box"}, "u", str(d / "transcript.jsonl"))
+    assert len(out["units"][0]["text"]) == 9000
 
 
 def test_parse_tail_reads_agy_jsonl_seamlessly(tmp_path):
@@ -283,11 +323,11 @@ def test_parse_tail_reads_agy_jsonl_seamlessly(tmp_path):
         _w(f, {"source": "SYSTEM", "type": "ERROR_MESSAGE", "created_at": "T4", "content": "transient err"})
 
     out = reader.parse_tail(str(p))
-    assert [u["role"] for u in out["units"]] == ["user", "assistant", "result", "result"]
-    assert out["units"][0]["text"] == "hello agy"
-    assert out["units"][1]["tools"] == [{"name": "run_command", "detail": "uname -a"}]
-    assert out["units"][2]["bodies"] == [{"ok": True, "text": "Linux host"}]
-    assert out["units"][3]["bodies"] == [{"ok": False, "text": "transient err"}]
+    assert [u["role"] for u in out["units"]] == ["note", "user", "assistant", "result", "result"]
+    assert out["units"][1]["text"] == "hello agy"
+    assert out["units"][2]["tools"] == [{"name": "run_command", "detail": "uname -a"}]
+    assert out["units"][3]["bodies"] == [{"ok": True, "text": "Linux host"}]
+    assert out["units"][4]["bodies"] == [{"ok": False, "text": "transient err"}]
 
 
 def _local_remote_run_factory(fake_home, calls_log):
@@ -573,3 +613,29 @@ def test_the_wait_on_an_agy_host_ends_with_news_or_a_question(tmp_path):
     assert r["asks"] is True and r["rows"] == [] and r["offset"] == end
     assert ask(end, None, 1, pane=None)["asks"] is None      # its state is not known: only the file counts
     assert ask(end + 1, None, 20)["reset"] is True
+
+
+def test_what_the_person_wrote_page_by_page(tmp_path):
+    """The up arrow of the message box: the newest first, each page ends where the next begins."""
+    p = tmp_path / "t.jsonl"
+    rows = []
+    for i in range(100):
+        rows.append({"type": "user", "timestamp": f"t{i}", "message": {"role": "user", "content": f"message {i}"}})
+        rows.append({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": f"result {i}"}]}})
+        rows.append({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": f"answer {i}"}]}})
+    rows.append({"type": "user", "message": {"role": "user", "content": "<pasted_content id=\"a1\">\npasted by me\n</pasted_content id=\"a1\">"}})
+    rows.append({"type": "attachment", "attachment": {"type": "queued_command", "prompt": "while it worked", "commandMode": "prompt", "origin": {"kind": "human"}}})
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    got, before, pages = [], None, 0
+    while True:
+        d = reader.said(str(p), before)
+        got += [u["text"] for u in d["said"]]
+        before, pages = d["start"], pages + 1
+        if d["at_start"] or pages > 20:
+            break
+    assert got == ["while it worked", "pasted by me"] + [f"message {i}" for i in range(99, -1, -1)] and pages > 1
+
+
+def test_a_queue_that_was_taken_back_says_so():
+    u = _unit({"type": "queue-operation", "operation": "popAll", "content": "and the docs too"})
+    assert (u["role"], u["text"]) == ("unqueued", "and the docs too")

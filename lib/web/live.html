@@ -7,6 +7,7 @@
 <script defer src="/app/tiled.js"></script>
 <script defer src="/app/orch.js"></script>
 <script defer src="/app/live.js"></script>
+<script defer src="/app/keys.js"></script>
 
 <div class="notif-badge" id="notif-badge" onclick="openWaitingSession()" role="button" tabindex="0"></div>
 <button class="fab-btop" id="fab-btop" onclick="openSysmon()" title="System monitor — hypervisor" aria-label="Open System Monitor">
@@ -42,6 +43,7 @@
         <button type="button" class="term-seg-btn" data-term-mode="reader" onclick="setTerminalMode('reader')" title="The conversation: history, search, copy">Chat</button>
         <button type="button" class="term-seg-btn" data-term-mode="terminal" onclick="setTerminalMode('terminal')" title="The real screen of the session">Terminal</button>
       </div>
+      <button type="button" class="terminal-hdr-btn" id="hdr-keys" title="Commands, keys and shortcuts" aria-label="Commands, keys and shortcuts" style="display:none">&#9000;</button>
       <button type="button" class="terminal-hdr-btn term-split-btn" id="terminal-split-btn" onclick="toggleSplitView()" title="Toggle desktop split view beside Live Sessions" aria-label="Toggle split view">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1"/><line x1="10" y1="4" x2="10" y2="20"/></svg>
         <span class="split-lbl">Split</span>
@@ -63,22 +65,58 @@
     <span id="compose-note-text"></span>
     <button type="button" class="terminal-hdr-btn" id="compose-retry">Retry</button>
   </div>
+  <!-- Commands, keys and earlier messages (keys.js) -->
+  <div class="palette" id="palette"><div class="palette-box" role="dialog" aria-label="Commands, keys and messages">
+    <div class="palette-top">
+      <button type="button" data-tab="commands" aria-pressed="true">Commands</button>
+      <button type="button" data-tab="keys" aria-pressed="false">Keys</button>
+      <button type="button" data-tab="messages" aria-pressed="false">Messages</button>
+      <button type="button" class="palette-x" id="palette-close" aria-label="Close">&times;</button>
+    </div>
+    <input id="palette-find" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Find">
+    <div class="palette-any" id="palette-any" role="group" aria-label="Any key">
+      <button type="button" data-mod="C" aria-pressed="false">Ctrl</button>
+      <button type="button" data-mod="M" aria-pressed="false">Alt</button>
+      <button type="button" data-mod="S" aria-pressed="false">Shift</button>
+      <span>+</span>
+      <input id="palette-char" type="text" placeholder="key" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="A letter, digit or sign">
+      <select id="palette-named" aria-label="A named key">
+        <option value="">or…</option><option>Enter</option><option>Tab</option><option value="BSpace">Backspace</option><option value="DC">Delete</option>
+        <option>Up</option><option>Down</option><option>Left</option><option>Right</option><option>Home</option><option>End</option>
+        <option value="PPage">Page Up</option><option value="NPage">Page Down</option><option>Space</option><option>Escape</option>
+        <option>F1</option><option>F2</option><option>F3</option><option>F4</option><option>F5</option><option>F6</option>
+        <option>F7</option><option>F8</option><option>F9</option><option>F10</option><option>F11</option><option>F12</option>
+      </select>
+    </div>
+    <div class="palette-list" id="palette-list"></div>
+  </div></div>
+  <!-- Typing straight into the terminal of a touch device: the field itself is not seen -->
+  <div class="direct-bar" id="direct-bar">
+    <textarea id="direct-input" rows="1" aria-label="Type into the terminal" enterkeyhint="enter" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+    <span>Typing into the terminal. Enter: new line</span>
+    <button type="button" id="direct-done">Done</button>
+    <button type="button" class="compose-send" id="direct-send" title="The Enter key" aria-label="Enter">&crarr;</button>
+  </div>
   <div class="compose-bar" id="compose-bar">
+    <button type="button" class="compose-key desk" id="compose-slash" title="Commands (type /)" aria-label="Commands">/</button>
+    <button type="button" class="compose-key desk" id="compose-keys" title="Keys and shortcuts" aria-label="Keys and shortcuts">&#9000;</button>
     <textarea id="compose-input" rows="1" aria-label="Message" enterkeyhint="enter" autocomplete="on" autocapitalize="sentences" spellcheck="true"></textarea>
-    <button type="button" class="compose-key" id="key-up" title="Up arrow, hold to repeat" aria-label="Up arrow key">&uarr;</button>
-    <button type="button" class="compose-key" id="key-down" title="Down arrow, hold to repeat" aria-label="Down arrow key">&darr;</button>
+    <button type="button" class="compose-key" id="key-up" title="Take the message back, then earlier messages" aria-label="Up: take the message back, then earlier messages">&uarr;</button>
+    <button type="button" class="compose-key" id="key-down" title="Newer message" aria-label="Down: newer message">&darr;</button>
     <button type="button" class="compose-send" id="compose-send" title="Send" aria-label="Send message">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
     </button>
   </div>
   <div class="mobile-input" id="mobile-input">
     <button type="button" id="key-esc" title="Escape · hold: hide/show todos">esc</button>
-    <button type="button" onclick="sendNamed('C-c')" title="Ctrl+C">^C</button>
-    <button type="button" onclick="sendNamed('Enter')" title="The Enter key of the session">&crarr;</button>
-    <button type="button" onclick="viewScroll('up')" title="Page up">PgUp</button>
-    <button type="button" onclick="viewScroll('down')" title="Page down">PgDn</button>
+    <span class="quick-keys" id="quick-keys"></span>
+    <button type="button" id="key-slash" title="Commands" aria-label="Commands">/</button>
+    <button type="button" id="key-keys" title="All keys and shortcuts">keys</button>
     <button type="button" id="key-more" aria-expanded="false" title="More keys">more</button>
     <div class="key-extra">
+      <button type="button" onclick="sendNamed('Enter')" title="The Enter key of the session">&crarr;</button>
+      <button type="button" onclick="viewScroll('up')" title="Page up">PgUp</button>
+      <button type="button" onclick="viewScroll('down')" title="Page down">PgDn</button>
       <button type="button" onclick="sendNamed('Tab')" title="Tab">tab</button>
       <button type="button" onclick="sendNamed('Left')" title="Left">&larr;</button>
       <button type="button" onclick="sendNamed('Right')" title="Right">&rarr;</button>

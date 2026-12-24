@@ -26,6 +26,7 @@ FAKES = os.path.join(REPO, "tests", "fakes")
 CLANKER = os.path.join(REPO, "bin", "clanker")
 sys.path.insert(0, os.path.join(REPO, "lib"))
 import accounts  # noqa: E402
+import promptbox  # noqa: E402
 import session_switch  # noqa: E402
 
 
@@ -613,10 +614,10 @@ def test_prompt_box_suggestion_is_not_a_draft():
     """2026-10-29 walk: the switch reported Claude's dim suggestion (`Try "how do I log
     an error?"`) as text it cleared. Dim text is a suggestion; typed text is not dim."""
     E = "\x1b"
-    assert session_switch.undimmed(f"{E}[39m❯ {E}[2mdelete the clones and snapshots{E}[0m").strip() == "❯"
-    assert session_switch.undimmed(f"{E}[39m❯ fix the bug{E}[0m") == "❯ fix the bug"
-    assert session_switch.undimmed(f"❯ {E}[38;5;2mgreen typed{E}[0m") == "❯ green typed"   # 38;5;2 is a colour
-    assert session_switch.undimmed(f"❯ a{E}[2mb{E}[22mc") == "❯ ac"
+    assert promptbox.undimmed(f"{E}[39m❯ {E}[2mdelete the clones and snapshots{E}[0m").strip() == "❯"
+    assert promptbox.undimmed(f"{E}[39m❯ fix the bug{E}[0m") == "❯ fix the bug"
+    assert promptbox.undimmed(f"❯ {E}[38;5;2mgreen typed{E}[0m") == "❯ green typed"   # 38;5;2 is a colour
+    assert promptbox.undimmed(f"❯ a{E}[2mb{E}[22mc") == "❯ ac"
 
 
 def test_refresher_records_an_account_without_a_fable_limit(tmp_path, monkeypatch):

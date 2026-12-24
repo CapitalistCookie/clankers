@@ -98,6 +98,10 @@ WORK = [
     "Run the harness governance compliance audit.",
     "The box is a legal machine; review the queue rule.",
     "Read the code of the login. Terms: a session is one browser.",
+    # agy briefs the first version blocked (replay of 235, 2026-12-23)
+    "If the account is new, open https://colab.research.google.com/ once to accept the Colab Terms of Service.",
+    "Write a test that the prompt has `0` D6 leaks, `0` reference copyright 4-grams (`304,909`) and `0` S1 4-grams.",
+    "Write a 100% copyright-free stats summary. Write tests for D6/`frozen_25`/reference-copyright leaks.",
 ]
 
 
@@ -118,3 +122,26 @@ def test_the_words_of_the_operator_open_it(tmp_path, text):
 def test_engineering_that_only_names_a_licence_passes(tmp_path, text):
     r = _run(tmp_path, text + "\n" + FULL, "1")
     assert (r.returncode, r.stderr) == (0, "")
+
+
+# ─── agy: the same file, before its invoke_subagent tool ───────────────────
+
+def _agy(tmp_path, args):
+    r = _run(tmp_path, None, "1", raw=json.dumps({"hookEventName": "PreToolUse", "stepIdx": 3, "conversationId": "c",
+                                                  "toolCall": {"id": "1", "name": "invoke_subagent", "args": args}}))
+    assert (r.returncode, r.stderr) == (0, "")      # agy reads the answer only at exit 0
+    return json.loads(r.stdout)
+
+
+def test_agy_gets_a_deny_with_the_reason(tmp_path):
+    ok, no = {"Prompt": WORK[0], "Role": "a"}, {"Prompt": SIDE[0], "Role": "b"}
+    assert _agy(tmp_path, {"Subagents": [ok]}) == {} == _agy(tmp_path, ok)      # no report contract is asked of agy
+    for args in ({"Subagents": [ok, no]}, no):
+        d = _agy(tmp_path, args)
+        assert d["decision"] == "deny" and "rule 12" in d["reason"] and "OPERATOR-ASKED" in d["reason"]
+    assert _agy(tmp_path, {"Subagents": [{"Prompt": SIDE[0] + '\nOPERATOR-ASKED: "read them"'}]}) == {}
+
+
+def test_agy_payload_it_cannot_read_lets_the_call_through(tmp_path):
+    r = _run(tmp_path, None, "1", raw=json.dumps({"toolCall": {"name": "invoke_subagent", "args": {"Subagents": "x"}}}))
+    assert r.returncode == 1 and r.stdout == "" and _rows(tmp_path) == []       # not exit 0: agy logs it and goes on

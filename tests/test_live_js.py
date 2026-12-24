@@ -29,6 +29,7 @@ _WEB = os.path.join(os.path.dirname(__file__), "..", "lib", "web")
 _LIVE = os.path.abspath(os.path.join(_WEB, "live.js"))
 _UTILS = os.path.abspath(os.path.join(_WEB, "utils.js"))
 _WATCH = os.path.abspath(os.path.join(_WEB, "livewatch.js"))
+_KEYS = os.path.abspath(os.path.join(_WEB, "keys.js"))
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None,
                                 reason="node not installed")
@@ -154,6 +155,7 @@ vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(%(utils)s, 'utf8'), sandbox, { filename: 'utils.js' });
 vm.runInContext(fs.readFileSync(%(watch)s, 'utf8'), sandbox, { filename: 'livewatch.js' });
 vm.runInContext(fs.readFileSync(%(live)s, 'utf8'), sandbox, { filename: 'live.js' });
+vm.runInContext(fs.readFileSync(%(keys)s, 'utf8'), sandbox, { filename: 'keys.js' });
 
 // Reach live.js's top-level `let` bindings, which a vm script keeps lexically
 // scoped. Written here (not in live.js) so production ships no test hooks.
@@ -184,7 +186,7 @@ function connect(name) {
 const box = () => el('compose-input');
 const type = (v) => { box().value = v; box().dispatch('input'); };
 const note = () => (el('compose-note').classList.contains('show') ? el('compose-note-text').textContent : '');
-const enter = (more) => { let stopped = false; box().dispatch('keydown', Object.assign({ key: 'Enter', preventDefault() { stopped = true; } }, more)); return stopped; };
+const enter = (more) => { let stopped = false; box().dispatch('keydown', Object.assign({ key: 'Enter', preventDefault() { stopped = true; }, stopPropagation() {} }, more)); return stopped; };
 const later = (ms, fn) => { const now = Date.now; Date.now = () => now() + ms; try { fn(); } finally { Date.now = now; } };
 """
 
@@ -195,9 +197,9 @@ process.exit(failed.length ? 1 : 0);
 """
 
 
-def _run_js(body):
-    src = (_HARNESS % {"utils": json.dumps(_UTILS), "watch": json.dumps(_WATCH), "live": json.dumps(_LIVE)})
-    src += body + _REPORT
+def _run_js(body, report=_REPORT):
+    src = (_HARNESS % {"utils": json.dumps(_UTILS), "watch": json.dumps(_WATCH), "live": json.dumps(_LIVE), "keys": json.dumps(_KEYS)})
+    src += body + report
     with tempfile.NamedTemporaryFile("w", suffix="-livejs-test.js",
                                      delete=False) as f:
         f.write(src)
@@ -371,8 +373,10 @@ def test_why_the_socket_closed_decides_what_the_page_does():
 
 
 def test_the_arrows_repeat_while_held_and_never_run_ahead():
+    """While the session asks something, the arrows are its own keys."""
     _run_js("""
-    const ws = connect();
+    T.status(%s);
+    const ws = connect('q');
     const timers = []; const realSet = sandbox.setTimeout, realClear = sandbox.clearTimeout;
     sandbox.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
     sandbox.clearTimeout = (id) => { if (id) timers[id - 1].fn = null; };
@@ -390,7 +394,7 @@ def test_the_arrows_repeat_while_held_and_never_run_ahead():
     el('key-down').dispatch('pointerdown', { button: 2 });
     check('not with the right button', sent.length === 4);
     sandbox.setTimeout = realSet; sandbox.clearTimeout = realClear;
-    """)
+    """ % _ASKS)
 
 
 _ASKS = "[{ session: 'q', agent: 'agy', command: 'agy', state: 'waiting', substate: 'decision', target: 'q' }]"
@@ -430,6 +434,175 @@ def test_a_message_never_answers_a_question_of_agy_by_accident():
     sandbox.readerAsks = () => true; type('hm'); el('compose-send').click();
     check('Chat knows of a question that the status does not show', sent.length === 0 && button() === 'Type anyway');
     """ % _ASKS)
+
+
+_KEYS_HELP = """
+    const ses = (more) => [Object.assign({ session: 's', command: 'claude', state: 'done', substate: '', target: 's' }, more)];
+    const caret = (at) => { box().selectionStart = box().selectionEnd = at === undefined ? box().value.length : at; };
+    box().setSelectionRange = (a, b) => { box().selectionStart = a; box().selectionEnd = b; };
+    const put = (v) => { box().value = v; caret(); box().dispatch('input'); };
+    const key = (k, more) => { let stopped = false;
+      box().dispatch('keydown', Object.assign({ key: k, preventDefault() { stopped = true; }, stopPropagation() {} }, more)); return stopped; };
+    const tick = () => new Promise(r => setTimeout(r, 0));
+    const answer = (more) => { const f = sent[sent.length - 1]; FakeSocket.last.deliver(Object.assign({ type: 'ack', seq: f.seq, ok: true }, more)); };
+    const answers = {};
+    sandbox.fetch = (url) => { const u = Object.keys(answers).find(k => url.includes(k));
+      return u ? Promise.resolve({ ok: true, json: () => Promise.resolve(answers[u]) }) : new Promise(() => {}); };
+    const main = (fn) => fn().then(report, (e) => { console.error(e); process.exit(2); });
+    const report = () => { const bad = results.filter(r => !r.ok);
+      console.log(JSON.stringify({ total: results.length, failed: bad.map(f => f.name) })); process.exit(bad.length ? 1 : 0); };
+"""
+
+
+def _run_keys(body):
+    """For keys.js: the body may wait for answers of the server."""
+    return _run_js(_KEYS_HELP + "main(async () => {" + body + "}); process.exitCode = 3;", report="")
+
+
+def test_up_takes_the_message_back_and_then_walks_through_the_earlier_ones():
+    _run_keys("""
+    answers['said=1'] = { src: 'x', start: 5, at_start: true, said: [{ at: 9, text: 'newest' }, { at: 7, text: 'older' }] };
+    touch = false; T.status(ses()); connect('s'); put('');
+    el('key-up').dispatch('click', { detail: 0 });
+    check('it asks the terminal first', sent.length === 1 && sent[0].type === 'take' && sent[0].have === 0 && !!sent[0].who);
+    el('key-up').dispatch('click', { detail: 0 });
+    check('once', sent.length === 1);
+    answer({ took: { from: 'queue', text: 'one\\ntwo', n: 1 } }); await tick();
+    check('the waiting messages are in the box', box().value === 'one\\ntwo' && /^Taken back/.test(note()));
+    T.leave(); connect('s'); put('mine'); caret(0); key('ArrowUp');
+    check('it says what it has', sent[0].type === 'take' && sent[0].have === 1);
+    answer({ took: { from: 'none' } }); await tick(); await tick();
+    check('nothing there: the newest message', box().value === 'newest' && /^Message 2 of 2/.test(note()));
+    key('ArrowUp'); check('older', box().value === 'older');
+    key('ArrowUp'); check('and there it ends', box().value === 'older');
+    key('ArrowDown'); key('ArrowDown'); check('Down leads back to the draft', box().value === 'mine');
+    check('no key went to the terminal', sent.length === 1);
+    put('a line\\nand one'); caret(9); check('inside a text the arrow moves the caret', key('ArrowUp') === false && sent.length === 1);
+    """)
+
+
+def test_a_text_that_was_taken_is_never_lost():
+    _run_keys("""
+    T.status(ses()); connect('s'); put('');
+    sandbox.boxUp();
+    later(T.ACK_TIMEOUT_MS + 100, T._ackSweep);
+    check('no answer: it says so', /^No answer from the terminal/.test(note()) && box().value === '');
+    answer({ took: { from: 'draft', text: 'late', n: 1 } }); await tick();
+    check('a late answer still counts', box().value === 'late');
+    put(''); reset(); later(6000, () => sandbox.boxUp());
+    check('the next one knows of it', sent[0].have === 1);
+    answer({ took: { from: 'kept', why: 'Too long: edit it in Terminal' } });
+    check('kept: why', /^Too long/.test(note()) && box().value === '');
+    later(12000, () => sandbox.boxUp()); reset();
+    T.status(ses({ agent: 'shell', command: 'shell' })); later(18000, () => sandbox.boxUp());
+    check('a shell has its own history', sent.length === 1 && sent[0].data === 'Up');
+    """)
+
+
+_ACTIONS = """
+    const cmd = (name, more) => Object.assign({ name, what: name + ' it', hint: '', source: '', aliases: [], screen: false, ask: false, choices: null }, more);
+    answers['/api/actions/'] = { agent: 'cc', keys: [], commands: [cmd('compact', { ask: true }), cmd('context', { screen: true }), cmd('btw', { hint: '<question>' }),
+      cmd('model', { screen: true, choices: [{ value: 'opus', what: 'Big' }, { value: 'haiku', what: 'Fast' }] }), cmd('ship-it', { source: 'project' }), cmd('clear', { ask: true, aliases: ['reset'] })] };
+    const rows = () => el('palette-list').children.slice(el('palette-list').children.length - 0);
+    const shown = () => el('palette').classList.contains('open');
+    const names = () => { const l = drawn(); return l.map(n => (n.children[0] || {}).textContent); };
+    Object.defineProperty(el('palette-list'), 'textContent', { set() { el('palette-list').children = []; }, get() { return ''; } });
+    const drawn = () => el('palette-list').children.filter(n => n.className && n.className.startsWith('pal-row'));
+"""
+
+
+def test_a_slash_opens_the_commands_and_enter_runs_what_is_safe():
+    _run_keys(_ACTIONS + """
+    let screens = 0; sandbox.readerShowScreen = () => { screens++; };
+    touch = false; T.status(ses()); T.open('s', 'reader'); FakeSocket.last.onopen(); reset();
+    put('/'); await tick(); await tick();
+    check('open, with all of them', shown() && drawn().length === 6);
+    put('/co'); check('the start of the name first', names().slice(0, 2).sort().join() === '/compact,/context');
+    put('/it'); check('the start of a word in it', names()[0] === '/ship-it');
+    put('/res'); check('another name of it', names()[0] === '/clear');
+    put('/conte'); key('Enter');
+    check('Enter runs it', sent.length === 1 && sent[0].type === 'message' && sent[0].data === '/context' && box().value === '' && !shown());
+    check('its page is on the screen of the session', screens === 1);
+    reset(); put('/btw what'); key('Enter'); reset();
+    put('/compa'); key('Enter');
+    check('a command that cannot be undone waits for Send', sent.length === 0 && box().value === '/compact');
+    key('Enter'); check('and then runs', sent.length === 1 && sent[0].data === '/compact');
+    reset(); put('/mod'); key('Enter'); check('Enter on a choice list: the choices', box().value === '/model ' && !sent.length); key('Enter');
+    check('and once more: its menu, nothing is set', sent.length === 1 && sent[0].data === '/model' && screens === 2); reset();
+    put('/mod'); key('Tab'); check('Tab completes', box().value === '/model ' && names().join() === 'Open its menu,opus,haiku', names());
+    put('/model ha'); check('its choices are filtered', names().join() === 'haiku'); key('Enter');
+    check('and run', sent.length === 1 && sent[0].data === '/model haiku');
+    reset(); put('/btw'); key('Enter'); check('it needs a text', sent.length === 0 && box().value === '/btw ');
+    put('/btw why'); key('Enter'); check('with the text it goes', sent.length === 1 && sent[0].data === '/btw why');
+    put('/'); check('used lately stands first', names().slice(0, 2).join() === '/btw why,/model haiku');
+    put('/srv/data/x is a path'); check('a path is no command', !shown());
+    put('/nosuch'); reset(); key('Enter'); check('a command that nobody knows still goes', sent.length === 1 && sent[0].data === '/nosuch');
+    put('half a message'); sandbox.togglePalette('commands');
+    check('the button makes room', box().value === '/' && shown()); sandbox.closePalette();
+    check('and gives the message back', box().value === 'half a message' && !shown());
+    T.leave(); T.status([Object.assign({}, ses()[0], { session: 'n' })]); T.open('n', 'reader'); FakeSocket.last.onopen(); screens = 0; reset();
+    put('/context'); key('Enter'); check('sent before the list came', sent.length === 1 && screens === 0);
+    await tick(); await tick(); check('its page opens when the list says so', screens === 1 && sent.length === 1);
+    T.leave(); T.open('s', 'reader'); FakeSocket.last.onopen();
+    T.status(ses({ agent: 'agy', state: 'waiting', substate: 'decision' })); reset(); put('/context'); key('Enter');
+    check('held back while agy asks, and it stays', sent.length === 0 && box().value === '/context');
+    """)
+
+
+def test_the_keys_of_the_agent_work_in_the_message_box():
+    _run_keys("""
+    touch = false; T.status(ses({ state: 'working' })); T.open('s', 'reader'); FakeSocket.last.onopen(); reset();
+    const got = () => { const f = sent.map(x => (x.type === 'key' ? [].concat(x.data).join(' ') : x.type + (x.now ? ' now' : ''))).join(); reset(); return f; };
+    const ctrl = (k, more) => key(k, Object.assign({ ctrlKey: true }, more));
+    put('text'); check('Ctrl+B', ctrl('b') && got() === 'C-b');
+    check('Shift+Tab', key('Tab', { shiftKey: true }) && got() === 'BTab');
+    check("a Mac's Alt+P", key('π', { altKey: true, code: 'KeyP' }) && got() === 'M-p');
+    check('Ctrl+X waits', ctrl('x') && got() === ''); check('Ctrl+X Ctrl+S sends now', ctrl('s') && got() === 'message now' && box().value === '');
+    ctrl('x'); ctrl('s'); check('with an empty box: the queue', got() === 'C-x C-s');
+    ctrl('x'); ctrl('k'); check('any other chord goes in one piece', got() === 'C-x C-k');
+    put('now'); ctrl('Enter'); check('Ctrl+Enter', got() === 'message now');
+    put('aside'); ctrl('s'); check('Ctrl+S puts it aside', box().value === '' && got() === ''); ctrl('s'); check('and back', box().value === 'aside');
+    box().selectionStart = 0; check('the browser cuts a selection', ctrl('x') === false && ctrl('c') === false && got() === '');
+    caret(); ctrl('c'); check('Ctrl+C empties the box', box().value === '' && got() === ''); ctrl('c'); check('then it goes to the agent', got() === 'C-c');
+    check('the browser keeps the others', ctrl('v') === false && ctrl('a') === false && ctrl('z') === false && key('a') === false);
+    check('a letter of an IME is not looked at', key('Escape', { isComposing: true }) === false && got() === '');
+    check('Esc interrupts', key('Escape') && got() === 'Escape');
+    await new Promise(r => setTimeout(r, 560));
+    check('and looks for the message', sent.length === 1 && sent[0].type === 'take' && sent[0].draft === true);
+    answer({ took: { from: 'draft', text: 'not yet answered', n: 1 } }); check('it is back', box().value === 'not yet answered'); reset();
+    T.status(ses({ agent: 'agy', state: 'working' })); put('');
+    ctrl('x'); check('agy: Ctrl+X is no chord', got() === ''); ctrl('b'); check('agy has no Ctrl+B', got() === '');
+    key('m', { altKey: true }); check('Alt+M', got() === 'M-m'); ctrl('k'); check('Ctrl+K approves', got() === 'C-k');
+    T.status(ses({ agent: 'shell', command: 'shell' })); check('a shell: the box is only a box', ctrl('b') === false && got() === '');
+    T.status(ses());
+    check('Terminal of the desktop: past the prefix of tmux', sandbox.ptyKey({ key: 'b', ctrlKey: true }) && got() === 'C-b');
+    check('Shift+Enter is a new line', sandbox.ptyKey({ key: 'Enter', shiftKey: true }) && got() === 'C-j');
+    check('the rest is for xterm', !sandbox.ptyKey({ key: 'c', ctrlKey: true }) && !sandbox.ptyKey({ key: 'a' }) && got() === '');
+    """)
+
+
+def test_typing_straight_into_the_terminal():
+    _run_keys("""
+    T.status(ses()); connect('s');
+    const f = el('direct-input');
+    sandbox.setDirect(true);
+    check('it asks for the cursor', sent.length === 1 && sent[0].type === 'cursor' && sent[0].on === true); reset();
+    const now = (v, composing) => { f.value = v; f.dispatch('input', { isComposing: !!composing });
+      const s = sent.map(x => (x.type === 'keys' ? "'" + x.data + "'" : [].concat(x.data).join(' '))).join(); reset(); return s; };
+    const b = f.value;
+    check('a letter', now(b + 'h') === "'h'"); check('a swiped word', now(b + 'hello wrld') === "'ello wrld'");
+    check('autocorrect', now(b + 'hello world') === "BSpace BSpace BSpace,'orld'");
+    f.dispatch('compositionstart');
+    check('a Korean letter that grows', now(b + 'hello worldㅎ', 1) + now(b + 'hello world하', 1) + now(b + 'hello world한', 1) === "'ㅎ'BSpace,'하'BSpace,'한'");
+    f.dispatch('compositionend');
+    check('an emoji is one', now(b + 'hello world👍🏽') === "BSpace,'👍🏽'" && now(b + 'hello world') === 'BSpace');
+    check('Enter is a new line', now(b + 'hello world\\n') === 'C-j'); check('and the field starts again', f.value === b);
+    check('Backspace in an empty field', now(b.slice(1)) === 'BSpace');
+    f.dispatch('keydown', { key: 'ArrowLeft', preventDefault() {}, stopPropagation() {} }); check('arrows', sent[0].data === 'Left'); reset();
+    el('direct-send').click(); check('the button is Enter', sent[0].data === 'Enter'); reset();
+    T.status(ses({ agent: 'shell', command: 'shell' })); check('a shell: Enter runs it', now(f.value + '\\n') === 'Enter');
+    sandbox.setDirect(false); check('off', sent[0].type === 'cursor' && sent[0].on === false && !sandbox.directOn());
+    """)
 
 
 def test_teardown_leaves_nothing_outstanding():

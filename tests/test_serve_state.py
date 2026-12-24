@@ -262,34 +262,6 @@ def test_rest_state_trusts_the_registry_about_dialogs_and_reads_the_last_turn(tm
     assert rest_state("Usage limit reached · resets 3pm", gone)[:2] == ("waiting", "limit")
 
 
-def test_gate_send_delivers_retries_and_never_sends_a_muted_ping(monkeypatch):
-    # owner 2026-11-30: "do the pings but make them bullet proof"
-    import asyncio
-    import serve
-    from pings import PingGate
-    monkeypatch.setenv("CLANKER_NTFY_MUTE", "your turn|fanned out")
-    posted, answer = [], {"ok": False}
-
-    async def fake_post(http, title, priority, tags, body, now, muted_until):
-        posted.append(title)
-        return answer["ok"], muted_until
-
-    monkeypatch.setattr(serve, "_post_ntfy", fake_post)
-    gate, last = PingGate(retry_after_s=30), {}
-    ask = ("comms: asks you", "default", "question", "Want me to update that line?")
-    run = lambda members, now, ping=None: asyncio.run(serve._gate_send(gate, None, members, now, 0.0, last, ping))
-    run({"comms": ("comms finished — your turn", "high", "robot", "x")}, 0)
-    assert posted == []                                          # muted: never sent, never retried
-    run({"comms": ask}, 0)                                       # the network fails …
-    assert posted == ["comms: asks you"] and last == {}
-    answer["ok"] = True
-    for ping, members in gate.due(30):                           # … and the retry delivers it
-        run(members, 30, ping)
-    assert posted == ["comms: asks you"] * 2 and last == {"comms": 30}
-    run({"comms": ask}, 40)
-    assert len(posted) == 2                                      # the same question: once
-
-
 def test_the_gpu_card_has_figures_or_says_why(monkeypatch):
     # 2026-12-01, owner: "why isn't gpu usage showing on the clanker webui?" — a monitor
     # opened while the warmer slept (120 s) had no GPU card for up to two minutes, and a

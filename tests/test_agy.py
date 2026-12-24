@@ -119,6 +119,37 @@ def test_sync_host_installs_the_statusline_and_keeps_other_settings(host):
     assert p.returncode == 0 and "in sync" in p.stdout
 
 
+def test_sync_host_installs_the_brief_gate_and_keeps_other_hooks(host):
+    d = os.path.join(host.home, ".gemini", "config")
+    os.makedirs(d)
+    mine = {"lint": {"PostToolUse": [{"matcher": "edit_file", "hooks": [{"command": "./lint.sh"}]}]}}
+    with open(os.path.join(d, "hooks.json"), "w") as f:
+        json.dump(mine, f)
+    p = host.clanker("sync", "--host", "gemini", "--apply")
+    assert p.returncode == 0 and "installed the brief gate" in p.stdout, p.stdout + p.stderr
+    hooks = json.load(open(os.path.join(d, "hooks.json")))
+    assert hooks["lint"] == mine["lint"] and hooks["clanker-brief-gate"]["PreToolUse"][0]["matcher"] == "invoke_subagent"
+    # as agy runs it: the command through sh, the payload on stdin
+    cmd = hooks["clanker-brief-gate"]["PreToolUse"][0]["hooks"][0]["command"]
+    for prompt, want in (("Read the terms of use of the site.", "deny"), ("Fix the parser.", None)):
+        r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env={**os.environ, "HOME": host.home}, timeout=30,
+                           input=json.dumps({"toolCall": {"name": "invoke_subagent", "args": {"Subagents": [{"Prompt": prompt}]}}}))
+        assert r.returncode == 0 and json.loads(r.stdout).get("decision") == want, r.stderr
+    settings = os.path.join(host.home, ".gemini", "antigravity-cli", "settings.json")
+    before = os.stat(settings).st_mtime_ns
+    with open(os.path.join(d, "clanker-brief-gate.py"), "a") as f:
+        f.write("# edited\n")
+    p = host.clanker("sync", "--host", "gemini")
+    assert p.returncode == 1 and "brief gate script differs" in p.stderr
+    assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
+    assert os.stat(settings).st_mtime_ns == before          # only what differs is written
+    with open(os.path.join(d, "hooks.json"), "w") as f:
+        f.write("{broken")
+    p = host.clanker("sync", "--host", "gemini", "--apply")
+    assert p.returncode == 1 and "hooks.json not written" in p.stderr
+    assert open(os.path.join(d, "hooks.json")).read() == "{broken"          # a file it cannot read is left alone
+
+
 def test_new_ls_close_round_trip(host):
     assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
     p = host.clanker("new", "agy", "model4301", "-d")       # the convention: the agent word, no slot
@@ -393,7 +424,7 @@ def test_parse_uses_a_printable_separator_and_reads_state_lines():
     st = json.dumps({"at": 1005, "pane": "%3", "slot": "g1", "state": {"agent_state": "idle"}})
     panes, states = agy._parse(f"{line}\nnot a pane\n{agy._MARK}\n1005\t{st}\n1006\tnot json\n")
     assert panes == [{"session": "x", "pane_id": "%3", "pane_pid": 123, "command": "agy",
-                      "attached": True, "path": "/p", "created": 1000, "tag": "g1", "start": "", "project": ""}]
+                      "attached": True, "path": "/p", "created": 1000, "tag": "g1", "start": "", "project": "", "activity": 0}]
     assert len(states) == 1 and states[0]["_mtime"] == 1005
     # the projects section: the directories of the host's projects_root
     out = f"{line}{agy.SEP}/h/projects/a\n{agy._MARK}\n1005\t{st}\n{agy._PMARK}\n/h/projects/a\n/h/projects/music-bot\n"

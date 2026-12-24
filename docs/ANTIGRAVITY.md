@@ -25,6 +25,8 @@ were not reliable either: it placed CT checks at "08:0x UTC" in a file written a
 | Quota | `/usage` (`/quota`) is an interactive panel. The only machine-readable quota is the `statusLine`/`title` stdin JSON: `quota` = bucket id → `remaining_fraction` (or `remaining_amount`), `reset_time`, `reset_in_seconds`, `disabled`. A model group has a weekly and a five-hour limit. **Before sign-in the payload has no `quota`, `email`, `plan_tier` or `model`** (CT 132) | cli/commands/usage, cli/statusline |
 | statusLine | `{"statusLine": {"type": "command", "command": …}}`; run with `sh -c` on every agent-state change, at most every 300 ms, stopped after 5 s, disabled after 30 failures in a row; stdout is the line. Payload: `agent_state` ∈ idle · working · tool_use · reviewing · authenticating · initializing · error; `tool_confirmation_pending`, `pending_input_count` (queued inputs, not "needs you"), `conversation_id`, `cwd`, `model{id,display_name,effort}`, `context_window{…}`, `terminal_width`, `cost`, `email`, `plan_tier` | cli/statusline |
 | Hooks | SessionStart, PreToolUse, PostToolUse, PreInvocation, PostInvocation, Stop; no permission-request or idle event | hooks |
+| Prompt box (1.6.4, 2026-12-24) | Ctrl-C does not clear a draft. Ctrl-U does, line by line. `/exit` typed behind a draft goes to the model with it. An empty box can show a grey hint ("Auto mode: …"): that is no draft | live, private session |
+| Compaction (1.6.4) | The payload says `working`; only the screen says "Compacting conversation…". The transcript gets a CHECKPOINT when it has ended | live, private session |
 | Exit | `/exit` (`/quit`); Ctrl-D on an empty prompt; Ctrl-C twice when nothing runs. **On the sign-in menu `/exit`+Enter picks a menu item; Ctrl-C twice exits** (walk) | cli/reference, CT 132 |
 | Policy | FAQ: wrapping `agy` in third-party apps "or automating account rotation" "is not supported under consumer plans"; third-party access "can result in suspension or termination of your account" | faq |
 
@@ -90,7 +92,8 @@ sessions are not listed.
 | `clanker open model4301-2 [--resume [id]]` | `ssh -t user@192.168.1.132 'tmux -u attach-session -t =model4301-2'` replaces the process (from inside tmux: nested, detach with prefix twice + d). When agy has exited and the session is its kept shell, agy starts again in it first (the line is typed into the shell only), as `open` starts Claude in a kept shell; `--resume` while agy runs is refused |
 | `clanker close model4301-2 [-y] [--force]` | same rules as a Claude session (working → refused without --force; -y without a terminal); at rest: C-c, `/exit`, Enter; signing in / anything else: Ctrl-C twice; fallback Ctrl-C twice; then kill-session; names the conversation to resume |
 | `clanker ls [agy\|cc] [--json]` | AGENT column (`cc` / `agy`; the host after the project: `model4301  (on gemini)`); ACCT `-` for agy; `ls agy` / `ls cc` filter by agent; one `agy` row per host in the account table with 5H/7D used (1 − remaining, tightest bucket of each kind), resets, email, "not signed in"; an unreachable host is a line, not a hang |
-| `clanker sync --host gemini [--apply]` | checks/installs `~/.gemini/antigravity-cli/clanker-statusline.py` (= `scripts/agy-statusline.py`) and the statusLine key (other keys kept, 0600, old file kept as `settings.json.bak-clanker-<UTC>`) |
+| `clanker resurrect` | also for the agy hosts: each session of the boot map (`$CLANKER_DATA/agy-boot.json`, on this box; `new`, `open`, rename and the dashboard write it, `close` removes) that its host has lost comes back as a shell in its directory. `clanker open <name>` starts agy in it |
+| `clanker sync --host gemini [--apply]` | checks/installs `~/.gemini/antigravity-cli/clanker-statusline.py` (= `scripts/agy-statusline.py`) and the statusLine key (other keys kept, 0600, old file kept as `settings.json.bak-clanker-<UTC>`). Also the brief gate: `~/.gemini/config/clanker-brief-gate.py` (= `hooks/harness/subagent-delivery-gate.py`) and the key `clanker-brief-gate` in `~/.gemini/config/hooks.json`, agy's global hooks. It runs before `invoke_subagent` and denies a brief that orders licence or legal research (rule 34). `--apply` writes only what differs |
 
 **Launch** (owner, 2026-11-20: "cc conventions such as --resume … launch with --dangerously-skip-permissions and
 always proceed"): every session runs `agy --dangerously-skip-permissions --settings
@@ -163,7 +166,7 @@ inside the live tmux killed the box's server ($TMUX wins). Sessions restored; `h
   keyring/D-Bus session on the CT (gemct) and `clanker sync --host gemini --apply` installs the status line for it.
 - Transcripts (`~/.gemini/antigravity/brain/…/transcript.jsonl`): read once a conversation exists and its line shape
   is seen.
-- The notifier (ntfy) does not ping on agy sessions yet; the mobile reader/view does not cover them.
+- (Closed.) Pings: `docs/NOTIFY.md`. Chat: `docs/MOBILE-READER.md`. All features, cc against agy: `docs/PARITY.md`.
 - Tailnet (rule 28): CT 132 is its own tailnet node `gemini` with its dev serve on `https://gemini.tail596b0c.ts.net/`
   (in-CT `tailscale serve`); jmjboxindex already lists it (discovery, card `gemini-web`, kind device). tsname is not
   needed for a remote CT; card text/owner can be set in infra `tools/jmjboxindex/extra.json` `overrides`. agy

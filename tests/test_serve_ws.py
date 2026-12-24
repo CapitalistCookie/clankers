@@ -78,6 +78,8 @@ def _run(coro_factory, monkeypatch, hb=0.2, recheck=2):
     monkeypatch.setattr(serve, "VIEW_HEARTBEAT_SECS", hb)
     monkeypatch.setattr(serve, "VIEW_EMPTY_RECHECK", recheck)
     monkeypatch.setattr(serve, "_read_panes", lambda: serve.list_panes())    # never the live tmux
+    # An unreachable agy host in the answer of a test before this one makes "is it gone?" unsure for 4 s.
+    serve._agy_cache.update(rows=[], usage=[], down=[], at=0.0)
 
     async def main():
         app = web.Application()
@@ -460,8 +462,11 @@ def test_untracked_input_still_delivered_without_an_ack(monkeypatch):
         pong, frames = await _collect(ws, lambda f: f.get("type") == "pong")
         assert pong and "seq" not in pong, pong
         assert not [f for f in frames if f.get("type") == "ack"], frames
-        sends = _sends(calls)
-        assert sends and sends[-1][-1] == "legacy", sends
+        for _ in range(100):                       # the pong does not wait for the delivery
+            if _sends(calls):
+                break
+            await asyncio.sleep(0.05)
+        assert _sends(calls)[-1][-1] == "legacy", calls
         return True
 
     assert _run(scenario, monkeypatch, hb=30) is True
@@ -1249,3 +1254,110 @@ def test_view_fanout_shares_single_capture_poller(monkeypatch):
             await client.close()
 
     asyncio.run(main())
+
+
+# ── What a person can do with the prompt from the page (docs/WEB-INPUT.md) ──
+
+_BOX = "answer\n" + "\u2500" * 40 + "\n\u276f\u00a0%s\n" + "\u2500" * 40 + "\n  status\n"
+
+
+def test_keys_chords_and_send_now(monkeypatch):
+    monkeypatch.setattr(serve, "list_panes", lambda: _panes())
+    monkeypatch.setattr(serve, "capture_pane_ansi", lambda target, scrollback=False, **kw: "x\n")
+    calls = _stub_tmux(monkeypatch)
+
+    async def scenario(ws):
+        ack = lambda n: _collect(ws, lambda f: f.get("type") == "ack" and f["seq"] == n)
+        for n, (frame, sends) in enumerate([
+                ({"type": "key", "data": ["C-x", "C-b"]}, [["--", "C-x", "C-b"]]),
+                ({"type": "key", "data": "M-p"}, [["--", "M-p"]]),
+                ({"type": "message", "data": "hi", "now": True}, [["-l", "--", "hi"], ["--", "C-x", "C-s"]])]):
+            calls.clear()
+            await ws.send_str(json.dumps({**frame, "seq": n}))
+            assert (await ack(n))[0]["ok"] is True
+            assert [c[4:] for c in _sends(calls)] == sends
+        calls.clear()
+        for n, bad in enumerate([["C-x", "-X"], "kill-server", [], ["a"] * 5, "C-x C-b", 7], 10):
+            await ws.send_str(json.dumps({"type": "key", "data": bad, "seq": n}))
+            assert (await ack(n))[0]["ok"] is False
+        assert not _sends(calls)
+        return True
+
+    assert _run(scenario, monkeypatch, hb=30) is True
+
+
+def test_a_draft_in_the_terminal_is_no_part_of_a_message(monkeypatch):
+    """2026-12-24, real Claude: Esc put the message back into its prompt, and "/status" from the
+    page arrived as "Count from 1 to 400 ...\u00a0/status"."""
+    screen = {"text": "a draft of the PC"}
+    monkeypatch.setattr(serve, "capture_pane_ansi", lambda target, scrollback=False, **kw: _BOX % screen["text"])
+    monkeypatch.setattr(serve, "_runs_claude", lambda target: True)
+    calls = _stub_tmux(monkeypatch)
+    assert serve._tmux_message("=s:", "hi") == (True, "", False)
+    assert [c[4:] for c in _sends(calls)] == [["--", "C-s"], ["-l", "--", "hi"], ["--", "Enter"]]
+    calls.clear()
+    screen["text"] = "\x1b[2mTry \"fix lint errors\"\x1b[0m"                 # a suggestion is no draft
+    serve._tmux_message("=s:", "hi")
+    assert [c[4:] for c in _sends(calls)] == [["-l", "--", "hi"], ["--", "Enter"]]
+    calls.clear()
+    monkeypatch.setattr(serve, "_runs_claude", lambda target: False)          # Ctrl+S would stop a shell's output
+    screen["text"] = "x"
+    serve._tmux_message("=s:", "hi")
+    assert [c[4:] for c in _sends(calls)] == [["-l", "--", "hi"], ["--", "Enter"]]
+
+
+def test_a_draft_on_an_agy_host_is_put_back_after_the_message(monkeypatch):
+    sent = []
+    monkeypatch.setattr(serve, "_remote_tmux_input", lambda h, u, s, bursts: (sent.append(bursts), (True, ""))[1])
+    got = {"from": "draft", "text": "mine\nand more"}
+    monkeypatch.setattr(serve, "_remote_take_back", lambda h, u, s, queue=True: got if not queue else 1 / 0)
+    assert serve._remote_message("box", "dev", "s", ["hi"]) == (True, "")
+    assert sent == [["hi"], [("put", "mine\nand more")]]
+    sent.clear()
+    got = {"from": "kept", "why": "The terminal's prompt holds a long text: edit it in Terminal"}
+    ok, err = serve._remote_message("box", "dev", "s", ["hi"])
+    assert not ok and "long text" in err and not sent                         # nothing is glued to it
+
+
+def test_take_gives_the_text_once_more_when_the_page_did_not_get_it(monkeypatch):
+    monkeypatch.setattr(serve, "list_panes", lambda: _panes())
+    monkeypatch.setattr(serve, "capture_pane_ansi", lambda target, scrollback=False, **kw: "x\n")
+    monkeypatch.setattr(serve, "_reader_session", lambda name: (True, None))
+    serve._taken.clear()
+    answers = [{"from": "queue", "text": "one\ntwo"}, {"from": "none"}, {"error": "tmux failed"}]
+    asked = []
+    monkeypatch.setattr(serve, "_take_back", lambda target, path, queue=True: (asked.append(queue), answers.pop(0))[1])
+
+    async def scenario(ws):
+        async def take(seq, **more):
+            await ws.send_str(json.dumps({"type": "take", "seq": seq, **more}))
+            return (await _collect(ws, lambda f: f.get("type") == "ack" and f["seq"] == seq))[0]
+        a = await take(1, who="page", have=0)
+        assert a["ok"] and a["took"] == {"from": "queue", "text": "one\ntwo", "n": 1}
+        assert (await take(2, who="page", have=0))["took"] == a["took"]        # its answer was lost
+        assert len(answers) == 2                                              # nothing new was taken
+        assert (await take(3, who="page", have=1, draft=True))["took"] == {"from": "none"}
+        a = await take(4, who="other", have=0)                                 # not the text of another page
+        assert not a["ok"] and a["err"] == "tmux failed"
+        assert asked == [True, False, True]
+        return True
+
+    assert _run(scenario, monkeypatch, hb=30) is True
+
+
+def test_the_cursor_comes_with_the_screen_when_somebody_types_into_it(tmux, monkeypatch):
+    tmux("new-session", "-d", "-s", SESSION, "-x", "60", "-y", "10", "cat")
+    target = f"={SESSION}:"
+    tmux("send-keys", "-t", target, "-l", "--", "abc")
+    assert _until(lambda: "abc" in tmux("capture-pane", "-p", "-t", target))
+    monkeypatch.setattr(serve, "list_panes", lambda: _panes())
+
+    async def scenario(ws):
+        plain, _ = await _collect(ws, lambda f: f.get("type") == "content")
+        assert "cursor" not in plain
+        await ws.send_str(json.dumps({"type": "cursor", "on": True}))
+        shown, _ = await _collect(ws, lambda f: f.get("type") == "content" and "cursor" in f)
+        assert shown and shown["cursor"] == [3, 0] and "clanker-cursor" not in shown["data"]
+        return True
+
+    assert _run(scenario, monkeypatch, hb=0.2) is True

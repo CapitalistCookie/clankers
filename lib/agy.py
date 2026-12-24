@@ -25,6 +25,7 @@ runs on it. Nothing rotates logins (Google's FAQ calls "automating account rotat
 unsupported under consumer plans). The quota beside the host is the newest payload's
 `quota` from any of its sessions.
 """
+import inspect as _source
 import json
 import os
 import re
@@ -35,7 +36,8 @@ import remote
 
 STATE_DIR = "$HOME/.cache/agy-state"     # on the host, written by agy-statusline.py
 DEFAULT_AGY = "$HOME/.local/bin/agy"     # the installer's default (antigravity.google/docs/getting-started)
-# clanker knows its sessions on a host by this tmux session option (any value; sessions
+# clanker knows its sessions on a host by their name's end, -agy, or by this tmux session
+# option: tmux-resurrect brings a session back without its options (any value; sessions
 # started before 2026-11-29 hold the old slot word "g1"). The name stays for them.
 TAG_OPTION, TAG = "@clanker_slot", "agy"
 # The project a session works for, when that is not the directory it started in (an
@@ -76,12 +78,34 @@ RUNNING_SUBAGENT_STATES = ("running", "working", "in_progress")
 SEP = "|:|"
 _FMT = SEP.join(["#{session_name}", "#{pane_id}", "#{pane_pid}", "#{pane_current_command}",
                   "#{session_attached}", "#{pane_current_path}", "#{session_created}",
-                  "#{@clanker_slot}", "#{session_path}", "#{@clanker_project}"])
+                  "#{@clanker_slot}", "#{session_path}", "#{@clanker_project}", "#{session_activity}"])
 _MARK = "@@clanker-agy-state@@"
 _PMARK = "@@clanker-agy-projects@@"
 _TMARK = "@@clanker-agy-turns@@"
-_ALL_MARKS = (_MARK, _PMARK, _TMARK)
+_SMARK = "@@clanker-agy-screens@@"
+_ALL_MARKS = (_MARK, _PMARK, _TMARK, _SMARK)
 _RICH_TURN_KEYS = ("status", "error_msg", "pending_tool", "ask_question", "pending_user", "transcript_path")
+
+
+def screen_line(text):
+    """[what an agy screen says now, whether agy compacts]. The line above its prompt box: while
+    it works that is the spinner's (a braille dot, then the words), else the last one that is
+    not agy's own frame. Of a shell: its last line. (It also runs on the host: _TURN_PY.)"""
+    rows = [r.strip() for r in text.split("\n") if r.strip()]
+    rules = [i for i, r in enumerate(rows) if r.startswith("\u2500" * 10)]
+    if len(rules) > 1 and rows[rules[-2] + 1].startswith((">", "!")):
+        rows = rows[:rules[-2]]
+    for r in reversed(rows[-14:]):
+        if "\u2800" <= r[0] <= "\u28ff":
+            line = r[1:].strip()
+            return [line.split(" (", 1)[0] if line.startswith("Compacting") else line[:140],
+                    line.startswith("Compacting conversation")]
+    for r in reversed(rows):
+        if not r.startswith(("\u2500", "\u2514 Tip:", "\u25b8 Thought", ">")):
+            return [r[:140], False]
+    return ["", False]
+
+
 # Single inline Python pass on the remote host:
 # 1. Parses each ~/.cache/agy-state/*.json in full (up to 8 MiB — never chops JSON
 #    mid-object like `head -c 262144` did when subagents[].role grew past 256 KiB),
@@ -92,8 +116,11 @@ _RICH_TURN_KEYS = ("status", "error_msg", "pending_tool", "ask_question", "pendi
 #    tool_confirmation_pending is true, reads the bounded 256 KiB tail of its
 #    transcript.jsonl and emits one rich JSON line per pane (tool_use: only for an
 #    open question form).
-_TURN_PY = r"""
-import glob, json, os
+# 3. Prints _SMARK, then for each pane of an agy session {pane, screen: screen_line()}.
+# An agy outside tmux has no pane: its state file is pid-<n>.json, and it is a session as long
+# as that process is an agy.
+_TURN_PY = _source.getsource(screen_line) + r"""
+import glob, json, os, subprocess
 
 H = os.path.expanduser("~")
 MAX_ST = 8 * 1024 * 1024
@@ -208,7 +235,7 @@ def read_turn(pane, s):
     if tp:
         cands += [tp, H + "/.clanker-agy/ct" + tp]
     p = next((x for x in cands if x and os.path.isfile(x)), None)
-    text = status = error_msg = pending_tool = ask_question = None
+    text = status = error_msg = pending_tool = ask_question = turn_end = None
     pending_user = False
     if p:
         sz = os.path.getsize(p)
@@ -253,6 +280,8 @@ def read_turn(pane, s):
                 if not seen_planner:
                     seen_planner = True
                     status = st
+                    if not tcs and st == "DONE" and not seen_tool_result:
+                        turn_end = [e.get("created_at"), e.get("step_index")]
                     if st == "ERROR" and error_msg is None:
                         em = str(e.get("error") or e.get("content") or "").strip()
                         if em:
@@ -278,6 +307,7 @@ def read_turn(pane, s):
         "pending_tool": pending_tool,
         "ask_question": ask_question,
         "pending_user": pending_user,
+        "turn_end": turn_end,
     }
 
 
@@ -291,6 +321,12 @@ for f in sorted(glob.glob(H + "/.cache/agy-state/*.json")):
             d = json.load(fh)
         if not isinstance(d, dict):
             continue
+        if not d.get("pane"):
+            pid = os.path.basename(f)[4:-5]
+            with open("/proc/" + pid + "/comm") as fh:
+                if fh.read().strip() != "agy":
+                    continue
+            d["pane"] = "pid-" + pid
         d = compact_state(d)
         print(str(int(st_info.st_mtime)) + "\t" + json.dumps(d, separators=(",", ":")))
         s = d.get("state") or {}
@@ -311,6 +347,20 @@ for pane, s in turns_todo:
         print(json.dumps(turn, separators=(",", ":")))
     except Exception:
         pass
+
+print("@@clanker-agy-screens@@")
+try:
+    run = lambda *a: subprocess.run(["tmux", *a], capture_output=True, text=True, errors="replace", timeout=5).stdout
+    want, mark = [], "@@pane "
+    for ln in run("list-panes", "-a", "-F", "#{pane_id} #{pane_current_command} #{session_name}#{@clanker_slot}").splitlines():
+        pid, cmd, name = ln.split(" ", 2)
+        if cmd == "agy" or name.endswith("agy"):
+            want += ["display-message", "-p", mark + pid[1:], ";", "capture-pane", "-p", "-t", pid, ";"]
+    for part in ("\n" + run("-u", *want[:-1])).split("\n" + mark)[1:] if want else []:
+        n, _, text = part.partition("\n")
+        print(json.dumps({"pane": "%" + n.strip(), "screen": screen_line(text)}))
+except Exception:
+    pass
 """
 
 
@@ -374,7 +424,8 @@ def _parse(out):
         panes.append({"session": p[0], "pane_id": p[1], "pane_pid": int(p[2]) if p[2].isdigit() else None,
                       "command": p[3], "attached": p[4] not in ("", "0"), "path": p[5], "created": created,
                       "tag": p[7] if len(p) > 7 else "", "start": p[8] if len(p) > 8 else "",
-                      "project": p[9] if len(p) > 9 else ""})
+                      "project": p[9] if len(p) > 9 else "",
+                      "activity": int(p[10]) if len(p) > 10 and p[10].isdigit() else 0})
     for ln in tail.splitlines():
         mt, _, body = ln.partition("\t")
         if not body.strip():
@@ -417,6 +468,18 @@ def _parse_turns(out):
     return got
 
 
+def _parse_screens(out):
+    """{pane: [line, compacting]} of the panes the screens section printed."""
+    got = {}
+    for ln in _section(out, _SMARK).splitlines():
+        try:
+            d = json.loads(ln)
+            got[d["pane"]] = [str(d["screen"][0]), bool(d["screen"][1])]
+        except (ValueError, KeyError, TypeError, IndexError):
+            continue
+    return got
+
+
 def read_host(h, user=None):
     """{panes, states, projects, user, error}: one ssh call. error is set (and the
     rest is empty) when the host cannot be reached."""
@@ -424,10 +487,10 @@ def read_host(h, user=None):
     try:
         p = remote.run(h, _list_script(h), user=user)
     except remote.RemoteError as e:
-        return {"panes": [], "states": [], "projects": {}, "turns": {}, "user": user, "error": str(e)}
+        return {"panes": [], "states": [], "projects": {}, "turns": {}, "screens": {}, "user": user, "error": str(e)}
     panes, states = _parse(p.stdout)
     return {"panes": panes, "states": states, "projects": _parse_projects(p.stdout),
-            "turns": _parse_turns(p.stdout), "user": user, "error": None}
+            "turns": _parse_turns(p.stdout), "screens": _parse_screens(p.stdout), "user": user, "error": None}
 
 
 def projects(h, rd=None):
@@ -572,10 +635,25 @@ def _away(h, r, now):
             for n, k in kept_sessions(h).items()]
 
 
-def rows(now=None, reads=None):
+def _outside(r, projs):
+    """The agy processes of a host that run in a terminal outside tmux, as panes: they can be
+    read (their transcript), not opened, like a Claude outside tmux (serve.paneless_sessions)."""
+    out = []
+    for st in r["states"]:
+        pane = str(st.get("pane") or "")
+        if pane.startswith("pid-"):
+            cwd = str((st.get("state") or {}).get("cwd") or "")
+            base = _project(projs, cwd) or os.path.basename(cwd) or "session"
+            out.append({"session": f"{_slug(base)[:40]}-{pane}-agy", "pane_id": pane, "pane_pid": int(pane[4:]),
+                        "command": "agy", "attached": False, "path": cwd, "created": 0, "tag": TAG, "start": cwd,
+                        "project": "", "activity": 0})
+    return out
+
+
+def rows(now=None, reads=None, outside=False):
     """One row per remote tmux session, shaped like lib/fleet.py rows plus agent,
     host, user, model, ctx and the payload's fields; and [{host, error}] for hosts
-    that did not answer."""
+    that did not answer. outside: also each agy that runs outside tmux (`outside` True)."""
     now = now or time.time()
     reads = read_all() if reads is None else reads
     out, down = [], []
@@ -587,7 +665,8 @@ def rows(now=None, reads=None):
             continue
         by = {}
         projs = projects(h, r)
-        for p in r["panes"]:
+        screens = r.get("screens") or {}
+        for p in r["panes"] + (_outside(r, projs) if outside else []):
             if (p.get("session") or "").startswith("clanker-web-"):
                 continue                    # grouped WebUI attach sessions share the target's panes
             st = pane_state(p, r["states"])
@@ -599,8 +678,9 @@ def rows(now=None, reads=None):
                 "agent": "agy", "host": h["name"], "user": r["user"], "remote": True,
                 "project": None, "model": None, "ctx": None, "email": None, "commands": [],
                 "details": {}, "substates": {}, "agents": 0, "tasks": 0, "waiting_subagents": [],
-                "turn_unwritten": False, "pane_id": None, "conversation_id": None,
-                "transcript_path": None, "_panes_meta": []})
+                "turn_unwritten": False, "turn_end": None, "pane_id": None, "conversation_id": None,
+                "transcript_path": None, "_panes_meta": [], "screen": "",
+                "activity": None, "outside": p["pane_id"].startswith("pid-")})
             row["panes"] += 1
             row["attached"] = row["attached"] or p["attached"]
             row["commands"].append(p["command"])
@@ -608,6 +688,10 @@ def rows(now=None, reads=None):
             # where a pane went later (a person may cd to another project in a window)
             row["project"] = row["project"] or p.get("project") or _project(projs, p.get("start") or p["path"])
             row["tag"] = row.get("tag") or p.get("tag")
+            row["activity"] = p.get("activity") or row["activity"]
+            line, compacts = screens.get(p["pane_id"]) or ("", False)
+            if line and (is_agy or not row["screen"]):
+                row["screen"] = line
             if not is_agy:
                 continue
             row["agy"] += 1
@@ -683,7 +767,10 @@ def rows(now=None, reads=None):
                         substate = "tasks"
                         tnoun = "background task" if task_cnt == 1 else "background tasks"
                         detail = f"{task_cnt} {tnoun} running"
+                elif compacts:
+                    substate = "compacting"
             row["states"].append(state)
+            row["turn_end"] = row["turn_end"] or (turn_dict or {}).get("turn_end")
             if detail:
                 row["details"].setdefault(state, detail)
             if substate:
@@ -705,7 +792,7 @@ def rows(now=None, reads=None):
             row["email"] = row["email"] or payload.get("email")
             row["dir"] = payload.get("cwd") or (projs.get(row["project"]) if h.get("works_on") else None) or p["path"]
         for row in by.values():
-            if not row["agy"] and not row["tag"]:
+            if not row["agy"] and not row["tag"] and not row["name"].endswith("-agy"):
                 continue                    # the host's other tmux sessions are not clanker's
             row["state"] = min(row["states"], key=_rank) if row["states"] else "shell"
             row["detail"] = row.pop("details").get(row["state"], "")
@@ -971,6 +1058,104 @@ def create_project(h, name):
     return f"{root}/{name}", None
 
 
+# ─── the boot map: the sessions that a reboot of their host must not lose ───
+
+def _boot_path():
+    return os.path.join(os.environ.get("CLANKER_DATA", "/data/clanker"), "agy-boot.json")
+
+
+def boot_map():
+    """{session: {host, project, dir}} of the agy sessions that `close` has not ended. It is
+    kept on this box: a host holds no state of clanker."""
+    try:
+        with open(_boot_path()) as f:
+            d = json.load(f)
+        return {n: e for n, e in d.items() if isinstance(e, dict) and e.get("host") and e.get("dir")}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _boot_edit(change):
+    """Apply change(map) to the boot map, under its lock."""
+    import fcntl
+    try:
+        os.makedirs(os.path.dirname(_boot_path()), exist_ok=True)
+        with open(_boot_path() + ".lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            d = boot_map()
+            was = json.dumps(d, sort_keys=True)
+            change(d)
+            if json.dumps(d, sort_keys=True) != was:
+                tmp = f"{_boot_path()}.{os.getpid()}"
+                with open(tmp, "w") as f:
+                    json.dump(d, f, indent=1, sort_keys=True)
+                os.replace(tmp, _boot_path())
+    except OSError as e:
+        print(f"warning: the boot map of the agy sessions was not updated ({e})", file=sys.stderr)
+
+
+def keep(name, host, directory, project=None):
+    _boot_edit(lambda d: d.update({name: {"host": host, "dir": directory, "project": project}}))
+
+
+def keep_rows(rs):
+    """The sessions that run now and are not in the map (started by hand, or before it)."""
+    new = [r for r in rs if r["state"] != "away" and not r["outside"] and r["dir"]]
+    if {r["name"] for r in new} - set(boot_map()):
+        _boot_edit(lambda d: [d.setdefault(r["name"], {"host": r["host"], "dir": r["dir"], "project": r["project"]})
+                              for r in new])
+
+
+def forget(name):
+    if name in boot_map():
+        _boot_edit(lambda d: d.pop(name, None))
+
+
+def resurrect(dry_run=False, reads=None):
+    """Bring back every mapped session that its host has lost (a reboot, a tmux that ended), as
+    a plain shell in its directory: agy starts in it on demand (`clanker open <name>`), as
+    Claude does in a session of this box. 0 when each one is there after, or none is mapped."""
+    reads = read_all() if reads is None else reads
+    if not dry_run:
+        keep_rows(rows(reads=reads)[0])
+    bad = 0
+    for r in reads:
+        h = r["host"]
+        mine = {n: e for n, e in boot_map().items() if e["host"] == h["name"]}
+        if r["error"]:
+            if mine:
+                print(f"[resurrect] {h['name']} cannot be reached: {r['error']}", file=sys.stderr)
+                bad = 1
+            continue
+        there = {p["session"] for p in r["panes"]}
+        lost = sorted(set(mine) - there)
+        print(f"[resurrect] {h['name']}: {len(mine) - len(lost)} of {len(mine)} mapped agy sessions alive"
+              + (f"; missing: {', '.join(lost)}" if lost else ""))
+        if dry_run or not lost:
+            continue
+        script = ""
+        for n in lost:
+            t, e = remote.q("=" + n + ":"), mine[n]
+            where = '"$HOME"' if h.get("works_on") else remote.q(e["dir"])
+            pane = " " + remote.q(f"exec -a sh python3 {DEVICE_PY} idle") if h.get("works_on") else ""
+            script += (f"d={where}; [ -d \"$d\" ] || d=$HOME; tmux -u new-session -d -s {remote.q(n)} -c \"$d\" -x 200 -y 50 "
+                       f"-e LANG=C.UTF-8{pane} && tmux set-option -t {t} {TAG_OPTION} {TAG}"
+                       + (f" && tmux set-option -t {t} {PROJECT_OPTION} {remote.q(e['project'])}" if e.get("project") else "")
+                       + "; ")
+        try:
+            remote.run(h, script, timeout=30, retry_down=True)
+            left = set(lost) - {p["session"] for p in read_host(h)["panes"]}
+        except remote.RemoteError as e:
+            print(f"[resurrect] {h['name']}: {e}", file=sys.stderr)
+            left = set(lost)
+        if left:
+            print(f"[resurrect] FAILED on {h['name']}: {', '.join(sorted(left))}", file=sys.stderr)
+            bad = 1
+        else:
+            print(f"[resurrect] {h['name']}: brought back {len(lost)} as shells (agy on demand: clanker open <session>)")
+    return bad
+
+
 def start(host_name, project, label=(), prompt=None, resume=None):
     """Start agy in a new tmux session on host `host_name`, in the project's
     directory there. Returns (name or None, message)."""
@@ -999,6 +1184,7 @@ def start(host_name, project, label=(), prompt=None, resume=None):
         return None, str(e)
     _audit("session-started", name, {"agent": "agy", "host": h["name"],
                                       "project": project, "cwd": cwd, "resume": resume})
+    keep(name, h["name"], cwd, project)
     if cmd in AGY_COMMANDS:
         return name, f"started '{name}' on {h['name']}: agy runs in {cwd}{resume_note(resume)}"
     return name, (f"started '{name}' on {h['name']} in {cwd}, but agy is not running yet "
@@ -1032,6 +1218,8 @@ def rename(name, new, project=None, host=None, record=True):
         return False, f"tmux on {h['name']} refused to rename '{name}': {(p.stderr or p.stdout).strip()[:300]}"
     if record:                            # False: `name` goes on to mean another session
         session_flow.record_rename(name, new, host=h["name"])
+    forget(name)
+    keep(new, h["name"], row["dir"], project or row["project"])
     _audit("session-renamed", new, {"agent": "agy", "host": h["name"], "was": name, "project": project})
     return True, f"renamed '{name}' → '{new}' on {h['name']} (agy keeps running)"
 
@@ -1111,6 +1299,8 @@ def describe(row):
     if row["agy"]:
         lines.append(f"  agy, {what.get(row['state'], row['state'])} "
                      f"({_ago(row['since_s'])}), {row['dir']}")
+    if row.get("draft"):
+        lines.append(f"  unsent text in its prompt box: {row['draft'][:120]}")
     others = [c for c in row["commands"] if c not in SHELLS and c not in AGY_COMMANDS]
     for o in others:
         lines.append(f"  also running: {o} — it is killed")
@@ -1125,6 +1315,35 @@ def _ago(sec):
     return ago(sec)
 
 
+def draft(h, row):
+    """The text that stands unsent in the prompt box of the session of `row` ("" when none)."""
+    import promptbox
+    t = remote.q(row["pane_id"])
+    try:
+        p = remote.run(h, f"tmux display-message -p -t {t} '#{{pane_width}}' && tmux -u capture-pane -e -p -t {t}",
+                       user=row["user"], retry_down=True)
+        width, _, screen = p.stdout.partition("\n")
+        box = promptbox.find_box(screen)
+        return promptbox.text_of(box, int(width), "agy") if box else ""
+    except (remote.RemoteError, ValueError):
+        return ""
+
+
+def _empty_box(h, row):
+    """Empty the prompt box of an agy at rest; True when it is empty. Ctrl-C leaves a draft where it
+    is (agy 1.6.4), and /exit typed behind one goes to the model with it. Ctrl-U takes a line's text,
+    then its line end (lib/promptbox.py)."""
+    t = remote.q(row["pane_id"])
+    for _try in range(6):
+        text = draft(h, row)
+        if not text:
+            return True
+        n = min(40, 2 * (text.count("\n") + len(text) // 40 + 2))
+        remote.run(h, f"tmux send-keys -t {t} {'Down ' * n}C-e; sleep 0.1; tmux send-keys -t {t} {'C-u ' * n}; sleep 0.5",
+                   user=row["user"], retry_down=True)
+    return not draft(h, row)
+
+
 def exit_agy(h, row, exit_wait=EXIT_WAIT):
     """agy in the session of `row` exits; the session and its shell stay. None, or what
     still runs. Raises RemoteError."""
@@ -1134,13 +1353,13 @@ def exit_agy(h, row, exit_wait=EXIT_WAIT):
     wait = (f"i=0; while [ $i -lt {half} ]; do sleep 0.5; "
             f"c=$(tmux display-message -p -t {t} '#{{pane_current_command}}' 2>/dev/null); "
             f"case \"$c\" in {cmds}) ;; *) break;; esac; i=$((i+1)); done; ")
-    # agy at rest: C-c clears the prompt box, /exit ends it (docs: /exit, alias /quit).
+    # agy at rest with an empty prompt box: /exit ends it (docs: /exit, alias /quit).
     # Signing in (a menu, a code prompt) or still running: /exit + Enter would pick a
     # menu item (walk 2026-11-20: it chose "Google OAuth"), so only Ctrl-C twice, which
     # exits when nothing runs (docs). The second way is also the fallback of the first.
     twice = f"tmux send-keys -t {t} C-c; sleep 0.3; tmux send-keys -t {t} C-c; "
     first = (f"tmux send-keys -t {t} C-c; sleep 0.5; tmux send-keys -t {t} -l /exit; tmux send-keys -t {t} Enter; "
-             if row["state"] in ("waiting", "done") else twice)
+             if row["state"] in ("waiting", "done") and _empty_box(h, row) else twice)
     exit_script = (
         f"c=$(tmux display-message -p -t {t} '#{{pane_current_command}}' 2>/dev/null); "
         f"case \"$c\" in {cmds}) {first}{wait}"
@@ -1154,16 +1373,31 @@ def exit_agy(h, row, exit_wait=EXIT_WAIT):
 def close(name, *, yes=False, force=False, confirm=None, exit_wait=EXIT_WAIT, progress=None):
     """End remote session `name`: agy exits (/exit), the tmux session is killed.
     Returns (rc, message): 0 closed, 1 refused or failed, 2 needs -y. Same rules as
-    lib/session_flow.close: a working agy or other programs refuse without --force."""
-    say = progress or (lambda _t: None)
+    lib/session_flow.close: a working agy, unsent text in its prompt box or other programs
+    refuse without --force, and so does another close or move of the session that runs."""
+    import session_flow
+    lk = session_flow._lock(name)
+    if lk is None:
+        return 1, f"a close or an account switch of '{name}' is running — try again when it ends"
+    try:
+        return _close_locked(name, yes, force, confirm, exit_wait, progress or (lambda _t: None))
+    finally:
+        lk.close()
+
+
+def _close_locked(name, yes, force, confirm, exit_wait, say):
     row = inspect(name)
     if row is None:
         return 1, f"no Antigravity session named '{name}'"
     h = remote.hosts()[row["host"]]
+    if row["agy"] and row["pane_id"]:
+        row["draft"] = draft(h, row)
     summary = describe(row)
     why = []
     if row["state"] == "working":
         why.append(f"agy is working (no state change for {_ago(row['since_s'])})")
+    if row.get("draft"):
+        why.append("its prompt box holds unsent text")
     if any(c not in SHELLS and c not in AGY_COMMANDS for c in row["commands"]):
         why.append("other programs run in it")
     if why and not force:
@@ -1189,6 +1423,7 @@ def close(name, *, yes=False, force=False, confirm=None, exit_wait=EXIT_WAIT, pr
         return 1, f"'{name}' not killed: {e}"
     if "gone" not in p.stdout:
         return 1, f"tmux on {row['host']} did not kill '{name}' — it still runs"
+    forget(name)
     _audit("session-closed", name, {"agent": "agy", "host": row["host"],
                                      "conversations": row["session_ids"], "cwd": row["dir"],
                                      "forced": bool(force and why)})

@@ -1,4 +1,4 @@
-# Phone pings of Claude Code sessions
+# Phone pings of cc and agy sessions
 
 The dashboard sends one ping when it is your turn in a session. This file tells you how it works
 and what to do when a ping is missing.
@@ -27,6 +27,19 @@ The registry status is not the source. It stays `shell` while a background comma
 | The session continued by itself, and no work remains | Ping after 12 seconds of rest |
 | The session continued by itself, and work remains | Silence |
 | You wrote to the session after the turn, or you interrupted it | Silence |
+
+## agy sessions
+
+agy sessions use the same rule, database, sender and watchdog. Only the reader is different: `lib/agypings.py`.
+
+- The source is the transcript of the conversation on the agy host. One ssh call for each host waits there for new
+  lines, 8 seconds maximum (2 seconds while a turn has no decision). Nothing is installed for this on the host.
+- agy writes no line that confirms the end of a turn. The state that agy gives to its status line confirms it.
+- The database keeps the place read for each conversation (`agy://<host>/<conversation>`). A turn that ends while the
+  dashboard is off, or while the host does not answer, gets its ping later.
+- `CLANKER_AGY_NTFY_MUTE` mutes agy pings. If it is not set, `CLANKER_NTFY_MUTE` applies to them too.
+
+## More than one ping at a time
 
 Five or more sessions that are due at the same time become one ping.
 

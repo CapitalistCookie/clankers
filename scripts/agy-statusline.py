@@ -75,9 +75,24 @@ def _compact_subagents(subs, role_max=_SUBAGENT_ROLE_MAX, cap=_SUBAGENT_CAP):
     return out, running, waiting
 
 
+def _agy_pid():
+    """The agy that runs this script: its shell between them is another one each time."""
+    pid = os.getppid()
+    try:
+        while pid > 1:
+            with open(f"/proc/{pid}/stat") as f:
+                head, _, rest = f.read().rpartition(")")
+            if head.partition("(")[2] == "agy":
+                return pid
+            pid = int(rest.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return os.getppid()
+
+
 def write_state(data, now):
     pane = os.environ.get("TMUX_PANE") or ""
-    key = pane.lstrip("%") if pane.startswith("%") and pane[1:].isdigit() else f"pid-{os.getppid()}"
+    key = pane.lstrip("%") if pane.startswith("%") and pane[1:].isdigit() else f"pid-{_agy_pid()}"
     os.makedirs(STATE_DIR, exist_ok=True)
     path = os.path.join(STATE_DIR, key + ".json")
     state_data = data

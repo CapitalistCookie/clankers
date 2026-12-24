@@ -1,4 +1,4 @@
-"""The delivery record of the cc pings: one row per finished turn or dialog, on disk.
+"""The delivery record of the pings, cc and agy: one row per finished turn or dialog, on disk.
 
 $CLANKER_DATA/pings.db (SQLite). A turn is decided once: its row is written in one
 transaction with the place in the transcript that was read, so a dashboard that stops
@@ -9,7 +9,7 @@ the server's 200 and the next statement can send one twice.
   turns     key (message id of the turn, or the dialog), what it was, the verdict and
             its reason, when it ended, when it was sent
   readers   per transcript: the state of lib/turnwatch.py
-  meta      installed_at, tick_at (the notifier's heartbeat)
+  meta      installed_at, tick_at and agy_tick_at (the heartbeats of the two readers)
 
 status of a turn: due -> sent | dropped (the operator wrote first, or the mute matches);
 skip = decided silent. `missed` rows are the watchdog's own.
@@ -60,8 +60,8 @@ class Ledger:
         r = self.db.execute("SELECT v FROM meta WHERE k = ?", (k,)).fetchone()
         return r["v"] if r else None
 
-    def tick(self, now):
-        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('tick_at', ?)", (now,))
+    def tick(self, now, k="tick_at"):
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (k, now))
 
     # ── decisions ──
     def readers(self):
@@ -194,7 +194,7 @@ def last_turn_end(transcript, tail=512 * 1024):
     return None
 
 
-def check(ledger, registry, now, transcript_path):
+def check(ledger, registry, now, transcript_path, agy_rows=None):
     """What the notifier failed to do, as [(key, session, text)]; each is told once.
 
     Two witnesses that share nothing with the notifier's own reading:
@@ -227,16 +227,19 @@ def check(ledger, registry, now, transcript_path):
                 "SELECT 1 FROM turns WHERE key = ? OR (sid = ? AND t_end BETWEEN ? AND ?)",
                 (end[1], sid, end[0] - 45, end[0] + 5)).fetchone()):
             out.append((f"missed:{sid}:{end[1]}", name, "finished a turn that the notifier did not see"))
+    if agy_rows is not None:
+        import agypings
+        out += agypings.check(ledger, agy_rows, now)
     for r in ledger.db.execute("SELECT key, name, title, t_end, tries FROM turns WHERE status = 'due' AND decided_at < ?",
                                (now - UNDELIVERED_SECS,)):
         out.append((f"missed:due:{r['key']}", r["name"], f"\"{r['title']}\" is not delivered after {r['tries']} tries"))
     return out
 
 
-def watch(ledger, registry, now, transcript_path, notify, alert, dismiss):
+def watch(ledger, registry, now, transcript_path, notify, alert, dismiss, agy_rows=None):
     """Run check(); for what is new raise one clanker alert and send one ping. The missed
     items are recorded, so each is told once. When all is well again, the alert goes."""
-    found = check(ledger, registry, now, transcript_path)
+    found = check(ledger, registry, now, transcript_path, agy_rows)
     if not found:
         dismiss("pings-missed")
         return []

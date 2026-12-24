@@ -630,7 +630,7 @@ def test_project_noun_lists_projects_with_their_sessions(box):
     assert r.returncode == 0 and row.split()[1] == "1"
     assert box.run("project", "path", "bootproj").stdout.strip() == box.proj
     d = json.loads(box.run("project", "ls", "--json").stdout)
-    assert d == [{"name": "bootproj", "path": box.proj, "claude_sessions": 1}]
+    assert d == [{"name": "bootproj", "path": box.proj, "claude_sessions": 1, "agy_sessions": 0}]
     help_page = box.run("help").stdout
     assert "project [ls|create|adopt|remove|path]" in help_page and "\n  create" not in help_page
 

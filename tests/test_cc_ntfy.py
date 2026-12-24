@@ -25,7 +25,6 @@ os.environ["CLANKER_DATA"] = tempfile.mkdtemp(prefix="clk-ccntfy-test-")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 import pingledger  # noqa: E402
 import serve  # noqa: E402
-from pings import PingGate  # noqa: E402
 
 if _OLD_DATA is None:
     os.environ.pop("CLANKER_DATA", None)
@@ -821,26 +820,3 @@ def test_cc_agy_and_the_watchdog_run_side_by_side(cc, monkeypatch):
 
     asyncio.run(go())
     assert cc.titles() == ["s1 finished — your turn"]
-
-
-def test_agy_pings_and_retries_through_its_own_tick(cc):
-    row = {"name": "p-agy", "state": "working", "substate": "", "detail": "", "agents": 0,
-           "agy": 1, "host": "agyhost", "turn_unwritten": False}
-    state, gate, faults = serve._new_agy_monitor_state(), PingGate(), {}
-
-    def tick(at, **kw):
-        cc.agy = ([dict(row, **kw)], [], [])
-        asyncio.run(serve._agy_tick(state, gate, None, 0.0, faults, clock=lambda: at))
-
-    tick(100.0)
-    cc.deliver = False
-    tick(105.0, state="decision", detail="run_command: make deploy")
-    cc.deliver = True
-    tick(105.0 + gate.retry_after_s, state="decision", detail="run_command: make deploy")
-    assert cc.titles() == ["p-agy: decision needed"] * 2
-
-
-def test_cc_and_agy_pings_have_the_same_priority():
-    for what, state, sub in (("finished", "done", ""), ("question", "waiting", "question"), ("error", "error", "")):
-        agy = serve._craft_agy_notification({"name": "p", "state": state, "substate": sub, "detail": "x?"[:1 + (sub != "")]})
-        assert serve.ccpings.TITLES[what][1] == agy[1]

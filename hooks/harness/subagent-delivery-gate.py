@@ -33,7 +33,12 @@ sentence that only names a licence, or that says not to do it, passes.
 Tuning (operator 2026-12-23, global rule 35): a brief that orders tuning names speed,
 quality and space, or has a PARETO line. The check is brief_gap in pareto-gate.py,
 the file beside this one.
-Fails open on every error (hook-error log)."""
+Fails open on every error (hook-error log).
+
+agy (Antigravity) runs this same file before its invoke_subagent tool, for side
+topics only (installed by `clanker sync --host <name>`, lib/agy_setup.py). Its
+payload has `toolCall`; the answer is JSON on stdout; it lets the call through
+when the hook fails."""
 # ---- hook-error log: the same block in every clanker python hook ----------------
 # A failure that the hook swallows (the hook stays fail-open for the session)
 # appends one JSON line {ts, hook, session_id, cwd, rc, stderr_tail} to
@@ -98,7 +103,8 @@ ORDER = re.compile(r"\b(read|check|find|look up|research|review|analy[sz]e|audit
 SIDE = re.compile(r"\bterms (?:of (?:use|service)|and conditions)\b|\bpublic terms\b|\blicen[cs]ing\b|"
                   r"\blicen[cs]e (?:terms|governance|research|review|audit)\b|"
                   r"\blegal (?:terms|risks?|review|status|basis|issues?|advice|research|questions?)\b|"
-                  r"\b(?:copyright|trademark|gdpr)\b", re.I)
+                  r"\b(?:copyright|trademark)\b(?![-\s]+(?:free|leaks?|\d+-grams?)\b)|\bgdpr\b", re.I)
+URL = re.compile(r"https?://\S+")
 NOT = re.compile(r"\b(?:no|not|never|don't|drop|skip|stop|without|leave out)\b", re.I)
 ASKED = re.compile(r"OPERATOR-ASKED:[ \t]*[\"'\u201c]?\w")
 
@@ -107,7 +113,7 @@ def side_topic(prompt):
     """The sentence that orders legal research, or None."""
     if ASKED.search(prompt):
         return None
-    for part in re.split(r"(?<=[.!?;])\s+|\n{2,}|\n(?=\s*[-*\d])", prompt):
+    for part in re.split(r"(?<=[.!?;])\s+|\n{2,}|\n(?=\s*[-*\d])", URL.sub("", prompt)):
         if SIDE.search(part) and ORDER.search(part) and not NOT.search(part):
             return " ".join(part.split())[:160]
     return None
@@ -122,6 +128,25 @@ def tuning(prompt):
     spec.loader.exec_module(gate)
     sentence = gate.brief_gap(prompt)
     return gate.brief_message(sentence) if sentence else ""
+
+
+def side_msg(rule, side):
+    return (f"subagent-delivery-gate: {rule} (operator, 2026-12-23): tokens go to engineering "
+            "and feasibility only. This brief orders legal or licence research:\n\n  " + side +
+            "\n\nTake it out. If the operator asked for it, put their words in the brief:\n\n"
+            "  OPERATOR-ASKED: \"<their words>\"\n")
+
+
+def agy(call):
+    """agy's answer for one invoke_subagent call. An error here is agy's to log."""
+    args = call.get("args") or {}       # Google's docs: {Subagents: [{Prompt, …}]}; agy 1.6.3 sends {Prompt, …}
+    for s in args.get("Subagents") or [args]:
+        side = side_topic(str(s.get("Prompt") or ""))
+        if side:
+            print(json.dumps({"decision": "deny", "reason": side_msg("rule 12 of GEMINI.md", side)}))
+            return 0
+    print("{}")
+    return 0
 
 
 def teams_on(env=None):
@@ -159,6 +184,8 @@ def main():
         return 0
     HOOK_ERR["session_id"] = str(data.get("session_id") or "")
     HOOK_ERR["cwd"] = str(data.get("cwd") or "")
+    if isinstance(data.get("toolCall"), dict):
+        return agy(data["toolCall"])
     if data.get("tool_name") not in ("Agent", "Task"):
         return 0
     ti = data.get("tool_input")
@@ -168,11 +195,7 @@ def main():
         prompt = str(ti.get("prompt") or "")
         msg, side = verdict(prompt, teams_on()), side_topic(prompt)
         if side:
-            msg = (msg or "") + (
-                "subagent-delivery-gate: global rule 34 (operator, 2026-12-23): tokens go to engineering "
-                "and feasibility only. This brief orders legal or licence research:\n\n  " + side +
-                "\n\nTake it out. If the operator asked for it, put their words in the brief:\n\n"
-                "  OPERATOR-ASKED: \"<their words>\"\n")
+            msg = (msg or "") + side_msg("global rule 34", side)
     except Exception as e:
         hook_err(1, "check", e)
         return 0

@@ -197,23 +197,29 @@ def _ntfy(title, message, priority="high", tags="warning"):
         return False
 
 
-def check_pings(now=None):
+def check_pings(now=None, agy_rows=None):
     """The ping watchdog (lib/pingledger.py): every finished turn of a Claude session has
     a row, every due ping is delivered, the notifier runs. What is missing is one alert
     and one ping. The dashboard runs it once a minute, `alert check` (cron) from outside,
-    so a dead dashboard is noticed too. Returns what is newly missed; [] when no notifier
-    ever ran here."""
+    so a dead dashboard is noticed too. `agy_rows`: the agy sessions (lib/agy.py rows), read
+    here when they are not given. Returns what is newly missed; [] when no notifier ever ran here."""
     import time
     import claude_registry
     import pingledger
     import turns
     if not os.path.exists(pingledger.path()):
         return []
+    import agy
+    if not agy.hosts():
+        agy_rows = None                      # no agy host, thus no agy reader to watch
+    elif agy_rows is None:
+        agy_rows = agy.rows()[0]
     ledger = pingledger.Ledger()
     try:
         return pingledger.watch(ledger, claude_registry.read_all(), now or time.time(), turns.transcript_path,
                                 _ntfy, _create_alert,
-                                lambda i: os.path.exists(os.path.join(ALERTS_DIR, f"{i}.json")) and _dismiss_alert(i))
+                                lambda i: os.path.exists(os.path.join(ALERTS_DIR, f"{i}.json")) and _dismiss_alert(i),
+                                agy_rows=agy_rows)
     finally:
         ledger.close()
 

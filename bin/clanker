@@ -731,6 +731,11 @@ def cmd_open(args):
         name = _history().get("prev")
         if name and not _session_exists(name):
             name = sf.renames().get(name, name)
+        if name and not _session_exists(name) and sf.agent_of(name) != "cc":
+            row = next((r for r in _agy_rows() if r["name"] == name), None)
+            if row:
+                return _open_agy(args, name, slot, row=row)
+            _say_down()
         if not name or not _session_exists(name):
             _err("no previous session to go back to" + (f" ('{name}' is gone)" if name else ""))
             return 1
@@ -1704,6 +1709,16 @@ def _attach(name):
     return 0 if ok else 1
 
 
+def _attach_agy(name):
+    """_attach for a session on an agy host."""
+    import agy
+    if _interactive():
+        _remember_open(name)
+    ok, msg = agy.attach(name)
+    (_say if ok else _err)(msg)
+    return 0 if ok else 1
+
+
 def _finish(args, data):
     """The end of new/open: the result, then attach unless -d or no terminal."""
     _result(args, data)
@@ -1733,9 +1748,7 @@ def _open_agy(args, name, slot, row=None):
             _result(args, {"session": name, "action": "switched", "agent": "agy", "account": slot})
             if args.detach or getattr(args, "json", False):
                 return 0
-            ok, msg = agy.attach(name)
-            (_say if ok else _err)(msg)
-            return 0 if ok else 1
+            return _attach_agy(name)
     if getattr(args, "print_path", False):
         _err(f"'{name}' is a session on a remote host, not a project")
         return 1
@@ -1752,12 +1765,12 @@ def _open_agy(args, name, slot, row=None):
         _err(f"agy already runs in '{name}': to resume another conversation, close it first "
              f"(clanker close {name}), then clanker new agy <project> --resume <id>")
         return 1
+    if row:
+        agy.keep_rows([row])
     _result(args, {"session": name, "action": action, "agent": "agy"})
     if args.detach or getattr(args, "json", False):
         return 0
-    ok, msg = agy.attach(name)
-    (_say if ok else _err)(msg)
-    return 0 if ok else 1
+    return _attach_agy(name)
 
 
 def _move_agy(args, name, slot, row):
@@ -1845,9 +1858,11 @@ def cmd_close(args):
 
 
 def _close_idle(args):
-    """Every session idle at least --idle (Claude: no status change; shell: no
-    output), not attached, not working, running nothing else; one question."""
+    """Every session idle at least --idle (an agent: no status change; shell: no
+    output), not attached, not working, running nothing else; one question. The agy
+    sessions on their hosts are in it like those here."""
     import subprocess
+    import agy
     import time as _time
     import fleet
     import session_flow as sf
@@ -1868,12 +1883,19 @@ def _close_idle(args):
         if p["command"] not in SHELLS and p["command"] != "claude":
             others.setdefault(p["session"], p["command"])
     take, skip = [], []
-    for r in fleet.rows():
-        idle = r["since_s"] if r["claude"] and r["since_s"] is not None else now - act.get(r["name"], now)
-        if idle < secs or (args.shells and r["claude"]):
+    for r in _agy_rows():
+        act[r["name"]] = r.get("activity") or now
+        for c in r["commands"]:
+            if c not in SHELLS and c not in agy.AGY_COMMANDS:
+                others.setdefault(r["name"], c)
+    _say_down()
+    for r in fleet.rows() + [r for r in _agy_rows() if r["state"] != "away"]:
+        agent = r["claude"] or r.get("agy")
+        idle = r["since_s"] if agent and r["since_s"] is not None else now - act.get(r["name"], now)
+        if idle < secs or (args.shells and agent):
             continue
         why = ("a terminal is attached" if r["attached"] else
-               f"Claude is {r['state']}" if r["state"] in ("working", "starting", "unknown") else
+               f"{'agy' if r.get('agy') else 'Claude'} is {r['state']}" if r["state"] in ("working", "starting", "unknown") else
                f"runs {others[r['name']]}" if r["name"] in others else None)
         (skip if why else take).append((r, idle, why))
     if not take:
@@ -1881,7 +1903,8 @@ def _close_idle(args):
         return 0
     lines = [f"{'SESSION':32} {'IDLE':>5}  {'WHAT':20} PROJECT"]
     for r, idle, _w in take:
-        what = f"Claude {','.join(r['slots'])} {r['state']}" if r["claude"] else "shell"
+        what = (f"Claude {','.join(r['slots'])} {r['state']}" if r["claude"] else
+                f"agy {r['state']}" if r.get("agy") else f"shell on {r['host']}" if r.get("host") else "shell")
         lines.append(f"{r['name'][:32]:32} {fleet.ago(idle):>5}  {what[:20]:20} {r.get('project') or '— ' + r['dir']}")
     for r, _idle, why in skip:
         lines.append(f"  skipped {r['name']}: {why}")
@@ -1892,11 +1915,11 @@ def _close_idle(args):
         if not _interactive():
             _err(f"not a terminal: confirm with  clanker close --idle {args.idle} -y")
             return 2
-        if not _yes(f"close these {len(take)} session(s)? Claude exits cleanly in each", False):
+        if not _yes(f"close these {len(take)} session(s)? The agent exits cleanly in each", False):
             return 1
     closed, refused = [], []
     for r, _idle, _w in take:
-        rc, msg = sf.close(r["name"], yes=True, progress=_progress)
+        rc, msg = (agy if r.get("host") else sf).close(r["name"], yes=True, progress=_progress)
         (closed if rc == 0 else refused).append((r["name"], msg.splitlines()[-1]))
     _say(f"closed {len(closed)} session(s)" + (f"; kept {len(refused)}:" if refused else ""))
     for n, why in refused:
@@ -1996,15 +2019,22 @@ def _project_ls(args):
     for r in fleet.rows():
         if r["claude"] and r.get("project"):
             count[r["project"]] = count.get(r["project"], 0) + r["claude"]
+    on_agy, where = {}, _host_projects()
+    for r in _agy_rows():
+        if r.get("agy") and r.get("project"):
+            on_agy[r["project"]] = on_agy.get(r["project"], 0) + r["agy"]
+    _say_down()
+    # a project that is only on the agy host is listed while agy works in it
+    projs = {**{n: f"on {where[n]['host']['name']}" for n in on_agy if n in where}, **projs}
     if getattr(args, "json", False):
-        print(json.dumps([{"name": n, "path": p, "claude_sessions": count.get(n, 0)}
+        print(json.dumps([{"name": n, "path": p, "claude_sessions": count.get(n, 0), "agy_sessions": on_agy.get(n, 0)}
                           for n, p in sorted(projs.items(), key=lambda x: x[0].lower())], indent=1))
         return 0
     home = os.path.expanduser("~")
-    lines = [f"{'PROJECT':32} {'CLAUDE':>6}  PATH"]
-    for n, p in sorted(projs.items(), key=lambda x: (-count.get(x[0], 0), x[0].lower())):
+    lines = [f"{'PROJECT':32} {'CLAUDE':>6} {'AGY':>4}  PATH"]
+    for n, p in sorted(projs.items(), key=lambda x: (-count.get(x[0], 0) - on_agy.get(x[0], 0), x[0].lower())):
         short = "~" + p[len(home):] if p.startswith(home + "/") else p
-        lines.append(f"{n[:32]:32} {count.get(n, 0) or '':>6}  {short}")
+        lines.append(f"{n[:32]:32} {count.get(n, 0) or '':>6} {on_agy.get(n, 0) or '':>4}  {short}")
     print("\n".join(lines))
     return 0
 
@@ -2013,9 +2043,13 @@ def cmd_resurrect(args):
     """`clanker resurrect` — post-OOM/reboot fleet recovery: merge the registry
     into the boot map, then recreate every mapped session that isn't running,
     as a plain shell (via the boot script itself, so behavior can't drift from
-    systemd's path). Claude starts on demand: `clanker open <project|session>`."""
+    systemd's path). Claude starts on demand: `clanker open <project|session>`.
+    Then the same for the agy sessions on their hosts (lib/agy.py boot_map)."""
+    import agy
     from tmux_manager import resurrect
-    return resurrect(dry_run=args.dry_run, sync_registry=args.sync_registry)
+    rc = resurrect(dry_run=args.dry_run, sync_registry=args.sync_registry)
+    return (agy.resurrect(dry_run=args.dry_run, reads=_reads()) if _reads() else 0) or rc
+
 
 def cmd_briefing(args):
     from briefing import generate_briefing

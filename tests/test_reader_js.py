@@ -86,6 +86,10 @@ def test_your_message_is_there_at_once_and_only_once():
     sandbox.readerSent('green');
     await page({ units: [{ role: 'result', tools: [], at: 8, bodies: [{ ok: true, text: 'Your questions have been answered: "Red or blue?"="green".' }] }] });
     check('an answer typed into a question is not left waiting', feed().children.every(n => !n.classList.contains('r-pending')));
+    sandbox.readerSent('Green,  please'); sandbox.readerSent('Blue');
+    await page({ units: [{ role: 'result', tools: [], at: 9, bodies: [{ ok: true, text: 'Duration: 8m6s' + String.fromCharCode(10) + 'A1: Green, please' }] }] });
+    check('agy: the answer goes, another message stays', feed().children.filter(n => n.classList.contains('r-pending')).length === 1);
+    await page({ units: [say('Blue', 10)] });
     sandbox.readerSent('lost'); sandbox.readerSendFailed('lost');
     check('not delivered: it is gone', !text(feed()).includes('lost'));
     S.closeTerminal();

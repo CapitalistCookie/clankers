@@ -33,6 +33,7 @@ import time
 import accounts
 import claude_registry
 import newsession
+import promptbox
 
 EXIT_WAIT = 20.0          # s: Claude exits ~1 s after /exit (measured)
 CONV_TREES = ("file-history", "tasks")
@@ -157,48 +158,14 @@ def save_departure(sid, cfg, rels):
 
 # ─── the pane ──────────────────────────────────────────────────────────────
 
-_SGR_TOKEN = re.compile(r"\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[A-Za-z]|([^\x1b]+)")
-
-
-def undimmed(line):
-    """The text of a captured line (`capture-pane -e`) without what is drawn dim
-    (SGR 2). Claude draws its prompt-box suggestions dim (`❯ ^[[2mdelete the
-    clones…^[[0m`, 2026-10-29); typed text is not dim."""
-    out, dim = [], False
-    for m in _SGR_TOKEN.finditer(line):
-        if m.group(1) is not None:
-            ps = [int(x) if x.isdigit() else 0 for x in (m.group(1).split(";") if m.group(1) else ["0"])]
-            i = 0
-            while i < len(ps):
-                if ps[i] in (38, 48):            # extended colour: skip its arguments (5;n or 2;r;g;b)
-                    i += 3 if i + 1 < len(ps) and ps[i + 1] == 5 else 5
-                    continue
-                if ps[i] == 2:
-                    dim = True
-                elif ps[i] in (0, 22):
-                    dim = False
-                i += 1
-        elif m.group(2) and not dim:
-            out.append(m.group(2))
-    return "".join(out)
-
-
 def prompt_box_text(name, pane=None):
-    """The text a person typed into Claude's prompt box (between the last two ───
-    rules), best effort; the dim suggestion Claude shows there is not counted.
+    """The text a person typed into Claude's prompt box, best effort; the dim suggestion
+    Claude shows there is not counted (lib/promptbox.py).
     pane: a pane id (%12) instead of the session's active pane."""
     p = subprocess.run(["tmux", "capture-pane", "-p", "-e", "-J", "-t", pane or f"={name}:"],
                        capture_output=True, text=True)
-    if p.returncode != 0:
-        return ""
-    lines = p.stdout.split("\n")
-    plain = [re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", ln) for ln in lines]
-    rules = [i for i, ln in enumerate(plain) if ln.strip() and set(ln.strip()) <= {"─"} and len(ln.strip()) > 10]
-    if len(rules) < 2:
-        return ""
-    box = lines[rules[-2] + 1:rules[-1]]
-    text = [undimmed(ln).strip().lstrip("❯").strip() for ln in box]
-    return "\n".join(t for t in text if t).strip()
+    box = promptbox.find_box(p.stdout) if p.returncode == 0 else None
+    return "\n".join(r.strip() for r in box["rows"] if r.strip()) if box else ""
 
 
 def _gone(rec):

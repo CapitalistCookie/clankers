@@ -20,7 +20,7 @@ GONE_SECS = 600            # an ended session's transcript is read for so long a
 SAVE_SECS = 60             # the place read is stored so often when no turn ended
 TICK_SAVE_SECS = 30        # the heartbeat (pingledger.TICK_STALE_SECS is 6 times that)
 DIALOG_TEXT_SECS = 4       # the dialog's tool call reaches the transcript a moment after the status
-TITLES = {                 # what -> (title, priority, tags); agy's priorities (serve._craft_agy_notification)
+TITLES = {                 # what -> (title, priority, tags), for cc and agy
     "finished": ("{} finished — your turn", "default", "robot"),
     "answered": ("{} answered — work goes on", "default", "speech_balloon"),
     "question": ("{}: asks you", "high", "question"),
@@ -49,12 +49,36 @@ def note_row(key, name, title, prio, tags, body, now):
             "title": title, "prio": prio, "tags": tags, "body": body, "decided_at": now}
 
 
+def decide_all(st, found, status, now, sid, name, muted, nothing_said):
+    """Judge the finished turns `found` and those that waited: (ledger rows, turns that wait on)."""
+    rows, waiting, ends = [], [], st.pop("wait", []) + found
+    for turn, later in zip(ends, ends[1:]):
+        turn["next"] = turn["next"] or later["by"]       # a whole turn passed since
+    for turn in ends:
+        verdict, reason, what, ask = turnwatch.decide(turn, st, status, now)
+        if verdict == "wait":
+            waiting.append(turn)
+        elif verdict == "ping":
+            body = ask or turns.last_line(turn["text"]) or nothing_said
+            row = ping_row(turn["key"], sid, name, turn["t"], turn["by"], what, body, reason, now)
+            if muted(row["title"]):
+                row.update(status="dropped", reason="muted")
+            rows.append(row)
+        else:
+            rows.append({"key": turn["key"], "sid": sid, "name": name, "t_end": turn["t"], "by": turn["by"],
+                         "status": "skip", "reason": reason, "body": turns.last_line(turn["text"])[:120],
+                         "decided_at": now})
+    if waiting:
+        st["wait"] = waiting
+    return rows, waiting
+
+
 class Watcher:
     def __init__(self, ledger, on_fault=None, muted=None):
         self.ledger = ledger
         self.on_fault = on_fault or (lambda name, exc: None)
         self.muted = muted or (lambda title: False)
-        self.readers = ledger.readers()
+        self.readers = {p: r for p, r in ledger.readers().items() if "://" not in p}    # agy's: lib/agypings.py
         self.saved = {}                  # path -> when its state was last stored
         self.paths = {}                  # sessionId -> transcript path
         self.pending = True              # some ping is due and not delivered
@@ -107,25 +131,7 @@ class Watcher:
                                on_fault=lambda e: self.on_fault(name, e))
         if not known:
             found = [t for t in found if t["t"] >= self.since]
-        rows, waiting, ends = [], [], st.pop("wait", []) + found
-        for turn, later in zip(ends, ends[1:]):
-            turn["next"] = turn["next"] or later["by"]       # a whole turn passed since
-        for turn in ends:
-            verdict, reason, what, ask = turnwatch.decide(turn, st, status, now)
-            if verdict == "wait":
-                waiting.append(turn)
-            elif verdict == "ping":
-                body = ask or turns.last_line(turn["text"]) or "Claude Code is waiting for input"
-                row = ping_row(turn["key"], sid, name, turn["t"], turn["by"], what, body, reason, now)
-                if self.muted(row["title"]):
-                    row.update(status="dropped", reason="muted")
-                rows.append(row)
-            else:
-                rows.append({"key": turn["key"], "sid": sid, "name": name, "t_end": turn["t"], "by": turn["by"],
-                             "status": "skip", "reason": reason, "body": turns.last_line(turn["text"])[:120],
-                             "decided_at": now})
-        if waiting:
-            st["wait"] = waiting
+        rows, waiting = decide_all(st, found, status, now, sid, name, self.muted, "Claude Code is waiting for input")
         moved = st["pos"] != pos or bool(found)
         if rows or waiting or st["human_t"] > human_t or (moved and now - self.saved.get(p, 0) >= SAVE_SECS) or not known:
             self.ledger.commit(sid, name, st, rows, now if seen is None else seen)

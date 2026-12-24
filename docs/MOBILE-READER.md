@@ -28,7 +28,8 @@ permission question and a menu are only on the screen. The live panel shows them
 - Claude: the dashboard finds the record that Claude wrote for this pane, by pane
   ID. The record names the transcript. There is no search for the newest file. Two
   sessions in one folder thus cannot show the text of each other.
-- agy: the state file of the pane names the conversation.
+- agy: the state file of the pane names the conversation. The page reads `transcript_full.jsonl`:
+  agy cuts each long text in `transcript.jsonl` to about 4 KB.
 - No record: the answer is `no-transcript`, and the page shows the screen.
 
 ## Requests
@@ -36,6 +37,7 @@ permission question and a menu are only on the screen. The live panel shows them
 | Query | Answer |
 |---|---|
 | none | The newest page: at most 100 units. |
+| `said=1` (and `before`) | What the person wrote, newest first, 40 messages in a page. |
 | `offset`, `src`, `st`, `wait` | What is new after `offset`. The server holds the request until the file grows, the status changes, or `wait` ends (maximum 25 s). |
 | `before` (and `until`) | The older units that end at byte `before`. |
 | `find` | The positions of a text in the whole file. |
@@ -55,6 +57,8 @@ shows one line with the reason.
 - It shows the real rows of the screen, without a parser. Do not add a parser: each
   release of an agent changes its screens.
 - Its keys are 1, 2, 3, up, down, Enter and Esc.
+  All other keys, and the commands, are in the panel over the message box
+  (`docs/WEB-INPUT.md`). A command that opens a menu also opens the live panel.
 - A tap opens or closes it at any time.
 - A session without a conversation gets the panel at full height.
 

@@ -20,6 +20,8 @@ import json
 import os
 import re
 
+import promptbox
+
 TAIL_BYTES = 512 * 1024          # one read
 READ_BUDGET = 4 * 1024 * 1024    # one page reads at most this much, or on until it has a record
 LINE_MAX = 8 * 1024 * 1024       # a longer line is skipped, and said so
@@ -29,7 +31,7 @@ FIND_MAX = 200                   # records one search returns
 # The lines that can become a unit. Most of a real transcript is other records, and some of
 # those are large: they are dropped before the JSON parser sees them.
 _SHOWN = r'"type":\s*"(?:user|assistant)"|"queued_command"|"source"\s*:'
-_NEWS = _SHOWN + r'|"operation":\s*"enqueue"'
+_NEWS = _SHOWN + r'|"operation":\s*"(?:enqueue|popAll)"'
 
 
 # ─── Reading lines (these also run on an agy host: see _remote_cmd) ───
@@ -255,7 +257,7 @@ def _said(text, ts, d):
     """A `user` record's text: what the person wrote (role user), or a note for text that a
     program put there. `d` is the record: Claude marks its own text with isMeta,
     isCompactSummary and origin.kind."""
-    text = (text or "").strip()
+    text = promptbox.unpasted((text or "").strip()).strip()
     if not text:
         return None
     kind = (d.get("origin") or {}).get("kind") if isinstance(d.get("origin"), dict) else None
@@ -321,9 +323,32 @@ def _tool(name, detail, inp):
     if isinstance(inp, dict):
         if name in ("AskUserQuestion", "ask_question"):
             t["ask"] = _asked(inp.get("questions") or ([inp] if inp.get("question") else []))
+        elif name == "update_steps" and isinstance(_unjson(inp.get("steps")), list):
+            t["steps"] = [{"text": str(s.get("title") or ""), "status": str(s.get("status") or "")}
+                          for s in map(_unjson, _unjson(inp["steps"])) if isinstance(s, dict)]
         elif name == "ExitPlanMode" and isinstance(inp.get("plan"), str):
             t["plan"] = inp["plan"]
     return t
+
+
+_AGY_MESSAGE = re.compile(r"\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=(.*?)\s*(?:</SYSTEM_MESSAGE>\s*)?\Z", re.S)
+
+
+def _agy_note(typ, text, ts):
+    """What agy put into the conversation itself, in the words that a Claude session has for it."""
+    if typ == "CHECKPOINT":
+        return _note("Summary of the earlier conversation", text, ts)
+    m = _AGY_MESSAGE.search(text)
+    if not m:
+        return _note("System reminder", _tag("SYSTEM_MESSAGE", text) or text, ts)
+    sender, body = m.groups()
+    first = (body.strip().splitlines() or [""])[0]
+    if "/task-" in sender:
+        code = re.search(r"exited with code (-?\d+)", body[:600])
+        what = (f"command exited with code {code.group(1)}" if code else
+                "canceled" if "was canceled" in first else "finished" if "finished with result" in first else first)
+        return _note("Background task: " + what, body, ts)
+    return _note("System reminder" if sender == "system" else "Message from another agent: " + first, body, ts)
 
 
 def parse_agy_line(d):
@@ -349,6 +374,8 @@ def parse_agy_line(d):
                     continue
                 tools.append(_tool(tc.get("name") or "?", _agy_tool_detail(tc), _unjson(tc.get("args"))))
         status = d.get("status")
+        if status == "CANCELED":              # Esc: the operator stopped it
+            return _note("You interrupted the agent", text, ts)
         if status == "ERROR" and not text:
             err_msg = (d.get("error") or "").strip()
             text = f"[Planner error: {err_msg}]" if err_msg else "[Planner error]"
@@ -364,6 +391,10 @@ def parse_agy_line(d):
         if not body and d.get("error"):
             body = str(d.get("error")).strip()
         status = d.get("status")
+        if status == "CANCELED":
+            return _note("You interrupted the agent", "", ts)
+        if d.get("media"):
+            body = (body + "\n[image]").strip()
         exit_code = d.get("exit_code")
         is_err = (status in ("ERROR", "INVALID")) or (exit_code not in (None, 0))
         return {
@@ -374,6 +405,9 @@ def parse_agy_line(d):
             "bodies": [{"ok": not is_err, **_clip(body, RESULT_TRUNC)}],
             "tools": [],
         }
+
+    if src == "SYSTEM" and typ in ("SYSTEM_MESSAGE", "CHECKPOINT"):
+        return _agy_note(typ, d.get("content") or "", ts)
 
     if src == "SYSTEM" and typ == "ERROR_MESSAGE":
         body = (d.get("content") or d.get("error") or "System error").strip()
@@ -460,9 +494,9 @@ def _parse_line(raw):
         # and writes no `user` record for it.
         a = d.get("attachment") if isinstance(d.get("attachment"), dict) else {}
         return _said(_words(a.get("prompt")), ts, a) if a.get("type") == "queued_command" else None
-    if t == "queue-operation" and d.get("operation") == "enqueue":
+    if t == "queue-operation" and d.get("operation") in ("enqueue", "popAll"):       # popAll: taken back to be changed
         u = _said(_words(d.get("content")), ts, d)
-        return dict(u, role="queued") if u and u["role"] == "user" else None
+        return dict(u, role="queued" if d["operation"] == "enqueue" else "unqueued") if u and u["role"] == "user" else None
     return None
 
 
@@ -514,7 +548,7 @@ def _window(read, before, until=0):
 def _shown_text(u):
     parts = [u.get("label") or "", u.get("text") or ""]
     for t in u.get("tools") or []:
-        parts += [t["name"], t["detail"], t.get("plan") or ""]
+        parts += [t["name"], t["detail"], t.get("plan") or "", *(s["text"] for s in t.get("steps") or [])]
         for a in t.get("ask") or []:
             parts += [a["q"], *(o["label"] + "\n" + o["desc"] for o in a["options"])]
     parts += [b["text"] for b in u.get("bodies") or []]
@@ -538,6 +572,30 @@ def _find(read, term):
     return {"hits": hits, "more": len(r["rows"]) >= FIND_MAX}
 
 
+SAID_MAX = 40                    # messages in one page of "what the person wrote"
+SAID_BUDGET = 48 * 1024 * 1024   # one page reads at most this much of the file
+_SAID = (r'"role":\s*"user",\s*"content":\s*(?:"|\[\{"type":\s*"(?:text|image)")|"queued_command"'
+         r'|"source":\s*"USER_EXPLICIT"')
+
+
+def _said_page(read, before):
+    """What the person wrote, newest first: {said: [{at, ts, text}], start, at_start}."""
+    out, start = [], before
+    while len(out) < SAID_MAX:
+        r = read("back", start, 3 * SAID_MAX, _SAID, TAIL_BYTES, SAID_BUDGET, LINE_MAX, 0)
+        start = r["start"]
+        for u in reversed(_units(r["rows"])):
+            if u["role"] == "user" and not u.get("cut"):
+                out.append({"at": u["at"], "ts": u["ts"], "text": u["text"]})
+        if start <= 0:
+            break
+    if len(out) > SAID_MAX:
+        out = out[:SAID_MAX]
+        start = out[-1]["at"]
+    return {"said": out, "start": start, "at_start": start <= 0}
+
+
+_NO_SAID = {"said": [], "start": 0, "at_start": True}
 _NO_TAIL = {"units": [], "offset": 0, "start": 0, "size": 0, "reset": True}
 _NO_WINDOW = {"units": [], "start": 0, "at_start": True}
 
@@ -567,6 +625,14 @@ def find(path, term):
         return _find(_local(path), term)
     except OSError:
         return {"hits": [], "more": False}
+
+
+def said(path, before=None):
+    """The messages of the person in transcript `path`, newest first; `before`: older ones."""
+    try:
+        return _said_page(_local(path), before)
+    except OSError:
+        return dict(_NO_SAID)
 
 
 def status_rows(frame, most=3):
@@ -611,6 +677,9 @@ _REMOTE_READ_PY = "\n\n".join(map(inspect.getsource, (read_back, read_on, read_w
 import json, os, sys
 req = json.loads(sys.argv[1])
 path = os.path.realpath(os.path.expanduser(req["path"]))
+full = path[:-len(".jsonl")] + "_full.jsonl"        # transcript.jsonl has its long texts cut
+if path.endswith("/transcript.jsonl") and os.path.isfile(full):
+    path = full
 if path.endswith(".jsonl") and os.path.isfile(path):
     fn = {"back": read_back, "on": read_on, "wait": read_wait, "scan": scan}[req["fn"]]
     print(json.dumps(fn(path, *req["args"])))
@@ -689,7 +758,8 @@ def remote_wait_cmd(path, offset, pane, was, wait):
     """The command that answers when the file grows past `offset`, when the agy in tmux pane
     `pane` starts or stops asking (`was`: what it did before), or after `wait` s. `news(json
     of its output)` is the answer, unless that says `reset` or `missing`."""
-    state = f"~/.cache/agy-state/{re.sub('[^0-9]', '', str(pane or '')) or 'none'}.json"
+    m = re.fullmatch(r"(?:%|(pid-))(\d+)", str(pane or ""))
+    state = f"~/.cache/agy-state/{(m.group(1) or '') + m.group(2) if m else 'none'}.json"
     return _remote_cmd(path, "wait", [offset, _NEWS, TAIL_BYTES, LINE_MAX, state, was, wait])
 
 
@@ -731,3 +801,8 @@ def parse_remote_window(host, user, remote_path, before, until=0):
 def find_remote(host, user, remote_path, term):
     """find for a transcript on `host`."""
     return _remotely(host, user, remote_path, lambda read: _find(read, term), {"hits": [], "more": False})
+
+
+def said_remote(host, user, remote_path, before=None):
+    """said for a transcript on `host`."""
+    return _remotely(host, user, remote_path, lambda read: _said_page(read, before), _NO_SAID)

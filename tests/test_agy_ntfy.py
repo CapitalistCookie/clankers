@@ -1,416 +1,243 @@
-"""Unit and lifecycle tests for remote Antigravity (`agy`) ntfy notifications.
-
-Covers:
-  - `_craft_agy_notification(row)` across every `agy` state/substate
-  - `_ntfy_muted(title, agent=...)` with `CLANKER_AGY_NTFY_MUTE` fallback/override
-  - `_monitor_agy_step(...)` deterministic state-machine transitions:
-      * restart seeding (no stale spam on dashboard restart)
-      * working -> done 12s debounce + once-per-episode + re-arm
-      * working -> decision / error / limit immediate urgent alerts
-      * mid-idle escalation (`done` -> `decision` / `error` / `limit`)
-      * `turn_unwritten` flush hold up to `NOTIFY_FLUSH_SECS` (45s)
-      * unreachable-host freeze (NO false `vanished mid-work` on SSH blip)
-      * reachable mid-work vanish alert (single and aggregated)
-      * in-place rename rekeying (preserves episode, no false vanish)
-      * subagent working holds off done + fan-out notification
-      * `CLANKER_AGY_NTFY_MUTE` independent override vs `CLANKER_NTFY_MUTE` fallback
-"""
-
+"""The pings of agy sessions: the real reader (its script runs in a python of its own, on files
+of a fake home), the real rule, ledger and sender. Only ssh, the fleet read and the phone are fakes."""
 import asyncio
+import json
 import os
+import subprocess
 import sys
-import tempfile
+import types
+from datetime import datetime, timezone
 
 import pytest
 
-_OLD_DATA = os.environ.get("CLANKER_DATA")
-os.environ["CLANKER_DATA"] = tempfile.mkdtemp(prefix="clk-agyntfy-test-")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
+_OLD_DATA = os.environ.get("CLANKER_DATA")
+os.environ.setdefault("CLANKER_DATA", "/tmp/clanker-test-import")
+import agypings  # noqa: E402
+import pingledger  # noqa: E402
+import remote  # noqa: E402
 import serve  # noqa: E402
-from pings import PingGate  # noqa: E402
-
 if _OLD_DATA is None:
     os.environ.pop("CLANKER_DATA", None)
-else:
-    os.environ["CLANKER_DATA"] = _OLD_DATA
+
+T0 = 1_798_000_000.0
+WAKE = ("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] "
+        "timestamp=x sender={} priority=MESSAGE_PRIORITY_{} content={}\n</SYSTEM_MESSAGE>")
 
 
-def _row(name="proj-agy", state="working", *, host="agyhost", substate="", detail="",
-         agents=0, agy=1, turn_unwritten=False, user="dev"):
-    return {
-        "name": name,
-        "state": state,
-        "substate": substate,
-        "detail": detail,
-        "agents": agents,
-        "agy": agy,
-        "host": host,
-        "user": user,
-        "turn_unwritten": turn_unwritten,
-    }
+class Session:
+    def __init__(self, ns, name, cid):
+        self.ns, self.cid, self.step = ns, cid, 0
+        d = ns.home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs"
+        d.mkdir(parents=True)
+        self.path = d / "transcript_full.jsonl"
+        self.path.touch()
+        self.row = {"name": name, "agy": 1, "host": "box", "conversation_id": cid, "state": "working", "substate": "",
+                    "detail": "", "agents": 0, "tasks": 0, "since_s": 0, "turn_end": None}
+        ns.rows.append(self.row)
+
+    def line(self, at, source, typ, status="DONE", **e):
+        self.step += 1
+        stamp = datetime.fromtimestamp(T0 + at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(self.path, "a") as f:
+            f.write(json.dumps({"step_index": self.step, "source": source, "type": typ, "status": status,
+                                "created_at": stamp, **e}) + "\n")
+        return self
+
+    def human(self, at, text="do it"):
+        self.row.update(state="working", substate="")
+        return self.line(at, "USER_EXPLICIT", "USER_INPUT", content=f"<USER_REQUEST>\n{text}\n</USER_REQUEST>")
+
+    def tool(self, at, name="run_command", result="DONE"):
+        self.line(at, "MODEL", "PLANNER_RESPONSE", tool_calls=[{"name": name, "args": {}}])
+        return self.line(at, "MODEL", "GENERIC", result, content="Created At: x\nout")
+
+    def say(self, at, text, state="done", **row):
+        self.row.update(state=state, **row)
+        return self.line(at, "MODEL", "PLANNER_RESPONSE", content=text)
+
+    def wake(self, at, sender=None, prio="HIGH"):
+        return self.line(at, "SYSTEM", "SYSTEM_MESSAGE", content=WAKE.format(sender or f"{self.cid}/task-7", prio, "Task ended"))
 
 
-def _setup_ntfy(monkeypatch):
-    posted = []
-
-    async def fake_post(http, title, priority, tags, body, now, muted_until):
-        posted.append((title, priority, tags, body))
-        return True, muted_until
-
-    monkeypatch.setattr(serve, "NTFY_TOPIC", "test-topic")
-    monkeypatch.setattr(serve, "NOTIFY_COOLDOWN_SECS", 0)
-    monkeypatch.setattr(serve, "_post_ntfy", fake_post)
+@pytest.fixture
+def box(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLANKER_DATA", str(tmp_path / "data"))
     monkeypatch.delenv("CLANKER_NTFY_MUTE", raising=False)
     monkeypatch.delenv("CLANKER_AGY_NTFY_MUTE", raising=False)
-    return posted
+    ns = types.SimpleNamespace(home=tmp_path / "home", rows=[], down=[], posted=[], links=[], deliver=True, asked=0)
+
+    def run(host, script, timeout=10, **kw):
+        ns.asked += 1
+        if ns.down:
+            raise remote.RemoteError("no answer")
+        return subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
+                              env=dict(os.environ, HOME=str(ns.home)))
+
+    async def snapshot(max_age=4.0):
+        return ([] if ns.down else json.loads(json.dumps(ns.rows))), [], ns.down
+
+    async def post(http, title, prio, tags, body, now, muted_until, agent="cc", click=None):
+        ns.posted.append((title, body))
+        ns.links.append(click)
+        return ns.deliver, muted_until
+
+    monkeypatch.setattr(remote, "run", run)
+    monkeypatch.setattr(remote, "hosts", lambda: {"box": {"name": "box", "agent": "agy", "user": "u"}})
+    monkeypatch.setattr(agypings, "WAIT_SECS", 0)
+    monkeypatch.setattr(agypings, "SETTLE_WAIT_SECS", 0)
+    monkeypatch.setattr(serve, "NTFY_TOPIC", "t")
+    monkeypatch.setattr(serve, "BASE_URL", "https://dash.example")
+    monkeypatch.setattr(serve, "_agy_snapshot", snapshot)
+    monkeypatch.setattr(serve, "_send_ntfy", post)
+    monkeypatch.setattr(serve, "_monitor_local_snapshot", lambda: ([], []))
+    monkeypatch.setattr(serve, "read_session_registry", lambda *a: [])
+    pingledger.Ledger(now=T0).close()
+
+    def start():
+        ns.agy, ns.cc = serve.AgyNotifier(), serve.CcNotifier()
+
+    def tick(at):
+        async def both():
+            await ns.agy.tick(clock=lambda: T0 + at)
+            await ns.cc.tick(None, clock=lambda: T0 + at)
+        asyncio.run(both())
+
+    ns.start, ns.tick = start, tick
+    ns.titles = lambda: [t for t, _b in ns.posted]
+    start()
+    return ns
 
 
-# ── Pure notification crafting ──────────────────────────────────────────────
-
-def test_craft_agy_notification_every_state():
-    # decision with tool detail
-    t, p, tag, b = serve._craft_agy_notification(
-        _row("e3n-agy", "decision", detail="run_command: rm -rf build/")
-    )
-    assert (t, p, tag, b) == ("e3n-agy: decision needed", "high", "warning", "run_command: rm -rf build/")
-
-    # decision with empty detail -> default body
-    t, p, tag, b = serve._craft_agy_notification(_row("e3n-agy", "decision"))
-    assert (t, p, tag, b) == ("e3n-agy: decision needed", "high", "warning", "tool confirmation pending")
-
-    # decision authenticating -> sign in required
-    t, p, tag, b = serve._craft_agy_notification(
-        _row("e3n-agy", "decision", substate="authenticating")
-    )
-    assert (t, p, tag, b) == ("e3n-agy: decision needed", "high", "warning", "sign in required")
-
-    # limit
-    t, p, tag, b = serve._craft_agy_notification(_row("e3n-agy", "limit", detail="resets in 2h"))
-    assert (t, p, tag, b) == ("e3n-agy: usage limit hit", "high", "hourglass", "resets in 2h")
-    assert serve._craft_agy_notification(_row("e3n-agy", "limit"))[3] == "quota/rate limit reached"
-
-    # error
-    t, p, tag, b = serve._craft_agy_notification(_row("e3n-agy", "error", detail="503 overloaded"))
-    assert (t, p, tag, b) == ("e3n-agy: erroring", "high", "rotating_light", "503 overloaded")
-    assert serve._craft_agy_notification(_row("e3n-agy", "error"))[3] == "agent error"
-
-    # waiting + question substate
-    t, p, tag, b = serve._craft_agy_notification(
-        _row("e3n-agy", "waiting", substate="question", detail="Ship this PR?")
-    )
-    assert (t, p, tag, b) == ("e3n-agy: asks you", "high", "question", "Ship this PR?")
-
-    # waiting + detail ending with '?'
-    t, p, tag, b = serve._craft_agy_notification(
-        _row("e3n-agy", "waiting", detail="Which branch should I push?")
-    )
-    assert (t, p, tag, b) == ("e3n-agy: asks you", "high", "question", "Which branch should I push?")
-
-    # waiting + canceled
-    t, p, tag, b = serve._craft_agy_notification(
-        _row("e3n-agy", "waiting", substate="canceled", detail="Canceled by operator")
-    )
-    assert (t, p, tag, b) == ("e3n-agy: interrupted", "default", "stop_sign", "Canceled by operator")
-
-    # done
-    t, p, tag, b = serve._craft_agy_notification(
-        _row("e3n-agy", "done", detail="All 42 tests passed.")
-    )
-    assert (t, p, tag, b) == ("e3n-agy: finished — your turn", "default", "white_check_mark", "All 42 tests passed.")
-
-    # plain waiting without detail
-    t, p, tag, b = serve._craft_agy_notification(_row("e3n-agy", "waiting"))
-    assert (t, p, tag, b) == ("e3n-agy: finished — your turn", "default", "white_check_mark", "ready for next prompt")
+def test_your_message_is_answered_at_once_and_the_ping_opens_the_session(box):
+    s = Session(box, "p-agy", "c1").human(1).tool(2)
+    box.tick(3)
+    assert box.posted == []
+    s.say(5, "All **done**.")
+    box.tick(6)
+    box.tick(30)
+    assert box.posted == [("p-agy finished — your turn", "All done.")]
+    assert box.links == ["https://dash.example/#s=p-agy"]
 
 
-# ── Lifecycle tests via _monitor_agy_step ───────────────────────────────────
-
-def test_restart_seeding_never_spams_stale_rest_states(monkeypatch):
-    posted = _setup_ntfy(monkeypatch)
-    st = serve._new_agy_monitor_state()
-    gate = PingGate()
-    rows = [
-        _row("s-done", "done", detail="old work"),
-        _row("s-wait", "waiting", substate="question", detail="old q?"),
-        _row("s-dec", "decision", detail="old perm"),
-        _row("s-err", "error", detail="old err"),
-        _row("s-lim", "limit", detail="old lim"),
-    ]
-    asyncio.run(serve._monitor_agy_step(rows, [], 100.0, st, gate, None, 0.0))
-    asyncio.run(serve._monitor_agy_step(rows, [], 200.0, st, gate, None, 0.0))
-    assert posted == []
+def test_an_answer_while_work_goes_on_and_the_end_of_all_work(box):
+    s = Session(box, "p-agy", "c1").human(1).tool(2, result="RUNNING")
+    s.say(4, "Started the tests.", state="working", substate="tasks", tasks=1)
+    box.tick(5)
+    assert box.titles() == ["p-agy answered — work goes on"]
+    s.wake(60).say(62, "One of two is through.", state="working", substate="tasks", tasks=1)
+    box.tick(63)
+    box.tick(80)
+    assert len(box.posted) == 1                             # it goes on by itself
+    s.wake(100).say(102, "All green.", state="done", substate="", tasks=0)
+    box.tick(103)
+    assert len(box.posted) == 1                             # settling
+    box.tick(116)
+    assert box.titles()[1:] == ["p-agy finished — your turn"]
 
 
-def test_working_to_done_debounces_12s_and_rearms(monkeypatch):
-    posted = _setup_ntfy(monkeypatch)
-    st = serve._new_agy_monitor_state()
-    gate = PingGate()
-
-    # Witnessed working first
-    asyncio.run(serve._monitor_agy_step([_row("a1", "working")], [], 100.0, st, gate, None, 0.0))
-    # Enters done at t=105
-    asyncio.run(serve._monitor_agy_step([_row("a1", "done", detail="build ok")], [], 105.0, st, gate, None, 0.0))
-    # Still under 12s at t=116
-    asyncio.run(serve._monitor_agy_step([_row("a1", "done", detail="build ok")], [], 116.0, st, gate, None, 0.0))
-    assert posted == []
-    # Crosses 12s at t=117 -> fires once
-    asyncio.run(serve._monitor_agy_step([_row("a1", "done", detail="build ok")], [], 117.0, st, gate, None, 0.0))
-    assert len(posted) == 1
-    assert posted[0][0] == "a1: finished — your turn"
-    assert posted[0][3] == "build ok"
-    # Stays silent while still done
-    asyncio.run(serve._monitor_agy_step([_row("a1", "done", detail="build ok")], [], 140.0, st, gate, None, 0.0))
-    assert len(posted) == 1
-    # Works again, then finishes a second task with new detail -> re-armed!
-    asyncio.run(serve._monitor_agy_step([_row("a1", "working")], [], 150.0, st, gate, None, 0.0))
-    asyncio.run(serve._monitor_agy_step([_row("a1", "done", detail="deploy ok")], [], 155.0, st, gate, None, 0.0))
-    asyncio.run(serve._monitor_agy_step([_row("a1", "done", detail="deploy ok")], [], 168.0, st, gate, None, 0.0))
-    assert len(posted) == 2
-    assert posted[1][3] == "deploy ok"
+def test_a_question_after_a_wake_comes_once(box):
+    s = Session(box, "p-agy", "c1").human(1).say(2, "I start.")
+    box.tick(3)
+    for at in (50, 100):
+        s.wake(at, sender="other-conversation").say(at + 2, "Shall I deploy the build to the box?", state="waiting")
+        box.tick(at + 3)
+        box.tick(at + 20)
+    assert box.titles() == ["p-agy finished — your turn", "p-agy: asks you"]
 
 
-def test_working_to_urgent_decision_error_limit_fires_immediately(monkeypatch):
-    posted = _setup_ntfy(monkeypatch)
-    st = serve._new_agy_monitor_state()
-    gate = PingGate()
-
-    asyncio.run(serve._monitor_agy_step(
-        [_row("d1", "working"), _row("e1", "working"), _row("l1", "working")],
-        [], 100.0, st, gate, None, 0.0,
-    ))
-    asyncio.run(serve._monitor_agy_step(
-        [
-            _row("d1", "decision", detail="run_command: git push"),
-            _row("e1", "error", detail="500 internal error"),
-            _row("l1", "limit", detail="daily cap"),
-        ],
-        [], 101.0, st, gate, None, 0.0,
-    ))
-    titles = [p[0] for p in posted]
-    assert titles == [
-        "d1: decision needed",
-        "e1: erroring",
-        "l1: usage limit hit",
-    ]
+def test_a_dialog_pings_once_also_after_a_restart(box):
+    s = Session(box, "p-agy", "c1").human(1)
+    s.line(2, "MODEL", "PLANNER_RESPONSE", tool_calls=[{"name": "ask_question", "args": {}}])
+    s.row.update(state="decision", detail="Which one?")
+    box.tick(3)
+    box.start()
+    box.tick(60)
+    assert box.posted == [("p-agy: decision needed", "Which one?")]
 
 
-def test_mid_idle_escalation_from_done_to_decision_and_error(monkeypatch):
-    posted = _setup_ntfy(monkeypatch)
-    st = serve._new_agy_monitor_state()
-    gate = PingGate()
-
-    # Seeded at rest (done) on restart — no initial spam
-    asyncio.run(serve._monitor_agy_step([_row("s1", "done", detail="ready")], [], 100.0, st, gate, None, 0.0))
-    assert posted == []
-
-    # Later a background subagent requests confirmation while parent was already idle
-    asyncio.run(serve._monitor_agy_step(
-        [_row("s1", "decision", detail="subagent waiting: approve tool")],
-        [], 110.0, st, gate, None, 0.0,
-    ))
-    assert len(posted) == 1
-    assert posted[0][0] == "s1: decision needed"
-    assert "subagent waiting" in posted[0][3]
-
-    # Same decision state does not re-fire
-    asyncio.run(serve._monitor_agy_step(
-        [_row("s1", "decision", detail="subagent waiting: approve tool")],
-        [], 115.0, st, gate, None, 0.0,
-    ))
-    assert len(posted) == 1
-
-    # Escalating from decision to error fires immediately
-    asyncio.run(serve._monitor_agy_step(
-        [_row("s1", "error", detail="auth token expired")],
-        [], 120.0, st, gate, None, 0.0,
-    ))
-    assert len(posted) == 2
-    assert posted[1][0] == "s1: erroring"
+def test_limit_error_and_your_own_stop(box):
+    a, b, c = (Session(box, f"{n}-agy", f"c{n}").human(1) for n in "abc")
+    a.line(2, "SYSTEM", "ERROR_MESSAGE", error="API error (attempt 1): You have exhausted your capacity. Your quota resets")
+    a.row["state"] = "limit"
+    b.line(2, "MODEL", "PLANNER_RESPONSE", "ERROR", error="stream reading error")
+    b.row["state"] = "error"
+    c.line(2, "MODEL", "PLANNER_RESPONSE", "CANCELED")
+    c.row["state"] = "waiting"
+    box.tick(3)
+    assert sorted(box.titles()) == ["a-agy: usage limit hit", "b-agy: erroring"]
 
 
-def test_turn_unwritten_holds_notification_until_flushed_or_timeout(monkeypatch):
-    posted = _setup_ntfy(monkeypatch)
-    st = serve._new_agy_monitor_state()
-    gate = PingGate()
-
-    asyncio.run(serve._monitor_agy_step(
-        [_row("f1", "working"), _row("f2", "working")], [], 100.0, st, gate, None, 0.0
-    ))
-    # Both settle at t=110 with unwritten transcripts
-    asyncio.run(serve._monitor_agy_step(
-        [_row("f1", "done", turn_unwritten=True), _row("f2", "done", turn_unwritten=True)],
-        [], 110.0, st, gate, None, 0.0,
-    ))
-    # Past 12s debounce (t=130), still held because turn_unwritten=True
-    asyncio.run(serve._monitor_agy_step(
-        [_row("f1", "done", turn_unwritten=True), _row("f2", "done", turn_unwritten=True)],
-        [], 130.0, st, gate, None, 0.0,
-    ))
-    assert posted == []
-
-    # f1 flushes its transcript at t=135 -> fires with real question
-    asyncio.run(serve._monitor_agy_step(
-        [
-            _row("f1", "waiting", substate="question", detail="Approve deploy?", turn_unwritten=False),
-            _row("f2", "done", turn_unwritten=True),
-        ],
-        [], 135.0, st, gate, None, 0.0,
-    ))
-    assert len(posted) == 1
-    assert posted[0][0] == "f1: asks you" and posted[0][3] == "Approve deploy?"
-
-    # f2 hits NOTIFY_FLUSH_SECS (45s) at t=155 -> releases hold so ping is never lost
-    asyncio.run(serve._monitor_agy_step(
-        [
-            _row("f1", "waiting", substate="question", detail="Approve deploy?", turn_unwritten=False),
-            _row("f2", "done", turn_unwritten=True),
-        ],
-        [], 110.0 + serve.NOTIFY_FLUSH_SECS, st, gate, None, 0.0,
-    ))
-    assert len(posted) == 2
-    assert posted[1][0] == "f2: finished — your turn"
+def test_an_error_that_agy_tries_again_is_silent(box):
+    s = Session(box, "p-agy", "c1").human(1).line(2, "SYSTEM", "ERROR_MESSAGE", error="API error (attempt 1): reset by peer")
+    box.tick(3)
+    box.tick(200)                                           # still "working": it tries again
+    assert box.posted == []
+    s.say(210, "Done.")
+    box.tick(211)
+    assert box.titles() == ["p-agy finished — your turn"]
 
 
-def test_unreachable_host_freezes_bookkeeping_no_false_vanish(monkeypatch):
-    posted = _setup_ntfy(monkeypatch)
-    st = serve._new_agy_monitor_state()
-    gate = PingGate()
-
-    # Working on agybox
-    asyncio.run(serve._monitor_agy_step(
-        [_row("job-agy", "working", host="agybox")], [], 100.0, st, gate, None, 0.0
-    ))
-    # SSH blip: agybox is in down list, rows list is empty!
-    asyncio.run(serve._monitor_agy_step(
-        [], [{"host": "agybox", "error": "Connection timed out"}], 105.0, st, gate, None, 0.0
-    ))
-    assert posted == []
-    assert st["prev_state"].get("job-agy") == "working"  # frozen, not popped!
-
-    # Host recovers and session is now done -> normal debounce fires!
-    asyncio.run(serve._monitor_agy_step(
-        [_row("job-agy", "done", host="agybox", detail="finished cleanly")], [], 110.0, st, gate, None, 0.0
-    ))
-    asyncio.run(serve._monitor_agy_step(
-        [_row("job-agy", "done", host="agybox", detail="finished cleanly")], [], 125.0, st, gate, None, 0.0
-    ))
-    assert len(posted) == 1
-    assert posted[0][0] == "job-agy: finished — your turn"
+def test_a_turn_that_ended_while_the_dashboard_was_off_and_a_failed_send(box):
+    s = Session(box, "p-agy", "c1").human(1)
+    box.tick(2)
+    s.say(40, "Finished meanwhile.")
+    box.deliver = False
+    box.start()
+    box.tick(50)
+    box.deliver = True
+    box.start()                                             # a due ping is on disk
+    box.tick(80)
+    assert box.titles() == ["p-agy finished — your turn"] * 2
+    box.tick(200)
+    assert len(box.posted) == 2
 
 
-def test_reachable_mid_work_vanish_alerts_single_and_aggregate(monkeypatch):
-    posted = _setup_ntfy(monkeypatch)
-    st = serve._new_agy_monitor_state()
-    gate = PingGate()
-
-    # Single vanish on reachable host
-    asyncio.run(serve._monitor_agy_step(
-        [_row("crash-agy", "working", host="agybox"), _row("idle-agy", "done", host="agybox")],
-        [], 100.0, st, gate, None, 0.0,
-    ))
-    asyncio.run(serve._monitor_agy_step([], [], 105.0, st, gate, None, 0.0))
-    assert len(posted) == 1
-    assert posted[0][0] == "crash-agy vanished mid-work"
-    assert posted[0][1] == "high" and posted[0][2] == "skull"
-
-    # Multiple working sessions vanish together -> one aggregated alert
-    asyncio.run(serve._monitor_agy_step(
-        [_row("w1-agy", "working", host="agybox"), _row("w2-agy", "working", host="agybox")],
-        [], 200.0, st, gate, None, 0.0,
-    ))
-    asyncio.run(serve._monitor_agy_step([], [], 205.0, st, gate, None, 0.0))
-    assert len(posted) == 2
-    assert posted[1][0] == "2 agy sessions vanished mid-work"
-    assert "w1-agy" in posted[1][3] and "w2-agy" in posted[1][3]
+def test_old_turns_of_a_conversation_that_is_new_here_are_no_news(box):
+    Session(box, "p-agy", "c1").human(-500).say(-400, "Old.")
+    box.tick(1)
+    assert box.posted == []
 
 
-def test_in_place_rename_rekeys_without_false_vanish(monkeypatch):
-    posted = _setup_ntfy(monkeypatch)
-    st = serve._new_agy_monitor_state()
-    gate = PingGate()
-
-    asyncio.run(serve._monitor_agy_step(
-        [_row("old-agy", "working", host="agybox")], [], 100.0, st, gate, None, 0.0
-    ))
-    # Simulate in-place rename old-agy -> new-agy
-    monkeypatch.setattr(serve, "_renamed_to", lambda name, live=None: "new-agy" if name == "old-agy" else name)
-    asyncio.run(serve._monitor_agy_step(
-        [_row("new-agy", "done", host="agybox", detail="renamed done")], [], 105.0, st, gate, None, 0.0
-    ))
-    # No vanished-mid-work alert!
-    assert posted == []
-    # Debounce completes under the new name
-    asyncio.run(serve._monitor_agy_step(
-        [_row("new-agy", "done", host="agybox", detail="renamed done")], [], 120.0, st, gate, None, 0.0
-    ))
-    assert len(posted) == 1
-    assert posted[0][0] == "new-agy: finished — your turn"
+def test_a_host_that_does_not_answer_says_nothing_and_loses_nothing(box):
+    s = Session(box, "p-agy", "c1").human(1)
+    box.tick(2)
+    box.down = [{"host": "box", "error": "no answer"}]
+    s.say(10, "Done.")
+    box.tick(11)
+    assert box.posted == []
+    box.down = []
+    box.tick(60)
+    assert box.titles() == ["p-agy finished — your turn"]
+    s.human(70)
+    box.tick(71)
+    box.rows.clear()
+    box.tick(80)
+    assert box.titles()[1:] == ["p-agy vanished mid-work"]
 
 
-def test_subagent_working_holds_off_done_and_emits_fanout(monkeypatch):
-    posted = _setup_ntfy(monkeypatch)
-    st = serve._new_agy_monitor_state()
-    gate = PingGate()
-
-    # Transition from idle to working with subagents
-    asyncio.run(serve._monitor_agy_step(
-        [_row("sub-agy", "done")], [], 100.0, st, gate, None, 0.0
-    ))
-    asyncio.run(serve._monitor_agy_step(
-        [_row("sub-agy", "working", substate="subagents", agents=2, detail="2 subagents running: audit")],
-        [], 110.0, st, gate, None, 0.0,
-    ))
-    assert len(posted) == 1
-    assert posted[0][0] == "sub-agy: 2 agent(s) fanned out"
-    assert posted[0][1] == "low"
-
-    # Continues working with subagents -> no duplicate fan-out, no premature done
-    asyncio.run(serve._monitor_agy_step(
-        [_row("sub-agy", "working", substate="subagents", agents=2, detail="2 subagents running: audit")],
-        [], 140.0, st, gate, None, 0.0,
-    ))
-    assert len(posted) == 1
-
-    # Subagents complete -> done -> notifies after debounce
-    asyncio.run(serve._monitor_agy_step(
-        [_row("sub-agy", "done", detail="all subagents merged")], [], 150.0, st, gate, None, 0.0
-    ))
-    asyncio.run(serve._monitor_agy_step(
-        [_row("sub-agy", "done", detail="all subagents merged")], [], 165.0, st, gate, None, 0.0
-    ))
-    assert len(posted) == 2
-    assert posted[1][0] == "sub-agy: finished — your turn"
-
-
-def test_clanker_agy_ntfy_mute_fallback_and_override(monkeypatch):
-    posted = _setup_ntfy(monkeypatch)
-    gate = PingGate()
-
-    # 1. CLANKER_AGY_NTFY_MUTE unset -> inherits CLANKER_NTFY_MUTE
-    monkeypatch.setenv("CLANKER_NTFY_MUTE", "your turn|fanned out")
-    assert serve._ntfy_muted("p-agy: finished — your turn", agent="agy") is True
-    assert serve._ntfy_muted("p-agy: decision needed", agent="agy") is False
-
-    st = serve._new_agy_monitor_state()
-    asyncio.run(serve._monitor_agy_step([_row("m1", "working")], [], 100.0, st, gate, None, 0.0))
-    asyncio.run(serve._monitor_agy_step([_row("m1", "done", detail="ok")], [], 105.0, st, gate, None, 0.0))
-    asyncio.run(serve._monitor_agy_step([_row("m1", "done", detail="ok")], [], 120.0, st, gate, None, 0.0))
-    assert posted == []  # muted via fallback CLANKER_NTFY_MUTE
-
-    # 2. CLANKER_AGY_NTFY_MUTE="" explicitly unmutes agy even while cc stays muted
+def test_agy_has_its_own_mute(box, monkeypatch):
+    monkeypatch.setenv("CLANKER_NTFY_MUTE", "your turn")
+    s = Session(box, "p-agy", "c1").human(1).say(2, "Done.")
+    box.tick(3)
+    assert box.posted == []
     monkeypatch.setenv("CLANKER_AGY_NTFY_MUTE", "")
-    assert serve._ntfy_muted("p-cc finished — your turn", agent="cc") is True
-    assert serve._ntfy_muted("p-agy: finished — your turn", agent="agy") is False
+    s.human(10).say(11, "Done again.")
+    box.tick(12)
+    assert box.titles() == ["p-agy finished — your turn"]
 
-    st2 = serve._new_agy_monitor_state()
-    asyncio.run(serve._monitor_agy_step([_row("m2", "working")], [], 200.0, st2, gate, None, 0.0))
-    asyncio.run(serve._monitor_agy_step([_row("m2", "done", detail="ok2")], [], 205.0, st2, gate, None, 0.0))
-    asyncio.run(serve._monitor_agy_step([_row("m2", "done", detail="ok2")], [], 220.0, st2, gate, None, 0.0))
-    assert len(posted) == 1
-    assert posted[0][0] == "m2: finished — your turn"
 
-    # 3. CLANKER_AGY_NTFY_MUTE custom regex overrides CLANKER_NTFY_MUTE
-    monkeypatch.setenv("CLANKER_NTFY_MUTE", "")
-    monkeypatch.setenv("CLANKER_AGY_NTFY_MUTE", "interrupted")
-    assert serve._ntfy_muted("p-agy: interrupted", agent="agy") is True
-    assert serve._ntfy_muted("p-agy: finished — your turn", agent="agy") is False
+def test_the_watchdog_finds_a_turn_that_the_reader_did_not_see(box, monkeypatch):
+    s = Session(box, "p-agy", "c1").human(1)
+    box.tick(2)
+    monkeypatch.setattr(agypings, "feed", lambda st, r, cid: [])       # blind: the format changed
+    s.say(10, "Done.")
+    stamp = datetime.fromtimestamp(T0 + 10, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    s.row["turn_end"] = [stamp, 3]
+    for at in (11, 200):
+        box.tick(at)
+    led = pingledger.Ledger()
+    assert [m[1:] for m in agypings.check(led, box.rows, T0 + 200)] == [
+        ("p-agy", "finished a turn that the notifier did not see")]
+    assert agypings.check(led, box.rows, T0 + 500)[-1][1] == "agy notifier"      # its heartbeat stopped
+    led.close()
