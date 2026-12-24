@@ -33,9 +33,9 @@ END = "# ---- end of hook-error log"
 
 
 def distributed_hooks():
-    """Every file sync installs that is a hook (the harness README is a document)."""
+    """Every hook that sync installs, here or on an agy host (the harness README is a document)."""
     out = [os.path.join(HOOKS, n) for n in synccmd.REPO_RUN]
-    out.append(os.path.join(HOOKS, "context-gauge.py"))
+    out += [os.path.join(HOOKS, "context-gauge.py"), os.path.join(HOOKS, "agy-hook.py")]
     for n in sorted(os.listdir(HARNESS)):
         p = os.path.join(HARNESS, n)
         if os.path.isfile(p) and n.endswith((".sh", ".py")):

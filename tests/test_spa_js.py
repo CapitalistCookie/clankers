@@ -93,11 +93,13 @@ def test_self_hosted_fonts_and_lazy_vendor_assets():
     assert "/vendor/xterm.min.css" not in live_html
     assert "/vendor/marked.min.js" not in live_html
     assert "/vendor/purify.min.js" not in live_html
+    assert "/vendor/highlight.min.js" not in live_html
 
     # Exact modular load order
     expected = [
         "/app/utils.js",
         "/app/livewatch.js",
+        "/app/highlight.js",
         "/app/reader.js",
         "/app/sysmon.js",
         "/app/tiled.js",

@@ -216,6 +216,28 @@ def test_a_host_that_does_not_answer_says_nothing_and_loses_nothing(box):
     assert box.titles()[1:] == ["p-agy vanished mid-work"]
 
 
+def test_a_fan_out_is_told_once(box):
+    """From agy's status line payload (its document: a subagent's status is running or completed) to the phone."""
+    import agy
+    s = Session(box, "p-agy", "c1").human(1)
+
+    def payload(*status):
+        pane = {"session": "p-agy", "pane_id": "%1", "pane_pid": 10, "command": "agy", "attached": False, "path": "/p",
+                "created": 1, "tag": "agy", "start": "/p", "project": ""}
+        st = {"at": 200, "pane": "%1", "state": {"agent_state": "idle", "conversation_id": "c1", "subagents": [
+            {"status": x, "name": "self", "role": "Track %d" % i} for i, x in enumerate(status)]}}
+        s.row.update(agy.rows(now=210, reads=[{"host": {"name": "box", "user": "u", "projects": {"p": "/p"}}, "user": "u", "error": None,
+                                               "projects": {}, "panes": [pane], "states": [st], "turns": {}}])[0][0], state="working")
+
+    box.tick(2)
+    payload("running", "running", "completed")
+    box.tick(3)
+    payload("running", "completed", "completed")
+    box.tick(4)
+    (title, body), = box.posted
+    assert title == "p-agy: 2 agent(s) fanned out" and "Track 0" in body
+
+
 def test_agy_has_its_own_mute(box, monkeypatch):
     monkeypatch.setenv("CLANKER_NTFY_MUTE", "your turn")
     s = Session(box, "p-agy", "c1").human(1).say(2, "Done.")

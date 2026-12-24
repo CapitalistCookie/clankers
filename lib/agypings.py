@@ -15,6 +15,7 @@ import json
 import re
 import zlib
 
+import agyhost
 import ccpings
 import remote
 import turns
@@ -174,6 +175,7 @@ class Watcher:
         self.readers = {p: r for p, r in ledger.readers().items() if p.startswith(PREFIX)}
         self.saved, self.fresh, self.ticked = {}, set(), 0.0
         self.since = max(ledger.meta("installed_at"), (ledger.meta("agy_tick_at") or ledger.meta("tick_at") or 0) - 60)
+        self.notices = {}                        # host -> the version of the notices that it has
         self.prev, self.fanned = {}, set()       # name -> the last state seen; names told of a fan-out
 
     def _mine(self, rows, now):
@@ -201,6 +203,11 @@ class Watcher:
                 self.fresh.add(p)
             open_turn = open_turn or bool(known[2]["end"] or known[2]["ends"])
             by_host.setdefault(host, {})[cid] = known[2]["pos"]
+        for host in by_host:
+            try:
+                self.notices[host] = agyhost.push_notices(remote.hosts()[host], self.notices.get(host))
+            except (remote.RemoteError, OSError, KeyError) as e:
+                self.on_fault(host, e)
         if wait is None:
             wait = SETTLE_WAIT_SECS if open_turn else WAIT_SECS
         if len(by_host) > 1:

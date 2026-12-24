@@ -229,7 +229,11 @@ def first_read(path):
 
 # ─── ping or silence ──────────────────────────────────────────────────────────
 
+GOES_ON = "it goes on by itself"
+REPEAT_SECS = 300          # the same thing asked in other words so soon after is no news
+REMIND_SECS = 1800         # and the same question is told again after this
 _WORD = re.compile(r"[a-z0-9][\w'-]{2,}")
+_NAME = re.compile(r"\b(?:\d{1,2}|[B-HJ-Z])\b")       # "volume B", "step 4"
 _COMMON = frozenset("the and for you your that this with may can should shall could would will are is was were "
                     "has have had not but from into then than them they its it's when what which who how one two "
                     "any all still now yet need needs needed want waiting answer tell say reply please decision "
@@ -237,16 +241,20 @@ _COMMON = frozenset("the and for you your that this with may can should shall co
 
 
 def _words(text):
-    return sorted(set(_WORD.findall(text.lower())) - _COMMON)
+    return sorted((set(_WORD.findall(text.lower())) - _COMMON) | set(_NAME.findall(text)))
 
 
-def _asked_before(st, text):
-    """True when a wake repeats what an earlier one already asked since the operator last
-    wrote ("your approval is still open", every few minutes)."""
+def _asked_before(st, text, now, remind=REMIND_SECS):
+    """True when a wake repeats what was already told since the operator last wrote ("your
+    approval is still open", every few minutes). When in doubt it is news: on 2026-12-24
+    "Should I deploy web-input now?" was taken for "should I deploy this part, or wait?"."""
     new = set(_words(text))
     for old in st["asked"]:
-        both = new & set(old)
-        if not new or len(both) >= 0.5 * min(len(new), len(old) or 1):
+        was, at = (set(old["w"]), old["t"]) if isinstance(old, dict) else (set(old), 0.0)
+        both = len(new & was)
+        if now - at < REPEAT_SECS and both >= 0.8 * min(len(new), len(was)):
+            return True
+        if now - at < remind and both >= 0.8 * len(new | was):
             return True
     return False
 
@@ -259,6 +267,7 @@ def decide(turn, st, status, now):
     a wake whose last message needs the operator  -> ping, once per question
     a wake after which nothing runs any more      -> ping: all work is over
     any other wake                                -> silence: the session goes on by itself
+                                                     (until it stays quiet: ccpings._quiet)
 
     `status`: the registry's word for the session now ("busy" also means that agents run,
     "shell" that a background command does), None when it has ended.
@@ -268,9 +277,9 @@ def decide(turn, st, status, now):
     if turn["next"] == "human" or st["human_t"] > turn["t"]:
         return "skip", "the operator has written since", None, None
     if turn["err"]:
-        if not turn["human"] and _asked_before(st, turn["text"]):
+        if not turn["human"] and _asked_before(st, turn["text"], now, remind=float("inf")):
             return "skip", "the same error again", None, None
-        _remember(st, turn["text"])
+        _remember(st, turn["text"], now)
         return "ping", turn["err"], turn["err"], None
     ask = turns.asks(turn["text"]) or turns.needs_you(turn["text"])
     went_on = bool(turn["next"] or st["by"])         # the next turn has started
@@ -281,22 +290,22 @@ def decide(turn, st, status, now):
         running = went_on or bool(turn["agents"]) or status not in ("idle", "waiting", None)
         st["owed"] = running
         if ask:
-            _remember(st, ask)
+            _remember(st, ask, now)
         return "ping", "the operator's message is answered", "question" if ask else "answered" if running else "finished", ask
-    if ask and not _asked_before(st, ask):
-        _remember(st, ask)
+    if ask and not _asked_before(st, ask, now):
+        _remember(st, ask, now)
         return "ping", "it needs the operator", "question", ask
     if went_on:
-        return "skip", "it goes on by itself", None, None
+        return "skip", GOES_ON, None, None
     if age < SETTLE_SECS:
         return "wait", "settling", None, None
     if status not in ("idle", "waiting", None):
-        return "skip", "it goes on by itself", None, None
+        return "skip", GOES_ON, None, None
     if not st["owed"]:
         return "skip", f"woken by {turn['by']}, no work was open", None, None
     st["owed"] = False
     return "ping", "all work is over", "question" if ask else "finished", ask
 
 
-def _remember(st, text):
-    st["asked"] = (st["asked"] + [_words(text)])[-12:]
+def _remember(st, text, now):
+    st["asked"] = (st["asked"] + [{"w": _words(text), "t": now}])[-12:]

@@ -231,7 +231,7 @@ if [ -n "$pareto" ]; then
 fi
 
 # Telemetry: log every fire (silent or violating) to JSONL for efficacy tracking.
-LOG="$HOME/.claude/.self-improving-log.jsonl"
+LOG="${CLANKER_HOOK_LOG:-$HOME/.claude/.self-improving-log.jsonl}"
 session_id=$(printf '%s' "$input" | jq -r '.session_id // "unknown"' 2>/dev/null || echo unknown)
 ts=$(date -u +%FT%TZ)
 n="${#violations[@]}"

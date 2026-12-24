@@ -45,7 +45,8 @@ class Host:
                     f"    command: {os.path.join(FAKES, 'agy')}\n"
                     f"    projects:\n      model4301: {self.proj}\n")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "CLANKER_SESSION"))}
-        self.env.update(CLANKER_REGISTRY=self.reg, CLANKER_DATA=self.data, CLANKER_SSH=os.path.join(FAKES, "ssh"),
+        os.makedirs(j("me"), exist_ok=True)            # HOME of this side: clanker keeps ~/.tmux-startup.sh
+        self.env.update(HOME=j("me"), CLANKER_REGISTRY=self.reg, CLANKER_DATA=self.data, CLANKER_SSH=os.path.join(FAKES, "ssh"),
                         FAKE_SSH_HOME=self.home, FAKE_SSH_TMUX=self.tmux, FAKE_AGY_STATE=state,
                         CLANKER_PROJECT_ROOTS=j("local"), TMUX_TMPDIR=self.local_tmux)
         os.makedirs(self.local_tmux, exist_ok=True)
@@ -103,7 +104,7 @@ def test_sync_host_installs_the_statusline_and_keeps_other_settings(host):
     with open(os.path.join(d, "settings.json"), "w") as f:
         json.dump({"statusLine": {"type": "command", "command": "~/x.sh", "enabled": False}, "colorScheme": "dark"}, f)
     p = host.clanker("sync", "--host", "gemini")
-    assert p.returncode == 1 and "statusline script missing" in p.stderr
+    assert p.returncode == 1 and "statusline: missing clanker-statusline.py" in p.stderr
     p = host.clanker("sync", "--host", "gemini", "--apply")
     assert p.returncode == 0, p.stdout + p.stderr
     assert "installed the statusline" in p.stdout
@@ -119,35 +120,182 @@ def test_sync_host_installs_the_statusline_and_keeps_other_settings(host):
     assert p.returncode == 0 and "in sync" in p.stdout
 
 
-def test_sync_host_installs_the_brief_gate_and_keeps_other_hooks(host):
+def _agy_hook(host, event, **payload):
+    """Run the installed hook as agy does: the command of hooks.json through sh, the payload on stdin."""
+    entry = json.load(open(os.path.join(host.home, ".gemini", "config", "hooks.json")))["clanker"][event][0]
+    cmd = (entry.get("hooks") or [entry])[0]["command"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLANKER_", "CLAUDE_"))}
+    r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env={**env, "HOME": host.home}, timeout=60,
+                       input=json.dumps({"hookEventName": event, "conversationId": "c-1", "rootConversationId": "c-1",
+                                         "cwd": host.home, **payload}))
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout) if r.stdout.strip() else {}
+
+
+def test_sync_host_installs_the_hooks_and_keeps_other_hooks(host):
     d = os.path.join(host.home, ".gemini", "config")
     os.makedirs(d)
-    mine = {"lint": {"PostToolUse": [{"matcher": "edit_file", "hooks": [{"command": "./lint.sh"}]}]}}
+    mine = {"lint": {"PostToolUse": [{"matcher": "edit_file", "hooks": [{"command": "./lint.sh"}]}]},
+            "pareto-gate": {"Stop": [{"command": "python3 old.py"}]}}
     with open(os.path.join(d, "hooks.json"), "w") as f:
         json.dump(mine, f)
     p = host.clanker("sync", "--host", "gemini", "--apply")
-    assert p.returncode == 0 and "installed the brief gate" in p.stdout, p.stdout + p.stderr
+    assert p.returncode == 0 and "installed the hooks" in p.stdout, p.stdout + p.stderr
     hooks = json.load(open(os.path.join(d, "hooks.json")))
-    assert hooks["lint"] == mine["lint"] and hooks["clanker-brief-gate"]["PreToolUse"][0]["matcher"] == "invoke_subagent"
-    # as agy runs it: the command through sh, the payload on stdin
-    cmd = hooks["clanker-brief-gate"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert hooks["lint"] == mine["lint"]
+    assert hooks["pareto-gate"] == {**mine["pareto-gate"], "enabled": False}        # contained in the new one
     for prompt, want in (("Read the terms of use of the site.", "deny"), ("Fix the parser.", None)):
-        r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env={**os.environ, "HOME": host.home}, timeout=30,
-                           input=json.dumps({"toolCall": {"name": "invoke_subagent", "args": {"Subagents": [{"Prompt": prompt}]}}}))
-        assert r.returncode == 0 and json.loads(r.stdout).get("decision") == want, r.stderr
+        assert _agy_hook(host, "PreToolUse", toolCall={"name": "invoke_subagent", "args": {"Prompt": prompt}}).get("decision") == want
+    for cmd, want in (("tmux kill-server", "deny"), ("ls -la", None)):
+        assert _agy_hook(host, "PreToolUse", toolCall={"name": "run_command", "args": {"CommandLine": cmd}}).get("decision") == want
     settings = os.path.join(host.home, ".gemini", "antigravity-cli", "settings.json")
     before = os.stat(settings).st_mtime_ns
-    with open(os.path.join(d, "clanker-brief-gate.py"), "a") as f:
+    with open(os.path.join(d, "clanker", "tmux-server-guard.py"), "a") as f:
         f.write("# edited\n")
     p = host.clanker("sync", "--host", "gemini")
-    assert p.returncode == 1 and "brief gate script differs" in p.stderr
+    assert p.returncode == 1 and "tmux-server-guard.py differs from the repo" in p.stderr
     assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
     assert os.stat(settings).st_mtime_ns == before          # only what differs is written
+    assert host.clanker("sync", "--host", "gemini").returncode == 0
     with open(os.path.join(d, "hooks.json"), "w") as f:
         f.write("{broken")
     p = host.clanker("sync", "--host", "gemini", "--apply")
     assert p.returncode == 1 and "hooks.json not written" in p.stderr
     assert open(os.path.join(d, "hooks.json")).read() == "{broken"          # a file it cannot read is left alone
+
+
+def test_sync_host_replaces_the_gates_that_were_installed_before_and_none_runs_twice(host):
+    """The state of a host that got the pareto gate and the brief gate one by one, before this install."""
+    d = os.path.join(host.home, ".gemini", "config")
+    os.makedirs(os.path.join(d, "hooks"))
+    for src, to in (("pareto-gate.py", "hooks/pareto-gate.py"), ("subagent-delivery-gate.py", "clanker-brief-gate.py")):
+        with open(os.path.join(REPO, "hooks", "harness", src)) as f, open(os.path.join(d, to), "w") as g:
+            g.write(f.read())
+    run = lambda path: [{"type": "command", "command": f"python3 ~/.gemini/config/{path}", "timeout": 10}]
+    brief = lambda path: [{"matcher": "invoke_subagent", "hooks": run(path)}]
+    was = {"pareto-gate": {"Stop": run("hooks/pareto-gate.py"), "PreToolUse": brief("hooks/pareto-gate.py")},
+           "clanker-brief-gate": {"PreToolUse": brief("clanker-brief-gate.py")}, "lint": {"Stop": run("lint.py")}}
+    conf = os.path.join(d, "hooks.json")
+    with open(conf, "w") as f:
+        json.dump(was, f)
+
+    def denials(prompt):
+        """The answers of every hook that agy runs for a brief: all entries that are not switched off."""
+        out = []
+        for entry in json.load(open(conf)).values():
+            for m in entry.get("PreToolUse", []) if entry.get("enabled", True) else []:
+                if "invoke_subagent" in m["matcher"].split("|"):
+                    r = subprocess.run(["sh", "-c", m["hooks"][0]["command"]], capture_output=True, text=True, timeout=60,
+                                       env={**{k: v for k, v in os.environ.items() if not k.startswith(("CLANKER_", "CLAUDE_"))},
+                                            "HOME": host.home},
+                                       input=json.dumps({"hookEventName": "PreToolUse", "conversationId": "c-2", "rootConversationId": "c-2",
+                                                         "cwd": host.home, "toolCall": {"name": "invoke_subagent", "args": {"Prompt": prompt}}}))
+                    assert r.returncode == 0, r.stderr
+                    out.append(json.loads(r.stdout).get("decision") if r.stdout.strip() else None)
+        return out
+
+    legal, slow = "Read the terms of use of the site.", "Reduce the latency of the search."
+    assert sorted(denials(legal), key=str) == sorted(denials(slow), key=str) == [None, "deny"]      # two hooks, one denies
+    p = host.clanker("sync", "--host", "gemini")
+    assert p.returncode == 1 and "still runs pareto-gate, clanker-brief-gate" in p.stderr
+    assert json.load(open(conf)) == was                                                              # the check writes nothing
+    assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
+    now = json.load(open(conf))
+    assert denials(legal) == denials(slow) == ["deny"] and denials("Fix the parser.") == [None]      # one hook, with both gates
+    assert {k: v for k, v in now.items() if k != "clanker"} == {
+        **was, **{k: {**was[k], "enabled": False} for k in ("pareto-gate", "clanker-brief-gate")}}
+    baks = [f for f in os.listdir(d) if f.startswith("hooks.json.bak-clanker-")]
+    assert len(baks) == 1 and json.load(open(os.path.join(d, baks[0]))) == was
+    assert os.path.exists(os.path.join(d, "clanker-brief-gate.py")) and host.clanker("sync", "--host", "gemini").returncode == 0
+
+
+def test_sync_host_sends_the_gpu_gate_only_to_a_host_that_has_gpu_train(host):
+    """The gate logs in to the GPU host for each python command that names it. A host without gpu-train has no access."""
+    cc = os.path.join(host.tmp, "cc")
+    os.makedirs(cc)
+    with open(os.path.join(cc, "harness.env"), "w") as f:
+        f.write("export GPU_HOST=192.0.2.200\n")
+    host.env["CLANKER_CLAUDE_DIR"] = cc
+    d = os.path.join(host.home, ".gemini", "config", "clanker")
+    assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
+    assert "tmux-server-guard.py" in os.listdir(d) and not {"gpu-vm-guard.py", "harness.env"} & set(os.listdir(d))
+    ran = os.path.join(host.home, "ssh-ran")
+    os.makedirs(os.path.join(host.home, "bin"))
+    for name, text in (("ssh", f"touch {ran}; exit 255"), ("gpu-train", "exit 0")):
+        with open(os.path.join(host.home, "bin", name), "w") as f:
+            f.write("#!/bin/sh\n" + text + "\n")
+        os.chmod(f.name, 0o755)
+    host.env["PATH"] = os.path.join(host.home, "bin") + ":" + host.env["PATH"]
+    call = {"name": "run_command", "args": {"CommandLine": "python3 /data/x.py --host 192.0.2.200"}}
+    os.environ["PATH"], path = host.env["PATH"], os.environ["PATH"]
+    try:
+        assert _agy_hook(host, "PreToolUse", toolCall=call) == {} and not os.path.exists(ran)
+        p = host.clanker("sync", "--host", "gemini", "--apply")         # the program came: so does the gate
+        assert p.returncode == 0 and {"gpu-vm-guard.py", "harness.env"} <= set(os.listdir(d)), p.stderr
+        _agy_hook(host, "PreToolUse", toolCall=call)
+        assert os.path.exists(ran)
+    finally:
+        os.environ["PATH"] = path
+
+
+def test_the_boot_unit_brings_the_mapped_sessions_back_as_shells(host):
+    assert host.clanker("new", "agy", "model4301", "-d").returncode == 0           # no unit on the host yet
+    script = os.path.join(host.home, ".config", "clanker", "agy-sessions.sh")
+    assert not os.path.exists(script)
+    p = host.clanker("sync", "--host", "gemini")
+    assert p.returncode == 1 and "sessions: missing agy-sessions.sh, clanker-agy-sessions.service" in p.stderr
+    p = host.clanker("sync", "--host", "gemini", "--apply")
+    assert p.returncode == 0 and "installed the sessions" in p.stdout, p.stdout + p.stderr
+    assert host.clanker("sync", "--host", "gemini").returncode == 0
+    unit = open(os.path.join(host.home, ".config/systemd/user/clanker-agy-sessions.service")).read()
+    assert "ExecStart=/bin/bash %h/.config/clanker/agy-sessions.sh" in unit
+    assert host.clanker("new", "agy", "model4301", "two", "-d").returncode == 0     # `new` keeps the host's list
+    assert host.clanker("sync", "--host", "gemini").returncode == 0
+    host.remote_tmux("kill-server")
+    env = {k: v for k, v in host.env.items() if not k.startswith("TMUX")}
+    boot = lambda: subprocess.run(["/bin/bash", script], env={**env, "HOME": host.home, "TMUX_TMPDIR": host.tmux}, capture_output=True, text=True, timeout=40)
+    p = boot()
+    assert p.returncode == 0, p.stderr
+    panes = lambda: host.remote_tmux("list-panes", "-a", "-F", "#{session_name} #{pane_current_command} #{pane_current_path} #{pane_id}").stdout.splitlines()
+    first = panes()
+    assert [x.split()[:3] for x in first] == [["model4301-agy", "bash", host.proj], ["two-agy", "bash", host.proj]]
+    assert boot().returncode == 0 and panes() == first          # what is there stays
+    assert host.clanker("close", "two-agy", "-y", "--force").returncode == 0
+    assert "two-agy" not in open(script).read() and "model4301-agy" in open(script).read()
+    os.unlink(os.path.join(host.home, ".config/systemd/user/default.target.wants/clanker-agy-sessions.service"))
+    p = host.clanker("sync", "--host", "gemini")
+    assert p.returncode == 1 and "clanker-agy-sessions.service is disabled" in p.stderr
+
+
+def test_the_boot_script_lets_tmux_continuum_restore_first(host):
+    """continuum restores nothing when more is going on there than the start of the server: it counts the processes whose
+    command begins with "tmux"."""
+    d = os.path.join(host.home, ".tmux/plugins/tmux-continuum/scripts")
+    os.makedirs(d)
+    with open(os.path.join(d, "continuum_restore.sh"), "w") as f:
+        f.write('ps -o args= -p "$(tmux display -p "#{pid}")" > ~/server\nsleep 1\n'
+                '[ "$(tmux list-sessions | wc -l)" = 1 ] || exit\nsleep 2\n'
+                'for s in two-agy by-hand; do tmux new-session -d -s "$s" -c /; done\n')
+    with open(os.path.join(host.home, ".tmux.conf"), "w") as f:
+        f.write("run-shell -b 'bash ~/.tmux/plugins/tmux-continuum/scripts/continuum_restore.sh'\n")
+    for label in ((), ("two",), ("three",)):
+        assert host.clanker("new", "agy", "model4301", *label, "-d").returncode == 0
+    assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
+    host.remote_tmux("kill-server")
+    env = {k: v for k, v in host.env.items() if not k.startswith("TMUX")}
+    p = subprocess.run(["/bin/bash", os.path.join(host.home, ".config/clanker/agy-sessions.sh")], capture_output=True, text=True,
+                       timeout=60, env={**env, "HOME": host.home, "TMUX_TMPDIR": host.tmux})
+    assert p.returncode == 0, p.stderr
+    got = host.remote_tmux("list-panes", "-a", "-F", "#{session_name} #{pane_current_path}").stdout.split("\n")
+    assert sorted(x for x in got if x) == ["by-hand /", f"model4301-agy {host.proj}", f"three-agy {host.proj}", "two-agy /"]
+    assert open(os.path.join(host.home, "server")).read().startswith("/")         # started by its full path: not counted
+
+
+def test_sync_host_without_systemd_says_what_does_not_come_back(host):
+    host.env["FAKE_SYSTEMD"] = "offline"
+    p = host.clanker("sync", "--host", "gemini", "--apply")
+    assert p.returncode == 0 and "no systemd: after a reboot run clanker resurrect" in p.stdout
+    assert not os.path.exists(os.path.join(host.home, ".config/clanker/agy-sessions.sh"))
 
 
 def test_new_ls_close_round_trip(host):

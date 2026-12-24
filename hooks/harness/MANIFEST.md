@@ -38,7 +38,7 @@ by hand. It stops and tells you to use `--force`.
 | `context-gauge.sh` | PostToolUse `*`, timeout 10 s | The fast wrapper of the context gauge. It needs `context-gauge.py` in the same directory. It also gives a session its notices: see `session-notice.py`. |
 | `session-notice.py` | none (dependency) | `context-gauge.sh` runs it when the notices in `$CLANKER_DATA/notices` changed. It gives each session, and each of its subagents, the text of a notice one time. Tests: `tests/test_session_notice.py` in the repo root. |
 | `iron-law-check.sh` | Stop, `asyncRewake`, timeout 30 s | Blocks a success claim that has no evidence token. It has a `--selftest`. |
-| `pareto-gate.py` | none (dependency) | Global rule 35. `iron-law-check.sh` runs it on the final answer, and `subagent-delivery-gate.py` loads it for briefs: a gain or an order to tune must name speed, quality and space. The Antigravity CLI runs the same file as its own hook. Tests: `tests/test_pareto_gate.py`. |
+| `pareto-gate.py` | none (dependency) | Global rule 35. `iron-law-check.sh` runs it on the final answer, and `subagent-delivery-gate.py` loads it for briefs: a gain or an order to tune must name speed, quality and space. The Antigravity CLI runs the same file, see "Antigravity hosts". Tests: `tests/test_pareto_gate.py`. |
 | `last-assistant-msg.py` | none (dependency) | `iron-law-check.sh` uses it to read the last assistant message. |
 | `closure-claim-verifier.sh` | PostToolUse `Bash`, `if: Bash(git commit *)` | Warns when a commit claims a closure but shows no integration-test evidence. |
 | `post-build-review-reminder.sh` | PostToolUse `Bash`, `if: Bash(git *)` | Asks for comments and concerns after `git commit` or `git push`. |
@@ -75,6 +75,21 @@ CAUTION: Install the dispatcher together with its three Python gates. The dispat
 Python gate with `python3 <path>`. If the file is missing, `python3` exits with code 2, and the
 dispatcher blocks the command. If a Bash gate is missing, `bash` exits with code 127, and the
 dispatcher skips that gate.
+
+## Antigravity hosts
+
+`clanker sync --host <name>` copies hooks to the host of an Antigravity CLI (agy), in `~/.gemini/config/clanker/`. The list is
+`HOOK_FILES` in `lib/agy_setup.py`. `hooks/agy-hook.py` is the adapter: it gives agy's payload to these files and changes
+their answer into agy's. There is no second copy of a rule. `docs/ANTIGRAVITY.md` ("Sync") describes the install.
+
+- The adapter sets `CLANKER_HOOKS_DIR`, `CLANKER_DATA`, `CLANKER_HARNESS_ENV`, `CLANKER_REGISTRY` and `CLANKER_HOOK_LOG`. A hook that
+  reads one of these places must use the variable.
+- With `CLANKER_HOOKS_DIR` set, the dispatcher skips a gate that is not installed. The caution above does not apply there.
+- `watch-gate.py` gets agy's `schedule` as `CronCreate`. The adapter puts `schedule` and `DurationSeconds` in its text: when you
+  change the words `CronCreate` or `recurring: false` there, change the adapter too.
+- `subagent-tier-gate.py` gets agy's `invoke_subagent`. When it refuses, the adapter lets the call run and gives the agent a note.
+- `gpu-vm-guard.py` goes only to a host that has the program `gpu-train`. `check-compute.sh` goes to no host.
+- After a change of one of these files, run `tests/test_agy_hook.py`, and tell the operator to run `clanker sync --host <name>`.
 
 ## Tests
 

@@ -167,6 +167,8 @@ def scan(path, needles, rx, most, line_max):
 
 RESULT_TRUNC = 1500
 TEXT_MAX = 20000                 # a message of a person, or a note
+DIFF_ROWS = 200                  # rows of the changes that one tool made; the page says when there are more
+DIFF_LINE = 500                  # characters of one row
 
 def _tool_detail(block):
     inp = block.get("input") or {}
@@ -372,7 +374,11 @@ def parse_agy_line(d):
             for tc in raw_tcs:
                 if not isinstance(tc, dict):
                     continue
-                tools.append(_tool(tc.get("name") or "?", _agy_tool_detail(tc), _unjson(tc.get("args"))))
+                args, step = _unjson(tc.get("args")), d.get("step_index")
+                tools.append(_tool(tc.get("name") or "?", _agy_tool_detail(tc), args))
+                if isinstance(args, dict) and isinstance(step, int):
+                    more = _agy_files(tc.get("name"), args)         # its result is the step with this number
+                    tools[-1].update(dict(more, step=step + 1 + raw_tcs.index(tc)) if more else {})
         status = d.get("status")
         if status == "CANCELED":              # Esc: the operator stopped it
             return _note("You interrupted the agent", text, ts)
@@ -404,6 +410,7 @@ def parse_agy_line(d):
             "errors": 1 if is_err else 0,
             "bodies": [{"ok": not is_err, **_clip(body, RESULT_TRUNC)}],
             "tools": [],
+            **({"step": d["step_index"]} if isinstance(d.get("step_index"), int) else {}),
         }
 
     if src == "SYSTEM" and typ in ("SYSTEM_MESSAGE", "CHECKPOINT"):
@@ -431,6 +438,82 @@ def _result_body_text(content):
         return "\n".join((b.get("text") or "") if isinstance(b, dict) and b.get("type") == "text"
                          else "[non-text result]" for b in content)
     return "" if content is None else str(content)
+
+
+def _change(path, hunks, room):
+    """One changed file: {path, add, del, hunks: [{old, at, lines}]}, with `rows` (their full
+    number) when only the first `room` are here. `old` and `at` are the first line numbers."""
+    out, add, gone, rows = [], 0, 0, 0
+    for h in hunks:
+        lines = [x for x in h.get("lines") or [] if isinstance(x, str) and x[:1] in ("+", "-", " ")]
+        add += sum(x[0] == "+" for x in lines)
+        gone += sum(x[0] == "-" for x in lines)
+        shown = [x[:DIFF_LINE] for x in lines[:max(0, room - rows)]]
+        rows += len(lines)
+        if shown:
+            out.append({"old": h.get("oldStart") or 1, "at": h.get("newStart") or 1, "lines": shown})
+    d = {"path": path, "add": add, "del": gone, "hunks": out}
+    return dict(d, rows=rows) if rows > room else d
+
+
+def _agy_files(name, a):
+    """The same as _files() from the call of an agy tool; agy's result has only a sentence. `free`:
+    the line numbers count from the place of the edit, which the result may name."""
+    path = a.get("Path")
+    if not isinstance(path, str):
+        return {}
+    if name == "read_file":
+        return {"path": path}
+    if name == "write_file":
+        pairs = [("", a.get("Content"))]
+    elif name == "edit_file":
+        edits = _unjson(a.get("Edits"))
+        pairs = [(e.get("Target"), e.get("Replacement") or "") for e in (edits if isinstance(edits, list) else [a])
+                 if isinstance(e, dict)]
+    else:
+        return {}
+    hunks = [h for old, new in pairs if isinstance(old, str) and isinstance(new, str)
+             for h in _hunks(old.splitlines(), new.splitlines())]
+    if not hunks:
+        return {}
+    free = name == "edit_file" or bool(a.get("Append"))
+    return {"diffs": [dict(_change(path, hunks, DIFF_ROWS), **({"free": True} if free else {}))]}
+
+
+def _hunks(old, new):
+    """The changed lines with 3 lines around them, in the form of Claude's structuredPatch."""
+    if not old or len(old) + len(new) > 4 * DIFF_ROWS:           # a long comparison costs seconds
+        return [{"lines": ["-" + x for x in old] + ["+" + x for x in new]}] if old or new else []
+    import difflib
+    out = []
+    for ops in difflib.SequenceMatcher(None, old, new, autojunk=False).get_grouped_opcodes(3):
+        lines = []
+        for op, a, b, c, d in ops:
+            lines += [" " + x for x in old[a:b]] if op == "equal" else ["-" + x for x in old[a:b]] + ["+" + x for x in new[c:d]]
+        out.append({"oldStart": ops[0][1] + 1, "newStart": ops[0][3] + 1, "lines": lines})
+    return out
+
+
+def _files(r):
+    """What Claude keeps beside a tool's text (`toolUseResult`): {path} of a file that was read,
+    {diffs} of the files that a Bash command changed; with `edit` for the file of an Edit or Write."""
+    if not isinstance(r, dict):
+        return {}
+    if isinstance(r.get("file"), dict) and isinstance(r["file"].get("filePath"), str):
+        return {"path": r["file"]["filePath"]}
+    bash = r.get("bashEditDiff")
+    if isinstance(bash, dict):
+        found = [(f.get("filePath"), f.get("hunks")) for f in bash.get("files") or [] if isinstance(f, dict)]
+    elif r.get("type") == "create" and isinstance(r.get("content"), str):
+        found = [(r.get("filePath"), [{"lines": ["+" + x for x in r["content"].splitlines()]}])]
+    else:
+        found = [(r.get("filePath"), r.get("structuredPatch"))]
+    diffs, room = [], DIFF_ROWS
+    for path, hunks in found:
+        if isinstance(path, str) and isinstance(hunks, list) and hunks:
+            diffs.append(_change(path, [h for h in hunks if isinstance(h, dict)], room))
+            room = max(0, room - sum(len(h["lines"]) for h in diffs[-1]["hunks"]))
+    return {"diffs": diffs, **({} if isinstance(bash, dict) else {"edit": True})} if diffs else {}
 
 
 def _words(content):
@@ -484,9 +567,10 @@ def _parse_line(raw):
         results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] \
             if isinstance(content, list) else []
         if results:
+            files = _files(d.get("toolUseResult")) if len(results) == 1 else {}
             return {"role": "result", "ts": ts, "text": "", "tools": [],
                     "errors": sum(1 for b in results if b.get("is_error")),
-                    "bodies": [{"ok": not b.get("is_error"),
+                    "bodies": [{"ok": not b.get("is_error"), **files,
                                 **_clip(_result_body_text(b.get("content")), RESULT_TRUNC)} for b in results]}
         return _said(_words(content), ts, d)
     if t == "attachment":
@@ -545,13 +629,18 @@ def _window(read, before, until=0):
         before = r["start"]                        # only thinking and the like: go on back
 
 
+def _rows_of(x):
+    return (ln[1:] for d in x.get("diffs") or [] for h in d["hunks"] for ln in h["lines"])
+
+
 def _shown_text(u):
     parts = [u.get("label") or "", u.get("text") or ""]
     for t in u.get("tools") or []:
-        parts += [t["name"], t["detail"], t.get("plan") or "", *(s["text"] for s in t.get("steps") or [])]
+        parts += [t["name"], t["detail"], t.get("plan") or "", *(s["text"] for s in t.get("steps") or []), *_rows_of(t)]
         for a in t.get("ask") or []:
             parts += [a["q"], *(o["label"] + "\n" + o["desc"] for o in a["options"])]
-    parts += [b["text"] for b in u.get("bodies") or []]
+    for b in u.get("bodies") or []:
+        parts += [b["text"], *_rows_of(b)]
     return "\n".join(p for p in parts if p)
 
 

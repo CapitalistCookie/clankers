@@ -138,7 +138,10 @@ def configured_window() -> int:
 
 def resolve_window(model: str) -> int:
     """Effective window: never let a transient model fallback shrink it below
-    what this session is configured for."""
+    what this session is configured for. CCG_WINDOW (tokens) names the window of
+    an agent whose models this file does not know (hooks/agy-hook.py)."""
+    if os.environ.get("CCG_WINDOW", "").isdigit():
+        return int(os.environ["CCG_WINDOW"])
     return max(window_for(model), configured_window())
 
 

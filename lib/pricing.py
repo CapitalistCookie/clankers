@@ -138,6 +138,28 @@ def rewrite_tokens(calls, order):
 
 TOKEN_KEYS = ("input", "output", "cache_read", "cache_create")
 
+# The models of the Antigravity CLI, $/MTok: (input, output, cache read), standard tier, global. Source: Google's price
+# pages, read 2026-12-24 (cloud.google.com/vertex-ai/generative-ai/pricing, ai.google.dev/gemini-api/docs/pricing).
+# Carbon and Argon cost half of this until 2026-11-30 (credits back), which is not counted. agy itself shows no cost, and a
+# subscription is not billed by it: like the figure for Claude Code, this is what the API would cost.
+AGY_PRICES = {
+    "gemini-4-carbon": (4.0, 20.0, 0.20),
+    "gemini-4-argon": (4.0, 20.0, 0.20),
+    "gemini-4-neon": (3.0, 15.0, 0.15),
+    "gemini-4-hydrogen": (1.5, 7.5, 0.075),
+    "gemini-helium": (1.5, 7.5, 0.075),
+    "gemini-titanium": (6.0, 30.0, 0.30),
+}
+
+
+def agy_cost(model, inp, out, cache_read):
+    """USD of the calls of one model in agy; None for a model whose price is not known here."""
+    m = str(model or "").lower()
+    if "claude" in m:
+        return call_cost(m, inp, out, cache_read, 0)
+    p = next((p for k, p in AGY_PRICES.items() if m.startswith(k)), None)
+    return None if p is None else (inp * p[0] + out * p[1] + cache_read * p[2]) / 1e6
+
 
 def _num(v):
     """A token count or a dollar figure as a float; garbage, NaN and negative

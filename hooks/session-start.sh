@@ -660,14 +660,16 @@ try:
 except Exception as e:
     hook_err(1, "index file", e)
 try:
-    n_alerts = f"{count_alerts(name)} open for this project" if name else "0 open for this project"
+    n_alerts = f"{count_alerts(name) if name else 0} open for this project"
+    if not os.path.isdir(os.path.join(DATA, "alerts")):
+        n_alerts = ""                    # the alerts are on an other machine (an agy host): no count
 except Exception as e:
     hook_err(1, "count alerts", e)
     n_alerts = "? (unreadable)"
 state_line = ("state: " + (f"STATUS.md ({status_size} B)" if status_size is not None
                            else "no STATUS.md")
               + (f" · {now_age}" if now_age else "")
-              + f" · index: {index} · alerts: {n_alerts} (`clanker alert list`)")
+              + f" · index: {index}" + (f" · alerts: {n_alerts} (`clanker alert list`)" if n_alerts else ""))
 
 
 def render(now, git_lines):

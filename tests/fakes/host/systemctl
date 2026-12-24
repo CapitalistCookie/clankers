@@ -1,0 +1,12 @@
+#!/bin/bash
+# Fake `systemctl --user` of the fake host: a unit is enabled when default.target.wants links it. It starts nothing.
+[ "$1" = --user ] || { echo "fake systemctl: only --user" >&2; exit 1; }
+d="$HOME/.config/systemd/user"
+case "$2" in
+  is-system-running) echo "${FAKE_SYSTEMD:-running}";;
+  daemon-reload) ;;
+  is-enabled) [ -L "$d/default.target.wants/$3" ] && echo enabled || { [ -f "$d/$3" ] && echo disabled; exit 1; };;
+  enable) [ -f "$d/$3" ] || { echo "Unit $3 does not exist" >&2; exit 1; }
+          mkdir -p "$d/default.target.wants" && ln -sf "$d/$3" "$d/default.target.wants/$3";;
+  *) echo "fake systemctl: $*" >&2; exit 1;;
+esac

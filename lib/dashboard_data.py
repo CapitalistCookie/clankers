@@ -136,7 +136,7 @@ def generate_dashboard_data():
     for s in sessions:
         p = s.get("project", "global")
         cwd = s.get("cwd")
-        if cwd and _resolve_project is not None:
+        if cwd and _resolve_project is not None and s.get("agent") != "agy":     # agy: a folder of its host
             try:
                 p = _resolve_project(cwd)
             except Exception:

@@ -414,9 +414,11 @@ def _run_health_checks():
         if _ecc_enabled():
             from ecc import parked as _ecc_parked, overlap as _ecc_overlap
             att = [r for r in _ecc_parked.scan_dir() if r.get("state") == "attention"]
+            import agy
+            att += [{"session": r["name"]} for r in (agy.rows()[0] if agy.hosts() else ()) if r["state"] == "decision"]
             if att:
                 _create_alert("ecc-parked", "warning", "ecc-parked",
-                              f"{len(att)} Claude session(s) parked/waiting for input",
+                              f"{len(att)} session(s) parked/waiting for input",
                               {"sessions": [r["session"] for r in att[:10]]})
             else:
                 _dismiss_alert("ecc-parked")
@@ -439,6 +441,22 @@ def _run_health_checks():
     return results
 
 
+def _check_agy(results):
+    """The agy hosts: their session rows (agy has no SessionEnd hook that would write them) and their health."""
+    import agy
+    if not agy.hosts():
+        return
+    import agyhost
+    try:
+        results.update({f"agy {n}": r for n, r in agyhost.health(_create_alert, _dismiss_alert).items()})
+    except Exception as e:
+        results["agy hosts"] = {"status": "error", "details": f"the check failed: {e}"}
+    try:
+        results["agy_sessions"] = {"status": "ok", "value": f"{agyhost.collect()} rows written"}
+    except Exception as e:
+        results["agy_sessions"] = {"status": "error", "details": f"no session rows: {e}"}
+
+
 def handle_alert(action, alert_id=None, message=None, cron=False, json_output=False):
     """Handle alert subcommands."""
     if action == "check":
@@ -449,6 +467,7 @@ def handle_alert(action, alert_id=None, message=None, cron=False, json_output=Fa
                                 else {"status": "ok"})
         except Exception as e:
             results["pings"] = {"status": "error", "details": f"the ping watchdog failed: {e}"}
+        _check_agy(results)
         try:
             standing = check_usage()
             results["usage"] = ({"status": "warning", "details": [m for _k, m in standing]} if standing

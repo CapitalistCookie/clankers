@@ -1,0 +1,3 @@
+#!/bin/bash
+# Fake `loginctl show-user`: the user manager runs from boot.
+echo yes

@@ -43,8 +43,8 @@ def cmd_sessions(args):
         for s in sessions:
             print(_json.dumps(s))
     else:
-        print(f"{'Date':<12} {'Project':<18} {'Duration':>8} {'Errors':>6} {'Tools':>6}")
-        print('-' * 56)
+        print(f"{'Date':<12} {'Project':<18} {'Duration':>8} {'Errors':>6} {'Tools':>6} Agent")
+        print('-' * 62)
         for s in sessions:
             dur = ("live" if s.get('outcome') == "open"
                    else f"{min(s.get('duration_s', 0), 28800) // 60}m")
@@ -52,7 +52,7 @@ def cmd_sessions(args):
             tools = sum(s.get('tool_uses', {}).values())
             ts = s.get('timestamp', '')[:10]
             proj = s.get('project', '?')
-            print(f"{ts:<12} {proj:<18} {dur:>8} {errs:>6} {tools:>6}")
+            print(f"{ts:<12} {proj:<18} {dur:>8} {errs:>6} {tools:>6} {s.get('agent') or 'cc'}")
 
 def cmd_analyze(args):
     from analyze import run_analysis
@@ -272,6 +272,17 @@ def cmd_doctor(args):
     except Exception as e:
         print(f"✗ Session-state source check errored: {e}")
         issues.append("session-state-source")
+
+    # The agy hosts: their state files, what `sync --host` put there, and the errors of the hooks
+    try:
+        from agyhost import doctor as _agy_doctor
+        for ok, line in _agy_doctor():
+            print(f"{'✓' if ok else '✗'} {line}")
+            if not ok:
+                issues.append("agy-host")
+    except Exception as e:
+        print(f"✗ agy host check errored: {e}")
+        issues.append("agy-host")
 
     # Check cron jobs
     import subprocess

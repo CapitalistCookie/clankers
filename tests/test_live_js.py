@@ -693,7 +693,7 @@ def test_done_and_asks_you_on_the_cards_and_the_badge():
 def _run_full_js(body, extra_sandbox=""):
     files = [
         os.path.abspath(os.path.join(_WEB, name))
-        for name in ("utils.js", "livewatch.js", "reader.js", "sysmon.js", "tiled.js", "orch.js", "live.js")
+        for name in ("utils.js", "livewatch.js", "highlight.js", "reader.js", "sysmon.js", "tiled.js", "orch.js", "live.js")
     ]
     src = r"""
 const fs = require('fs');

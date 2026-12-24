@@ -1111,19 +1111,69 @@ def create_project(h, name):
 
 # ─── the boot map: the sessions that a reboot of their host must not lose ───
 
+BOOT_SCRIPT = "~/.config/clanker/agy-sessions.sh"       # on the host
+
+
 def _boot_path():
     return os.path.join(os.environ.get("CLANKER_DATA", "/data/clanker"), "agy-boot.json")
 
 
 def boot_map():
     """{session: {host, project, dir}} of the agy sessions that `close` has not ended. It is
-    kept on this box: a host holds no state of clanker."""
+    kept on this box; a host with the boot unit of `clanker sync --host` has its part as BOOT_SCRIPT."""
     try:
         with open(_boot_path()) as f:
             d = json.load(f)
         return {n: e for n, e in d.items() if isinstance(e, dict) and e.get("host") and e.get("dir")}
     except (OSError, ValueError, AttributeError):
         return {}
+
+
+def _shell_line(h, name, e):
+    """The shell text that brings back one mapped session on host h as a plain shell, unless it is there."""
+    t = remote.q("=" + name + ":")
+    where = '"$HOME"' if h.get("works_on") else remote.q(e["dir"])
+    pane = " " + remote.q(f"exec -a sh python3 {DEVICE_PY} idle") if h.get("works_on") else ""
+    return (f"d={where}; [ -d \"$d\" ] || d=$HOME; tmux has-session -t {t} 2>/dev/null || {{ "
+            f"\"$t\" -u new-session -d -s {remote.q(name)} -c \"$d\" -x 200 -y 50 -e LANG=C.UTF-8{pane} && "
+            f"tmux set-option -t {t} {TAG_OPTION} {TAG}"
+            + (f" && tmux set-option -t {t} {PROJECT_OPTION} {remote.q(e['project'])}" if e.get("project") else "") + "; }\n")
+
+
+# tmux-continuum restores the saved sessions when a server starts, and gives up when it sees more than one process whose
+# command begins with "tmux". So: wait for the plugins, bring back one session (it can start the server, and "$t", a full
+# path, is not counted), wait again, then the rest.
+# The brackets keep pgrep from finding the shell that has this text in its command line.
+_WAIT = ("t=$(command -v tmux); w() { for i in $(seq 60); do sleep 1; pgrep -u \"$(id -u)\" -f 'tmux-[c]ontinuum/|tmux-[r]esurrect/|/[t]pm/' "
+         ">/dev/null || return 0; done; }\n")
+
+
+def _shell_lines(h, entries):
+    """The shell text that brings back the sessions {name: entry} on host h, next to a restore by tmux-continuum."""
+    first, *rest = [_shell_line(h, n, e) for n, e in sorted(entries.items())] or [""]
+    return _WAIT + "w\n" + first + "w\n" + "".join(rest)
+
+
+def boot_script(h):
+    """What the boot unit of host h runs (lib/agy_setup.py): its part of the boot map, as ~/.tmux-startup.sh is on this box."""
+    mine = {n: e for n, e in boot_map().items() if e["host"] == h["name"]}
+    return ("#!/bin/bash\n# Made by clanker (lib/agy.py): do not edit. Runs at boot (clanker-agy-sessions.service): each mapped agy session\n"
+            "# that tmux-resurrect did not bring back becomes a plain shell in its directory. It never starts agy.\n"
+            + _shell_lines(h, mine) + "exit 0\n")
+
+
+def _push_boot(names):
+    """Give each named host its new boot script, when `clanker sync --host` put one there."""
+    for h in (h for n, h in hosts().items() if n in names):
+        try:
+            p = remote.run(h, f"f={BOOT_SCRIPT}; [ ! -e $f ] || {{ cat > $f.tmp && chmod 755 $f.tmp && mv $f.tmp $f; }}",
+                           input=boot_script(h), retry_down=True)
+            why = p.stderr.strip()[-200:] if p.returncode else ""
+        except remote.RemoteError as e:
+            why = str(e)
+        if why:
+            print(f"warning: {h['name']} keeps an old list of the sessions for its next boot ({why}) — "
+                  f"clanker sync --host {h['name']} --apply", file=sys.stderr)
 
 
 def _boot_edit(change):
@@ -1134,13 +1184,14 @@ def _boot_edit(change):
         with open(_boot_path() + ".lock", "a") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
             d = boot_map()
-            was = json.dumps(d, sort_keys=True)
+            was = json.loads(json.dumps(d))
             change(d)
-            if json.dumps(d, sort_keys=True) != was:
+            if d != was:
                 tmp = f"{_boot_path()}.{os.getpid()}"
                 with open(tmp, "w") as f:
                     json.dump(d, f, indent=1, sort_keys=True)
                 os.replace(tmp, _boot_path())
+                _push_boot({e["host"] for m in (was, d) for n, e in m.items() if was.get(n) != d.get(n)})
     except OSError as e:
         print(f"warning: the boot map of the agy sessions was not updated ({e})", file=sys.stderr)
 
@@ -1184,17 +1235,9 @@ def resurrect(dry_run=False, reads=None):
               + (f"; missing: {', '.join(lost)}" if lost else ""))
         if dry_run or not lost:
             continue
-        script = ""
-        for n in lost:
-            t, e = remote.q("=" + n + ":"), mine[n]
-            where = '"$HOME"' if h.get("works_on") else remote.q(e["dir"])
-            pane = " " + remote.q(f"exec -a sh python3 {DEVICE_PY} idle") if h.get("works_on") else ""
-            script += (f"d={where}; [ -d \"$d\" ] || d=$HOME; tmux -u new-session -d -s {remote.q(n)} -c \"$d\" -x 200 -y 50 "
-                       f"-e LANG=C.UTF-8{pane} && tmux set-option -t {t} {TAG_OPTION} {TAG}"
-                       + (f" && tmux set-option -t {t} {PROJECT_OPTION} {remote.q(e['project'])}" if e.get("project") else "")
-                       + "; ")
+        script = _shell_lines(h, {n: mine[n] for n in lost})
         try:
-            remote.run(h, script, timeout=30, retry_down=True)
+            remote.run(h, script, timeout=150, retry_down=True)
             left = set(lost) - {p["session"] for p in read_host(h)["panes"]}
         except remote.RemoteError as e:
             print(f"[resurrect] {h['name']}: {e}", file=sys.stderr)
@@ -1458,6 +1501,12 @@ def _close_locked(name, yes, force, confirm, exit_wait, say):
             return 2, summary + f"\nnot a terminal: confirm with  clanker close {name} -y"
         if not confirm(summary):
             return 1, f"kept '{name}'"
+    from session_switch import held_interrupts
+    with held_interrupts(say):                  # a Ctrl-C must not leave agy ended and its session there
+        return _end(h, row, name, force, bool(force and why), exit_wait, say)
+
+
+def _end(h, row, name, force, forced, exit_wait, say):
     if row["agy"]:
         say(f"agy in '{name}' exits…")
     try:
@@ -1477,7 +1526,7 @@ def _close_locked(name, yes, force, confirm, exit_wait, say):
     forget(name)
     _audit("session-closed", name, {"agent": "agy", "host": row["host"],
                                      "conversations": row["session_ids"], "cwd": row["dir"],
-                                     "forced": bool(force and why)})
+                                     "forced": forced})
     msg = [f"closed '{name}' on {row['host']}"]
     if left:
         msg.append("  agy did not exit: killed with the session")

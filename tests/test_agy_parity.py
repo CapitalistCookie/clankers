@@ -4,7 +4,10 @@ shell that agy leaves, the boot map, the draft check of close, sessions outside 
 import fcntl
 import json
 import os
+import signal
+import subprocess
 import sys
+import time
 
 import pytest
 
@@ -13,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agy  # noqa: E402
 import reader  # noqa: E402
 import remote  # noqa: E402
-from test_agy import Host  # noqa: E402
+from test_agy import CLANKER, Host  # noqa: E402
 
 RULE = "\u2500" * 60
 FRAME = f"{RULE}\n>\n{RULE}\n[CTX 4%] \u00b7 [5H 0%]\n[IN 19.0k] \u00b7 working\nuser@host \u00b7 /p"
@@ -94,6 +97,41 @@ def test_a_restored_session_without_the_option_is_still_clankers(host):
     assert "model4301-agy" in out and "editor" not in out
     p = host.clanker("close", "--idle", "0.001s", "--shells", "-y")
     assert "closed 1 session(s)" in p.stdout + p.stderr, p.stdout + p.stderr
+
+
+def test_close_idle_ends_the_agy_that_rests_and_not_the_one_that_works(host):
+    assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0          # the state comes from its status line
+    assert host.clanker("new", "agy", "model4301", "-d").returncode == 0
+    assert host.clanker("new", "agy", "model4301", "busy", "-d").returncode == 0
+    states = lambda: {x["name"]: x["state"] for x in json.loads(host.clanker("ls", "--json").stdout)["sessions"] if x["name"].endswith("-agy")}
+    end = time.time() + 20
+    while time.time() < end and {"starting", "unknown"} & set(states().values()):
+        time.sleep(0.5)
+    pane = host.remote_tmux("display-message", "-p", "-t", "=busy-agy:", "#{pane_id}").stdout.strip().lstrip("%")
+    path = os.path.join(host.home, ".cache", "agy-state", pane + ".json")
+    st = json.load(open(path))
+    st["state"]["agent_state"] = "working"
+    with open(path, "w") as f:
+        json.dump(dict(st, at=time.time()), f)
+    assert states()["busy-agy"] == "working"
+    p = host.clanker("close", "--idle", "0.001s", "-y")
+    assert "closed 1 session(s)" in p.stdout + p.stderr, (states(), p.stdout + p.stderr)
+    assert states() == {"busy-agy": "working"}
+
+
+def test_ctrl_c_does_not_stop_a_close_half_way(host):
+    assert host.clanker("new", "agy", "model4301", "-d").returncode == 0
+    n = len(host.calls())
+    p = subprocess.Popen([sys.executable, CLANKER, "close", "model4301-agy", "-y", "--force"], env=host.env, start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    end = time.time() + 30
+    while time.time() < end and not any("case" in c and "display-message" in c for c in host.calls()[n:]):
+        time.sleep(0.05)
+    os.killpg(p.pid, signal.SIGINT)              # what the terminal does: every process of the group gets it
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 0 and "closed 'model4301-agy'" in out + err, out + err
+    assert host.remote_tmux("has-session", "-t", "=model4301-agy").returncode != 0
+    assert json.load(open(os.path.join(host.data, "agy-boot.json"))) == {}
 
 
 def test_open_dash_and_project_ls_know_agy(host):

@@ -24,7 +24,7 @@ were not reliable either: it placed CT checks at "08:0x UTC" in a file written a
 | Resume | `agy -c` (`--continue`), `agy --conversation <id>`; TUI `/resume`, `/fork`, `/rewind`; history scoped to the cwd | cli/commands/resume, cli/conversations |
 | Quota | `/usage` (`/quota`) is an interactive panel. The only machine-readable quota is the `statusLine`/`title` stdin JSON: `quota` = bucket id → `remaining_fraction` (or `remaining_amount`), `reset_time`, `reset_in_seconds`, `disabled`. A model group has a weekly and a five-hour limit. **agy 1.6.4 also has `agy usage --json`** (no model call, ~2 s; clanker asks it when no session gives a fresh quota, docs/SESSION-ACCOUNTS.md 4b). agy runs the statusLine again for a resize with an old quota, so the script keeps `quota_at`. **Before sign-in the payload has no `quota`, `email`, `plan_tier` or `model`** (CT 132) | cli/commands/usage, cli/statusline |
 | statusLine | `{"statusLine": {"type": "command", "command": …}}`; run with `sh -c` on every agent-state change, at most every 300 ms, stopped after 5 s, disabled after 30 failures in a row; stdout is the line. Payload: `agent_state` ∈ idle · working · tool_use · reviewing · authenticating · initializing · error; `tool_confirmation_pending`, `pending_input_count` (queued inputs, not "needs you"), `conversation_id`, `cwd`, `model{id,display_name,effort}`, `context_window{…}`, `terminal_width`, `cost`, `email`, `plan_tier` | cli/statusline |
-| Hooks | SessionStart, PreToolUse, PostToolUse, PreInvocation, PostInvocation, Stop; no permission-request or idle event | hooks |
+| Hooks | SessionStart, PreToolUse, PostToolUse, PreInvocation, PostInvocation, Stop; no session-end, permission-request or idle event | hooks; on the host: `~/.gemini/antigravity-cli/builtin/skills/agy-customizations/docs/hooks.md` |
 | Prompt box (1.6.4, 2026-12-24) | Ctrl-C does not clear a draft. Ctrl-U does, line by line. `/exit` typed behind a draft goes to the model with it. An empty box can show a grey hint ("Auto mode: …"): that is no draft | live, private session |
 | Compaction (1.6.4) | The payload says `working`; only the screen says "Compacting conversation…". The transcript gets a CHECKPOINT when it has ended | live, private session |
 | Exit | `/exit` (`/quit`); Ctrl-D on an empty prompt; Ctrl-C twice when nothing runs. **On the sign-in menu `/exit`+Enter picks a menu item; Ctrl-C twice exits** (walk) | cli/reference, CT 132 |
@@ -41,9 +41,9 @@ were not reliable either: it placed CT checks at "08:0x UTC" in a file written a
   replaces the slot rulings above: no g1 … words, no account column or chip for agy; a host has one agy login, its
   ssh user's. One form for both agents: `clanker cc <project> [a1|a2|a3]`, `clanker agy <project>`.
 
-The one thing clanker puts on the CT is agy's own statusLine config plus its script (the operator asked for the status
-line; gemct left the placeholder for it). The script is self-contained (standard library only); no state, code or
-credential of clanker is on the CT.
+What clanker puts on the CT, since 2026-12-24 (`clanker sync --host`, section "Sync" below): the status line, the hooks and
+the boot unit with its list of sessions. Before, it was the status line only. No session data and no credential of clanker
+is on the CT.
 
 ## 3. As built
 
@@ -92,8 +92,8 @@ sessions are not listed.
 | `clanker open model4301-2 [--resume [id]]` | `ssh -t user@192.168.1.132 'tmux -u attach-session -t =model4301-2'` replaces the process (from inside tmux: nested, detach with prefix twice + d). When agy has exited and the session is its kept shell, agy starts again in it first (the line is typed into the shell only), as `open` starts Claude in a kept shell; `--resume` while agy runs is refused |
 | `clanker close model4301-2 [-y] [--force]` | same rules as a Claude session (working → refused without --force; -y without a terminal); at rest: C-c, `/exit`, Enter; signing in / anything else: Ctrl-C twice; fallback Ctrl-C twice; then kill-session; names the conversation to resume |
 | `clanker ls [agy\|cc] [--json]` | AGENT column (`cc` / `agy`; the host after the project: `model4301  (on gemini)`); ACCT `-` for agy; `ls agy` / `ls cc` filter by agent; one `agy` row per host in the account table with 5H/7D used (1 − remaining, tightest bucket of each kind), resets, email, "not signed in"; an unreachable host is a line, not a hang |
-| `clanker resurrect` | also for the agy hosts: each session of the boot map (`$CLANKER_DATA/agy-boot.json`, on this box; `new`, `open`, rename and the dashboard write it, `close` removes) that its host has lost comes back as a shell in its directory. `clanker open <name>` starts agy in it |
-| `clanker sync --host gemini [--apply]` | checks/installs `~/.gemini/antigravity-cli/clanker-statusline.py` (= `scripts/agy-statusline.py`) and the statusLine key (other keys kept, 0600, old file kept as `settings.json.bak-clanker-<UTC>`). Also the brief gate: `~/.gemini/config/clanker-brief-gate.py` (= `hooks/harness/subagent-delivery-gate.py`) and the key `clanker-brief-gate` in `~/.gemini/config/hooks.json`, agy's global hooks. It runs before `invoke_subagent` and denies a brief that orders licence or legal research (rule 34). `--apply` writes only what differs |
+| `clanker resurrect` | also for the agy hosts: each session of the boot map (`$CLANKER_DATA/agy-boot.json`, on this box; `new`, `open`, rename and the dashboard write it, `close` removes) that its host has lost comes back as a shell in its directory. `clanker open <name>` starts agy in it. At a boot of the host, the unit of `sync --host` does the same |
+| `clanker sync --host gemini [--apply]` | checks (exit 1 on drift) or installs the three parts of the section "Sync". `--apply` writes only what differs |
 
 **Launch** (owner, 2026-11-20: "cc conventions such as --resume … launch with --dangerously-skip-permissions and
 always proceed"): every session runs `agy --dangerously-skip-permissions --settings
@@ -129,10 +129,35 @@ and Claude transcripts, so agy has the PTY only); no account-switch button on ag
 
 **Pareto gate** (2026-12-23, global rule 35; the operator: "a standing rule for all cc and agy session ... make sure
 it's enforced"): `~/.gemini/GEMINI.md` holds the rule, and agy reads it again before each turn, so running sessions
-get it. `~/.gemini/config/hooks.json` runs a copy of `hooks/harness/pareto-gate.py`
-(`~/.gemini/config/hooks/pareto-gate.py`) for `Stop` and for `PreToolUse` of `invoke_subagent`. `clanker sync` does
-not manage this copy: after a change of the file, copy it to the host again. The payload keys are camelCase; a stop
-is held with `{"decision": "continue", "reason": ...}` on stdout and exit 0.
+get it. `~/.gemini/config/hooks.json` runs `hooks/harness/pareto-gate.py` for `Stop` and for `PreToolUse` of `invoke_subagent`: first
+from a copy made by hand (`~/.gemini/config/hooks/pareto-gate.py`), and from the hooks of "Sync" after their install.
+
+**Sync** (2026-12-24, `lib/agy_setup.py`). The old version of a config file stays as `<file>.bak-clanker-<UTC>`; other keys stay.
+
+| Part | Files on the host | Switch |
+|---|---|---|
+| status line | `~/.gemini/antigravity-cli/clanker-statusline.py` (= `scripts/agy-statusline.py`) | key `statusLine` in `~/.gemini/antigravity-cli/settings.json` |
+| hooks | `~/.gemini/config/clanker/`: `agy-hook.py`, the hook scripts of Claude Code, `registry.yaml` (names and archetypes) | key `clanker` in `~/.gemini/config/hooks.json`, agy's global hooks. The entries `pareto-gate` and `clanker-brief-gate` get `"enabled": false` |
+| sessions | `~/.config/clanker/agy-sessions.sh`, `~/.config/systemd/user/clanker-agy-sessions.service` | `systemctl --user enable`, not start: it runs at the next boot |
+
+- Hooks: `hooks/agy-hook.py` changes agy's payload to that of Claude Code, runs the same scripts and changes the answer back. Its data
+  is in `~/.cache/clanker-agy/data`, its errors in `raw/health/` there; `clanker doctor` shows them. An error stops nothing.
+- Two gates answer in agy's words. `watch-gate.py` refuses a `schedule` whose `CronExpression` fires more often than each 30 minutes
+  (`MaxIterations` 1 is a one-shot, and is allowed). `subagent-tier-gate.py` refuses a brief without a model in Claude Code; in agy the
+  brief runs, and the agent gets a note before its next model call.
+- Skills: agy has no skill tool. `clanker alert check` counts each read of a `SKILL.md` in the transcripts, for `clanker skills`.
+- GPU gate: `gpu-vm-guard.py` and `harness.env` go only to a host that has the program `gpu-train`. The gate logs in to the
+  GPU host for each python command that names it, and a host without `gpu-train` has no access.
+- Sessions: `new`, `open`, rename and `close` write the script again (as `~/.tmux-startup.sh` on this box). The script makes a
+  plain shell for each mapped session that is not there. It never starts agy (operator rule of 2026-09-24 for Claude).
+  tmux-continuum restores its saved sessions when the server starts, but only when it counts at most one process, besides the
+  server, whose command begins with `tmux`. Thus the script waits until no plugin runs, brings back one session (this can start
+  the server, with the full path of tmux, which is not counted), waits again, and then brings back what is still missing.
+  Result with copies of the host's files (2026-12-24): when the script starts the server, the restore ran 10 times of 10. When
+  something else starts the server, continuum can count its own `tmux set-option` and restore nothing, also without this script
+  (11 of 17 starts). Then the mapped sessions come back as shells, and a session that is not in the map does not.
+  `KillMode=process` keeps the tmux server when the unit stops. The user must have linger (`loginctl enable-linger`): the
+  check says so when it is off. A host without systemd does not get this part: run `clanker resurrect` there after a reboot.
 
 ## 4. Walk (2026-11-20, CT 132, agy 1.5.13, not signed in)
 

@@ -168,7 +168,8 @@ def run(host, script, user=None, timeout=RUN_TIMEOUT, input=None, retry_down=Fal
     argv = ssh_argv(host, user) + [script]
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                           input=input, stdin=None if input is not None else subprocess.DEVNULL)
+                           input=input, stdin=None if input is not None else subprocess.DEVNULL,
+                           start_new_session=True)       # a Ctrl-C reaches clanker, which decides, not ssh
     except subprocess.TimeoutExpired:
         _mark(host, user, f"no answer in {timeout} s")
         raise RemoteError(f"{host['name']}: no answer in {timeout} s")

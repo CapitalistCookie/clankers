@@ -146,6 +146,44 @@ def test_rotation_resets():
 
 # ── Antigravity CLI (agy) JSONL parsing & remote bounded reader tests ────────
 
+def test_what_an_agy_tool_did_to_a_file_is_in_its_call(tmp_path):
+    """Recorded from agy 1.6.4 (2026-12-24): the calls of step 3 have their results in steps 4 and 5."""
+    def call(*tools):
+        return reader.parse_agy_line({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 3,
+                                      "tool_calls": [{"name": n, "args": a} for n, a in tools]})["tools"]
+    edit, new, read, run = call(
+        ("edit_file", {"Path": "/p/demo.py", "Edits": [{"Target": "def load(path)", "Replacement": "def load_text(path)"},
+                                                       {"Target": "limit = 1000", "Replacement": "limit = 2000"}]}),
+        ("write_file", {"Path": "/p/conf.yaml", "Content": "name: demo\nlimit: 2000\n", "Overwrite": True}),
+        ("read_file", {"Path": "/p/demo.py"}), ("run_command", {"CommandLine": "ls"}))
+    assert [t.get("step") for t in (edit, new, read, run)] == [4, 5, 6, None] and read["path"] == "/p/demo.py"
+    d = edit["diffs"][0]
+    assert (d["path"], d["add"], d["del"], d["free"]) == ("/p/demo.py", 2, 2, True)
+    assert [h["lines"] for h in d["hunks"]] == [["-def load(path)", "+def load_text(path)"], ["-limit = 1000", "+limit = 2000"]]
+    assert new["diffs"] == [{"path": "/p/conf.yaml", "add": 2, "del": 0, "hunks": [{"old": 1, "at": 1, "lines": ["+name: demo", "+limit: 2000"]}]}]
+    # one long text for another: only what changed, with three lines around it
+    old = [f"line {i}" for i in range(20)]
+    d = call(("edit_file", {"Path": "/p/a", "Target": "\n".join(old), "Replacement": "\n".join(old[:10] + ["new"] + old[11:])}))[0]["diffs"][0]
+    assert d["hunks"] == [{"old": 8, "at": 8, "lines": [" line 7", " line 8", " line 9", "-line 10", "+new", " line 11", " line 12", " line 13"]}]
+    big = call(("edit_file", {"Path": "/p/a", "Target": "a\n" * 5000, "Replacement": "b\n" * 5000}))[0]["diffs"][0]
+    assert big["rows"] == 10000 and len(big["hunks"][0]["lines"]) == reader.DIFF_ROWS
+    for a in ({}, {"Path": 5, "Target": "a", "Replacement": "b"}, {"Path": "/p", "Edits": "x"}, {"Path": "/p", "Edits": [None]},
+              {"Path": "/p", "Target": "same", "Replacement": "same"}):
+        assert "diffs" not in call(("edit_file", a))[0]
+    done = reader.parse_agy_line({"source": "MODEL", "type": "GENERIC", "status": "DONE", "step_index": 4, "content": "Applied 2 edits"})
+    assert done["step"] == 4
+    assert "load_text" in reader._shown_text({"tools": [edit]})            # the search finds it
+
+
+def test_an_image_that_agy_read_is_a_mark():
+    """A line of agy 1.6.4, recorded on 2026-12-24 (its paths shortened)."""
+    got = reader.parse_agy_line(json.loads(
+        '{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-24T16:13:15Z","content":'
+        '"Created At: 2026-12-24T16:13:15Z\\nCompleted At: 2026-12-24T16:13:16Z\\nShowing binary file of type image/png '
+        '(MediaResolution=high)","media":[{"mime_type":"image/png","uri":"/h/.tempmediaStorage/media_be.png"}]}'))
+    assert json.dumps(got).count("[image]") == 1 and "image/png (MediaResolution=high)\\n[image]" in json.dumps(got)
+
+
 def test_parse_agy_all_line_types_and_stringified_args():
     # 1. USER_EXPLICIT / USER_INPUT
     u = reader.parse_agy_line({
@@ -639,3 +677,37 @@ def test_what_the_person_wrote_page_by_page(tmp_path):
 def test_a_queue_that_was_taken_back_says_so():
     u = _unit({"type": "queue-operation", "operation": "popAll", "content": "and the docs too"})
     assert (u["role"], u["text"]) == ("unqueued", "and the docs too")
+
+
+# ─── What a tool did to a file (the page colours it) ───
+
+def _result(tur, text="done"):
+    return reader._parse_line(json.dumps({"type": "user", "toolUseResult": tur, "message": {"content": [
+        {"type": "tool_result", "content": text}]}}))
+
+
+def test_a_result_names_its_file_and_has_the_change():
+    assert _result({"type": "text", "file": {"filePath": "/a/b.py", "content": "x"}})["bodies"][0]["path"] == "/a/b.py"
+    patch = [{"oldStart": 3, "oldLines": 2, "newStart": 4, "newLines": 2, "lines": [" same", "-old", "+new", "\\ No newline at end of file"]}]
+    b = _result({"filePath": "/a/b.py", "structuredPatch": patch})["bodies"][0]
+    assert b == {"ok": True, "text": "done", "edit": True, "diffs": [
+        {"path": "/a/b.py", "add": 1, "del": 1, "hunks": [{"old": 3, "at": 4, "lines": [" same", "-old", "+new"]}]}]}
+    new = _result({"type": "create", "filePath": "/a/n.md", "content": "one\ntwo\n", "structuredPatch": []})["bodies"][0]
+    assert new["edit"] and new["diffs"][0]["hunks"] == [{"old": 1, "at": 1, "lines": ["+one", "+two"]}]
+    # a Bash command that changed two files: more rows than the page gets are counted
+    hunk = lambda n: [{"oldStart": 1, "newStart": 1, "lines": ["+" + "x" * 900] * n}]
+    b = _result({"stdout": "", "bashEditDiff": {"files": [{"filePath": "/a", "hunks": hunk(150)}, {"filePath": "/b", "hunks": hunk(90)}]}})["bodies"][0]
+    assert "edit" not in b and [(d["path"], d.get("rows"), len(d["hunks"][0]["lines"])) for d in b["diffs"]] == [("/a", None, 150), ("/b", 90, 50)]
+    assert max(len(x) for d in b["diffs"] for h in d["hunks"] for x in h["lines"]) == reader.DIFF_LINE
+    # nothing of that kind, or not in the shape we know: the text alone
+    for tur in (None, "Error: no", [], {"stdout": "x"}, {"filePath": "/a", "structuredPatch": []}, {"bashEditDiff": {"files": [None], "unavailable": True}},
+                {"filePath": 5, "structuredPatch": [{"lines": ["+a"]}]}, {"filePath": "/a", "structuredPatch": "x"}):
+        assert _result(tur)["bodies"] == [{"ok": True, "text": "done"}], tur
+
+
+def test_find_looks_in_the_change(tmp_path):
+    p = str(tmp_path / "t.jsonl")
+    with open(p, "w") as f:
+        _w(f, {"type": "user", "toolUseResult": {"filePath": "/a", "structuredPatch": [{"lines": ["+the needle"]}]},
+               "message": {"content": [{"type": "tool_result", "content": "done"}]}})
+    assert len(reader.find(p, "the needle")["hits"]) == 1

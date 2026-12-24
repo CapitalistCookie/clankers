@@ -12,8 +12,18 @@ dependency and loads instantly even on slow/offline networks.
 | `qrcode.js` | [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) | 1.4.4 | MIT © Kazuhiko Arase |
 | `marked.min.js` | [marked](https://github.com/markedjs/marked) | — | MIT © Christopher Jeffrey |
 | `purify.min.js` | [DOMPurify](https://github.com/cure53/DOMPurify) | — | Apache-2.0 / MPL-2.0 © Cure53 |
+| `highlight.min.js` | [@highlightjs/cdn-assets](https://github.com/highlightjs/highlight.js) | 11.13.0 | BSD-3-Clause © 2006 Ivan Sagalaev and contributors |
 | `fonts/instrument-serif-*.woff2`, `fonts.css` | [Instrument Serif](https://fonts.google.com/specimen/Instrument+Serif) | v5 | SIL OFL 1.1 |
 | `fonts/outfit-*.woff2`, `fonts.css` | [Outfit](https://fonts.google.com/specimen/Outfit) | variable | SIL OFL 1.1 |
 | `fonts/jetbrains-mono-*.woff2`, `fonts.css` | [JetBrains Mono](https://fonts.google.com/specimen/JetBrains+Mono) | v24 variable | SIL OFL 1.1 |
 
 To update: re-download the pinned version from jsdelivr/npm (or Google Fonts WOFF2) and replace the file.
+
+`highlight.min.js` is the package's core and 18 of its languages in one classic script. Build it in
+the unpacked package (`npm pack @highlightjs/cdn-assets`):
+
+```bash
+{ sed -e 's/^class e{/var hljs=(()=>{"use strict";class e{/' -e 's/export{te as default};$/return te})();/' es/core.min.js; echo
+  for l in bash c cpp css diff dockerfile go ini javascript json markdown python rust shell sql typescript xml yaml; do
+    cat languages/$l.min.js; echo; done; } > highlight.min.js
+```

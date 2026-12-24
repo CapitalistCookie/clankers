@@ -168,3 +168,81 @@ def test_a_terminal_link_is_its_text_in_the_terminal_and_the_tiles():
     for (const close of [end, String.fromCharCode(7)])
       check('only its text', sandbox.renderAnsiToLineList(link(close), false).map(r => r.inner).join('') === 'see the docs now');
     """)
+
+
+def test_the_plan_steps_of_agy_hide_like_the_todos_of_claude():
+    _run_full_js(r"""
+    const rule = '─'.repeat(30), nl = String.fromCharCode(10);
+    const rows = (hide) => sandbox.renderAnsiToLineList(['○ Running (sleep 6)', '⣻ 1/3 steps · Running command... 1s', '  ⎿  ✓ Read the notes',
+      '     ○ Check the result', rule, '>', rule, 'bar'].join(nl), hide).map(r => r.inner);
+    check('shown', rows(false).some(r => r.includes('Check the result')));
+    const hidden = rows(true);
+    check('hidden', !hidden.some(r => r.includes('Read the notes') || r.includes('Check the result')));
+    check('its line and what it runs stay', hidden.some(r => r.includes('1/3 steps')) && hidden.some(r => r.includes('Running (sleep')));
+    check('it says so', hidden.some(r => r.includes('2 todos hidden')));
+    const text = sandbox.renderAnsiToLineList(['an answer', '  with an indented line', rule, '>', rule, 'bar'].join(nl), true).map(r => r.inner);
+    check('other indented text stays', text.some(r => r.includes('indented')));
+""")
+
+
+def test_an_edit_shows_its_first_rows_and_a_tap_shows_all():
+    _run_full_js(_CHAT + r"""
+    sandbox.document.createDocumentFragment = () => sandbox.document.createElement('div');
+    const lines = [' a', '-b', ...Array.from({ length: 14 }, (_, i) => '+new ' + i)];
+    const d = { path: '/x/a.py', add: 14, del: 1, hunks: [{ old: 7, at: 7, lines }] };
+    S.openTerminal('a');
+    await page({ reset: true, units: [
+      { role: 'assistant', text: '', at: 1, tools: [{ name: 'Bash', detail: 'ls -la' }, { name: 'Edit', detail: '/x/a.py' }] },
+      { role: 'result', at: 2, tools: [], bodies: [{ ok: true, edit: true, text: 'The file was updated', diffs: [d] }] },
+      { role: 'result', at: 3, tools: [], bodies: [{ ok: true, text: 'out', diffs: [Object.assign({}, d, { rows: 40 })] }] }] });
+    const all = (n) => [n, ...(n.children || []).flatMap(all)];
+    const of = (n, cls) => all(n).filter(x => String(x.className).split(' ').includes(cls));
+    const [tools, edit, bash] = feed().children;
+    check('the command and the path are marked', of(tools, 'r-cmd')[0].textContent === 'ls -la' && of(tools, 'r-path')[0].textContent === '/x/a.py');
+    check('the head has the numbers', of(edit, 'r-res-head')[0].textContent === 'Added 14 lines, removed 1 line');
+    const rows = (n) => ['d-same', 'd-add', 'd-del'].flatMap(c => of(n, c));
+    check('ten rows', rows(edit).length === 10);
+    check('old and new line numbers', of(edit, 'd-del')[0].dataset.n === 8 && of(edit, 'd-add')[0].dataset.n === 8 && of(edit, 'd-add')[1].dataset.n === 9);
+    check('no path twice', of(edit, 'r-path').length === 0 && of(bash, 'r-path')[0].textContent === '/x/a.py');
+    of(edit, 'r-diff-more')[0].click(); of(bash, 'r-diff-more')[0].click();
+    check('all rows', rows(edit).length === 16 && of(edit, 'r-cut').length === 0);
+    check('the numbers go on', of(edit, 'd-add')[13].dataset.n === 21);
+    check('rows that did not come are said', of(bash, 'r-cut')[0].textContent.includes('16 of 40 rows'));
+    S.closeTerminal();
+    """)
+
+
+def test_agys_result_shows_what_its_call_changed():
+    _run_full_js(_CHAT + r"""
+    sandbox.document.createDocumentFragment = () => sandbox.document.createElement('div');
+    const d = () => ({ path: '/x/a.py', add: 1, del: 1, free: true, hunks: [{ old: 1, at: 1, lines: ['-b', '+c'] }] });
+    const result = (step, text, ok) => ({ role: 'result', at: 10 + step, step, tools: [], bodies: [{ ok: ok !== false, text }] });
+    S.openTerminal('a');
+    await page({ reset: true, units: [
+      { role: 'assistant', text: '', at: 1, tools: [
+        { name: 'edit_file', detail: '/x/a.py', step: 4, diffs: [d()] }, { name: 'edit_file', detail: '/x/a.py', step: 5, diffs: [d()] },
+        { name: 'edit_file', detail: '/x/a.py', step: 6, diffs: [d()] }, { name: 'read_file', detail: '/x/a.py', step: 7, path: '/x/a.py' }] },
+      result(4, 'Made 1 replacement in /x/a.py starting at line 40 (+1/-1 lines).'), result(5, 'Applied 1 edit (1 replacement) in /x/a.py (+1/-1 lines).'),
+      result(6, 'no edits were applied', false), result(7, 'Showing lines 1-2 of 2' + String.fromCharCode(10) + 'import os'), result(8, 'other') ] });
+    const all = (n) => [n, ...(n.children || []).flatMap(all)];
+    const of = (n, cls) => all(n).filter(x => String(x.className).split(' ').includes(cls));
+    const [, one, two, bad, read, other] = feed().children;
+    check('the head is as for Claude', of(one, 'r-res-head')[0].textContent === 'Added 1 line, removed 1 line');
+    check('the line that agy names', of(one, 'd-add')[0].dataset.n === 40 && of(one, 'd-del')[0].dataset.n === 40);
+    check('no number when it names none', of(two, 'd-add')[0].dataset.n === '');
+    check('an edit that failed changed nothing', of(bad, 'd-add').length === 0 && of(bad, 'r-res-head')[0].textContent === 'no edits were applied');
+    of(read, 'r-res')[0].click();
+    check('a file that was read: its text without the sentence', of(read, 'r-res-full')[0].textContent === 'import os' && of(read, 'r-res-full')[0].dataset.path === '/x/a.py');
+    check('the sentence is the head', of(read, 'r-res-head')[0].textContent === 'Showing lines 1-2 of 2');
+    check('others stay', of(other, 'r-res-head')[0].textContent === 'other');
+    S.closeTerminal();
+    """)
+
+
+def test_the_screen_rows_use_the_palette():
+    _run_full_js(r"""
+    const E = String.fromCharCode(27), h = (t) => sandbox.renderAnsiToHTML(E + '[' + t + 'mx');
+    check('16 colours', h('31').includes('color:var(--ansi-1)') && h('97').includes('color:var(--ansi-15)') && h('44').includes('background:var(--ansi-4)') && h('100').includes('background:var(--ansi-8)'));
+    check('the same from the 256', h('38;5;9').includes('var(--ansi-9)'));
+    check('the cube has the steps of a terminal', h('38;5;173').includes('rgb(215,135,95)') && h('38;5;16').includes('rgb(0,0,0)'));
+    """)

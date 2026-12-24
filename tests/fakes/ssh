@@ -4,6 +4,8 @@ HERE, with bash, as if on the host: HOME = $FAKE_SSH_HOME, LANG=C (as on CT 132,
 tmux then prints a tab in -F output as "_"), TMUX unset and TMUX_TMPDIR =
 $FAKE_SSH_TMUX (a private tmux server, never the live one). stdin passes through.
 
+- PATH is the fake systemctl and loginctl (host/), ~/bin of the fake HOME, and the system: what this box has beside
+  that (gpu-train) the host does not have.
 - Options (-o X, -t, -T, …) are skipped; the first other word is user@host, the rest
   is the remote command line (joined with spaces, as ssh does).
 - FAKE_SSH_DOWN=1: "No route to host", exit 255, like an unreachable host.
@@ -25,6 +27,6 @@ if os.environ.get("FAKE_SSH_DOWN") == "1":
     sys.exit(255)
 env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "LC_"))}
 env.update(HOME=home, LANG="C", TMUX_TMPDIR=os.environ["FAKE_SSH_TMUX"], USER=target.split("@")[0] or "user",
-           SHELL="/bin/bash")
+           SHELL="/bin/bash", PATH=f"{os.path.dirname(os.path.abspath(__file__))}/host:{home}/bin:/usr/bin:/bin")
 os.chdir(home)
 os.execve("/bin/bash", ["bash", "-c", cmd], env)

@@ -91,7 +91,8 @@ hook_err() {
 }
 # ---- end of hook-error log --------------------------------------------------------
 
-H="$HOME/.claude/hooks"
+# CLANKER_HOOKS_DIR: the gates of an other agent's host (hooks/agy-hook.py). A gate that is not installed there is skipped.
+H="${CLANKER_HOOKS_DIR:-$HOME/.claude/hooks}"
 
 # Operator/machine config layer (publint law: no operator literals in hook
 # bodies). Gates run as children of this dispatcher and inherit the exports —
@@ -172,6 +173,7 @@ classify_and_route() {
 run_gate() {
     local label="$1" budget="$2"; shift 2
     local out rc err=""
+    [ -n "${CLANKER_HOOKS_DIR:-}" ] && [ ! -f "${!#}" ] && return 0
     out=$(printf '%s' "$INPUT" | timeout "$budget" "$@" 2>"$ERRF"); rc=$?
     [[ -s "$ERRF" ]] && err=$(<"$ERRF")
     : > "$ERRF" 2>/dev/null || true

@@ -2088,3 +2088,79 @@ body.tiles-under #terminal-split-btn { display: none; }
   border: 1px solid var(--border); font: 14px var(--font-mono); cursor: pointer; touch-action: manipulation;
 }
 .rl-key:hover { border-color: var(--accent-terracotta); }
+
+/* ─── web-highlight: the open session in the colours of the palette (lib/palette.py) ─── */
+/* Chat, live panel, Terminal and tiles only. Here are no hex colours: --pal-* and --ansi-*. */
+.reader-wrap, .tile-body, .live-terminal-pre {
+  --bg-void: var(--pal-bg0); --bg-deep: var(--pal-bg-dim); --bg-panel: var(--pal-bg1); --bg-surface: var(--pal-bg3); --border: var(--pal-bg5);
+  --text-primary: var(--pal-text); --text-secondary: var(--pal-fg0); --text-muted: var(--pal-grey2);
+  --accent-red: var(--pal-red); --accent-terracotta: var(--pal-orange); --accent-terracotta-text: var(--pal-orange);
+  --accent-amber: var(--pal-yellow); --accent-olive: var(--pal-green); --accent-blue: var(--pal-blue);
+}
+.terminal-body, .terminal-body > .reader-wrap, .reader-live, .tile, .live-terminal-pre { background: var(--pal-bg0); }
+.live-terminal-pre, .reader-live.open .rl-rows { color: var(--pal-text); }
+.reader-search { background: var(--pal-bg-dim); border-bottom-color: var(--pal-bg3); }
+.reader-search .rs-input, .reader-search .rs-panel button { background: var(--pal-bg0); }
+.reader-search .rs-input, .reader-search .rs-panel button:hover { color: var(--pal-text); }
+.reader-note, .rl-keys { border-top-color: var(--pal-bg3); }
+.reader-live { border-top-color: var(--pal-bg5); }
+
+/* text */
+.reader-feed, .reader-feed .r-user, .reader-feed .r-tool .tn, .reader-feed .r-ask-q { color: var(--pal-text); }
+.reader-feed .r-user::before { color: var(--pal-blue); }
+.reader-feed .r-asst p::before { color: var(--pal-text); }
+.reader-feed .r-asst strong, .reader-feed .r-tool .tn { color: var(--pal-text-bright); font-weight: 700; }
+.reader-feed .r-asst h1 { color: var(--pal-orange); }
+.reader-feed .r-asst h2 { color: var(--pal-yellow); }
+.reader-feed .r-asst h3 { color: var(--pal-green); }
+.reader-feed .r-asst :is(h4, h5, h6) { color: var(--pal-aqua); }
+.reader-feed .r-asst li::marker { color: var(--pal-orange); }
+.reader-feed .r-asst a { color: var(--pal-blue); text-decoration-color: var(--pal-grey1); }
+.reader-feed .r-asst code { color: var(--pal-blue); background: var(--pal-bg1); }
+.reader-feed .r-asst blockquote { color: var(--pal-fg0); border-left-color: var(--pal-grey1); }
+.reader-feed .r-asst th { color: var(--pal-yellow); background: var(--pal-bg-dim); }
+.reader-feed .r-asst :is(th, td) { border-color: var(--pal-bg5); }
+.reader-feed .r-asst hr { border-top-color: var(--pal-bg5); }
+.reader-feed .r-asst :is(h1, h2, h3, h4, strong, a) code { color: inherit; }
+.reader-feed .r-path, .reader-feed .r-asst code.r-path { color: var(--pal-aqua); }
+.reader-feed .r-ask { background: var(--pal-bg-dim); }
+
+/* code */
+.reader-feed .r-asst pre, .reader-feed .r-diff { contain: content; }      /* colours in one box lay out only that box */
+.reader-feed .r-asst pre, .reader-feed .r-res-full { color: var(--pal-text); background: var(--pal-bg-dim); border-color: var(--pal-bg3); }
+.reader-feed .r-asst pre code { color: var(--pal-text); background: none; }
+.reader-feed .r-cmd { color: var(--pal-text); }
+.reader-feed :is(.hljs-keyword, .hljs-doctag, .hljs-selector-tag, .hljs-template-tag) { color: var(--pal-red); }
+.reader-feed :is(.hljs-operator, .hljs-tag, .hljs-name, .hljs-section, .hljs-selector-pseudo, .hljs-property, .hljs-attribute) { color: var(--pal-orange); }
+.reader-feed :is(.hljs-type, .hljs-class, .hljs-attr, .hljs-built_in, .hljs-selector-class, .hljs-selector-id) { color: var(--pal-yellow); }
+.reader-feed :is(.hljs-title, .hljs-addition) { color: var(--pal-green); }
+.reader-feed :is(.hljs-string, .hljs-regexp, .hljs-code, .hljs-link) { color: var(--pal-aqua); }
+.reader-feed :is(.hljs-variable, .hljs-template-variable, .hljs-params, .hljs-subst, .hljs-bullet) { color: var(--pal-blue); }
+.reader-feed :is(.hljs-number, .hljs-literal, .hljs-symbol, .hljs-meta, .hljs-char) { color: var(--pal-purple); }
+.reader-feed .hljs-deletion { color: var(--pal-red); }
+.reader-feed :is(.hljs-comment, .hljs-quote, .d-no) { color: var(--pal-grey1); }
+.reader-feed :is(.hljs-params, .hljs-subst, .hljs-punctuation) { color: inherit; }
+.reader-feed .hljs-meta .hljs-keyword { color: var(--pal-purple); }
+
+/* a diff: rows with a background; the number and the sign are no text, so a copy is the code */
+.reader-feed pre code.language-diff { display: block; width: max-content; min-width: 100%; }
+.reader-feed .d-row { display: block; }
+.reader-feed .d-add { background: var(--pal-bg-diff-green); }
+.reader-feed .d-del { background: var(--pal-bg-diff-red); }
+.reader-feed .r-diff { margin: 2px 0 8px 14px; font-size: 12px; color: var(--pal-text); background: var(--pal-bg-dim); border: 1px solid var(--pal-bg3); }
+.reader-feed .r-diff-head { padding: 3px 8px; color: var(--pal-grey2); overflow-wrap: anywhere; border-bottom: 1px solid var(--pal-bg3); }
+.reader-feed .d-hunk > div { min-height: 1.45em; padding: 0 8px 0 8.5ch; text-indent: -8.5ch; white-space: pre-wrap; overflow-wrap: anywhere; }
+.reader-feed .d-hunk > div::before { content: attr(data-n) "   "; display: inline-block; width: 8.5ch; text-indent: 0; text-align: right; white-space: pre; color: var(--pal-grey1); }
+.reader-feed .d-hunk > .d-add::before { content: attr(data-n) " + "; color: var(--pal-green); }
+.reader-feed .d-hunk > .d-del::before { content: attr(data-n) " - "; color: var(--pal-red); }
+.reader-feed .d-next { border-top: 1px dashed var(--pal-bg5); }
+.reader-feed :is(.d-add, .d-del) .hljs-comment { color: var(--pal-grey2); }
+.reader-feed .d-add :is(.hljs-keyword, .hljs-selector-tag) { color: var(--pal-orange); }      /* red on green is under 4.5 : 1 */
+.reader-feed .r-diff-more { display: block; width: 100%; min-height: 32px; padding: 3px 8px; text-align: left; cursor: pointer; font: inherit;
+  color: var(--pal-grey2); background: none; border: 0; border-top: 1px solid var(--pal-bg3); }
+.reader-feed .r-diff-more:hover { color: var(--pal-text); }
+
+/* the marks of the search */
+.reader-feed mark.rs-hit { color: var(--pal-text-bright); background: var(--pal-bg-visual-yellow); box-shadow: 0 1px 0 var(--pal-yellow); }
+.reader-feed mark.rs-hit.rs-hit-cur { color: var(--pal-bg0); background: var(--pal-yellow); }
+.reader-feed mark.rs-hit { padding: 0; border-radius: 0; }

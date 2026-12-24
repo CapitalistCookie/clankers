@@ -104,6 +104,11 @@ def needs_you(text):
     return found[-200:] if found else None
 
 
+def first_line(text):
+    """The first line of prose in `text`: what a report says before its details."""
+    return last_line("\n".join(reversed(_CODE_FENCE.sub(" ", text or "").splitlines())))
+
+
 def last_line(text):
     """The last line of prose in `text` (code fences dropped), for a summary."""
     t = _CODE_FENCE.sub(" ", text or "")

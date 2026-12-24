@@ -21,6 +21,8 @@ permission question and a menu are only on the screen. The live panel shows them
 | `lib/reader.py` | Reads one transcript, on this machine or on an agy host. |
 | `handle_reader` in `lib/serve.py` | `GET /api/reader/<session>`. |
 | `lib/web/reader.js` | The page: feed, live panel, search. |
+| `lib/web/highlight.js` | The colours of code, diffs and file paths. |
+| `lib/palette.py`, `lib/palette.json` | The colours of an open session, for the page and for the terminal. |
 | `/ws/view/<session>` | Brings the screen rows and takes keys and text. |
 
 ## Which transcript
@@ -62,6 +64,25 @@ shows one line with the reason.
 - A tap opens or closes it at any time.
 - A session without a conversation gets the panel at full height.
 
+## Colours
+
+- `lib/palette.json` is the only file with hex colours for an open session. The server writes
+  it into the page as CSS variables (`--pal-red`, `--ansi-1`). To copy your own palette into
+  it, use `python3 lib/palette.py <file>`. To use another file without a copy, set
+  `CLANKER_PALETTE` for the dashboard. The page has the new colours after 2 minutes at most.
+- Chat draws the text plain. `highlight.js` adds the colours when a unit is less than 700 px
+  from the screen. It works 8 ms at a time and does each block one time.
+- The colours do not change the size of a line. Do not give a token a bold font, an italic
+  font or a padding.
+- The vendored highlighter loads at the first code, not with the page.
+- The language comes from the fence, from the file name or from the tool. Without them, only
+  text that is certain (JSON, a diff, a script with `#!`) gets colours.
+- agy: the call of a tool has the old and the new text, and its result has only a sentence. Both have the
+  number of the step (`step`), and `joined()` in `reader.js` puts them together. An edit that failed shows no rows.
+- A block of more than 20 000 characters stays plain.
+- An Edit, a Write or a Bash command that changed a file shows the first 10 rows of the
+  change. A tap shows the other rows (maximum 200).
+
 ## Rules
 
 1. **Show every record or say that you do not.** The reader reads a line of any
@@ -73,8 +94,8 @@ shows one line with the reason.
 3. **Text of a program is not text of the person.** Task notices, summaries, hook
    text and command output are one grey line each. A tap opens the line.
 4. **A message is visible at once.** It has a mark until the transcript has it.
-5. **Transcript text is not trusted.** Markdown goes through DOMPurify. All other
-   text goes into text nodes.
+5. **Transcript text is not trusted.** Markdown and the HTML of the highlighter go
+   through DOMPurify. All other text goes into text nodes.
 6. **Chat has no write path of its own.** Text and keys use `/ws/view`.
 7. **The page has a limit.** At the end of the feed it keeps at most 1500 units and
    loads older ones again when you scroll.
@@ -83,6 +104,7 @@ shows one line with the reason.
 
 - `tests/test_reader.py`: records, pages, notes, questions, search.
 - `tests/test_serve_ws.py`: the requests, for this machine and for an agy host.
+- `tests/test_highlight.py`: the languages, hostile text, the palette and its contrast.
 - `tests/test_reader_js.py`: the page on a fake DOM. A fake DOM has no layout: do a
   check of the follow mode and of the panel in a real browser, at 390x844 and at
   1440x900.

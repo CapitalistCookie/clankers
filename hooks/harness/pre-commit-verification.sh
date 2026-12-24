@@ -88,18 +88,27 @@ fi
 # (the lookup prints nothing) exit 0 here. Unregistered dirs used to fall
 # through to per-repo legacy heuristics.
 arch=$(python3 - "$(pwd)" <<'PY' 2>&1
-import os, subprocess, sys
+import os, re, subprocess, sys
+def read(text):
+    """The registry; without PyYAML (an agy host) the block style that clanker writes there."""
+    try:
+        import yaml
+        return yaml.safe_load(text) or {}
+    except ImportError:
+        blocks = re.findall(r"^  ([^\s:]+):\n((?:    .*\n?)*)", text.partition("projects:\n")[2], re.M)
+        return {"projects": {n: dict(re.findall(r"^    (archetype|path): (.+)$", b, re.M)) for n, b in blocks}}
+
+
 try:
-    import yaml
     d = sys.argv[1]
     r = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"],
                        capture_output=True, text=True, timeout=3)
     in_repo = r.returncode == 0 and r.stdout.strip()
     root = os.path.realpath(r.stdout.strip()) if in_repo else os.path.realpath(d)
-    reg_path = os.path.expanduser("~/projects/.clanker.yaml")
+    reg_path = os.environ.get("CLANKER_REGISTRY") or os.path.expanduser("~/projects/.clanker.yaml")
     if not os.path.exists(reg_path):
         sys.exit(0)                     # no registry: no research repos, not an error
-    reg = yaml.safe_load(open(reg_path)) or {}
+    reg = read(open(reg_path).read())
     for name, v in (reg.get("projects") or {}).items():
         if not isinstance(v, dict):
             continue

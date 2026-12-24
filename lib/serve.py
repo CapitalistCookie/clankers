@@ -4543,8 +4543,9 @@ _LIVE_HTML_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web"
 def _live_features_html():
     """Markup appended before </body> for the live features (terminal, sysmon,
     tiled view, orchestration)."""
+    import palette
     with open(_LIVE_HTML_PATH, encoding="utf-8") as f:
-        return f.read()
+        return f"<style>{palette.css()}</style>\n" + f.read()
 
 
 # ══════════════════════════════════════════════════════════════════════════════

@@ -426,6 +426,62 @@ def test_a_wake_that_needs_the_operator_pings_once_per_question(cc):
     assert cc.titles()[-1] == "w1: asks you"
 
 
+def test_a_session_that_stays_quiet_with_work_open_tells_where_it_is(cc):
+    # 2026-12-24: 122 turns in 16 hours, 2 pings, because a command or an agent always ran
+    s = cc.session("w1").status("shell", 1).task(1).say(3, "**Part 1 is in.**\n\nDetails.\n\nPart 2 runs.")
+    cc.until(4, 180, 6)
+    assert cc.posted == []
+    cc.until(184, 1200, 60)
+    assert cc.posted == [("w1 still working", "default", "hammer_and_wrench", "Part 1 is in.\nPart 2 runs.")]
+    s.task(1300).say(1302, "Part 2 is in.")                 # 18 min after the last ping
+    cc.until(1303, 1970, 60)
+    assert len(cc.posted) == 1
+    cc.until(1984, 9000, 300)                               # 30 min after it, and once
+    assert [p[3] for p in cc.posted[1:]] == ["Part 2 is in."]
+
+
+def test_no_word_from_a_quiet_session_that_works_ended_or_was_answered(cc):
+    a = cc.session("a").status("shell", 1).task(1).say(3, "One.")
+    b = cc.session("b").status("shell", 1).task(1).say(3, "One.")
+    c = cc.session("c").status("shell", 1).task(1).say(3, "One.")
+    cc.tick(20)
+    a.task(100)                                             # a long turn runs
+    b.human(100).say(102, "Yes.")
+    cc.tick(103)
+    cc.sessions.remove(c)
+    cc.until(110, 1000, 30)
+    assert sorted(cc.titles()) == ["b answered — work goes on", "c vanished mid-work"]
+
+
+def test_the_word_of_a_quiet_session_survives_a_restart_and_can_be_muted(cc, monkeypatch):
+    cc.session("w1").status("shell", 1).task(1).say(3, "One.")
+    cc.tick(20)
+    cc.start(100)
+    cc.until(100, 300, 20)
+    assert cc.titles() == ["w1 still working"]
+    monkeypatch.setenv("CLANKER_NTFY_MUTE", "still working")
+    cc.sessions[0].task(3000).say(3002, "Two.")
+    cc.until(3020, 3400, 20)
+    assert len(cc.posted) == 1 and cc.rows("quiet:%")[-1]["status"] == "dropped"
+
+
+def test_another_question_with_the_same_words_is_news(cc):
+    s = cc.session("w1").status("busy", 1)
+    for at, text in ((1, "Once the gate is green, should I deploy this part right away, or wait and ship it with the highlighting?"),
+                     (500, "Should I deploy `web-input` now? I recommend yes."),          # was taken for the first one
+                     (516, "Still waiting for your yes: should I deploy web-input now?"),    # that is the same one
+                     (600, "May I delete volume B?"), (640, "May I delete volume C?")):
+        s.peer(at).say(at + 1, text, agents=1)
+        cc.tick(at + 2)
+    assert len(cc.posted) == 4 and cc.posted[2][3] == "May I delete volume B?"
+    s.peer(700).say(701, "May I delete volume C?", agents=1)
+    cc.tick(702)
+    assert len(cc.posted) == 4
+    s.peer(2600).say(2601, "May I delete volume C?", agents=1)                           # still open after half an hour
+    cc.tick(2602)
+    assert len(cc.posted) == 5
+
+
 def test_the_end_of_all_work_waits_until_it_is_the_end(cc):
     s = cc.session("w1").status("busy", 1).task(1).say(3, "Part one is in.").status("idle", 3)
     cc.tick(5)
