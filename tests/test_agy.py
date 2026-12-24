@@ -276,15 +276,16 @@ def test_the_boot_script_lets_tmux_continuum_restore_first(host):
         f.write('ps -o args= -p "$(tmux display -p "#{pid}")" > ~/server\nsleep 1\n'
                 '[ "$(tmux list-sessions | wc -l)" = 1 ] || exit\nsleep 2\n'
                 'for s in two-agy by-hand; do tmux new-session -d -s "$s" -c /; done\n')
-    with open(os.path.join(host.home, ".tmux.conf"), "w") as f:
-        f.write("run-shell -b 'bash ~/.tmux/plugins/tmux-continuum/scripts/continuum_restore.sh'\n")
     for label in ((), ("two",), ("three",)):
         assert host.clanker("new", "agy", "model4301", *label, "-d").returncode == 0
     assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
     host.remote_tmux("kill-server")
+    # only now: on a busy box the plugin of the first server took the name "two-agy" before `new` did
+    with open(os.path.join(host.home, ".tmux.conf"), "w") as f:
+        f.write("run-shell -b 'bash ~/.tmux/plugins/tmux-continuum/scripts/continuum_restore.sh'\n")
     env = {k: v for k, v in host.env.items() if not k.startswith("TMUX")}
     p = subprocess.run(["/bin/bash", os.path.join(host.home, ".config/clanker/agy-sessions.sh")], capture_output=True, text=True,
-                       timeout=60, env={**env, "HOME": host.home, "TMUX_TMPDIR": host.tmux})
+                       timeout=150, env={**env, "HOME": host.home, "TMUX_TMPDIR": host.tmux})      # it waits for such a plugin of any test run
     assert p.returncode == 0, p.stderr
     got = host.remote_tmux("list-panes", "-a", "-F", "#{session_name} #{pane_current_path}").stdout.split("\n")
     assert sorted(x for x in got if x) == ["by-hand /", f"model4301-agy {host.proj}", f"three-agy {host.proj}", "two-agy /"]

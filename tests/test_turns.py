@@ -129,6 +129,13 @@ def test_agy_turn_rich_dict(info, want):
     ("**Shall I move `l4-b` to a CPU machine?** It would be the first real one.\n\nThe rest runs.",
      "Shall I move l4-b to a CPU machine?"),
     ("The link still needs [your approval](https://x.example/a?b=1).", "The link still needs your approval."),
+    # the message of 2026-12-24 17:28: its ping showed the question that it quotes, not the one it asks
+    ("14 questions were lost, including my own \"Should I deploy web-input now?\". Now it is right.\n\n"
+     "**Is your phone an iPhone or Android?** iPhones only get 250 wake-ups a day.", "Is your phone an iPhone or Android?"),
+    ("The page asks \u201cDo you want to go on?\u201d and then goes on.", None),
+    ("**Was it us?** No, it was the host.\n\nPart two runs.", None),
+    ("**Should renders go first while there's only one L4?** I would say yes, because they are short.",
+     "Should renders go first while there's only one L4?"),
     ("**Your decision: should remote PCs also use the login?** The other session asks the same.",
      "Your decision: should remote PCs also use the login?"),
     ("I still need your usage cap for this week before I start.", "I still need your usage cap for this week before I start."),

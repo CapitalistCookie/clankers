@@ -72,7 +72,8 @@ _SENTENCE = re.compile(r"[^.!?\n]+(?:\.(?=\w)[^.!?\n]*)*(?:[.!?]+|\n|\Z)")
 _TO_YOU = re.compile(
     r"\b(may|can|shall|should|could) (i|we)\b|\b(do|did|would|will|could|can|are|have) you\b|\b(yes or no)\b"
     r"|\b(want|like) me to\b|\b(may|can|should|shall|could) (it|they|the|this|that|these|someone|our|its|two|gpu)\b.*\?"
-    r"|\b(which|what|when|where|how|who)\b.*\b(you|your|i|we)\b.*\?", re.I)
+    r"|\b(which|what|when|where|how|who)\b.*\b(you|your|i|we)\b.*\?"
+    r"|\byour?\b.*\?|\bshould\b.*\?|\b(is|are) (it|that|this|these|those)\b.*\b(ok|okay|fine|all right)\b.*\?", re.I)
 _NEEDS = re.compile(
     r"\b(wait(s|ing)?|blocked|hangs?|depends?) (for|on) (you\b|your (answer|approval|decision|go|ok|reply|yes|call|input|choice|word|sign))"
     r"|\bneed(s|ed)? (you to|from you|you for|your (answers?|approval|decisions?|ok|yes|word|go|two|usage|call|input|choice))\b|\b(need|needs|needed) from you\b|\bstill needs? you\b"
@@ -84,13 +85,16 @@ _NEEDS = re.compile(
 _NOT_NEEDED = re.compile(r"^no\b|\b(nothing|no one|nobody|no longer|not|never|none|without|don't|doesn't|didn't|isn't|aren't|won't|no need)\b", re.I)
 
 
+_QUOTED_ASK = re.compile(r"[\"\u201c][^\"\u201d\n]*\?[\"\u201d]")      # a report that quotes a question asks nothing
+
+
 def needs_you(text):
     """The sentence of `text` that asks the person for something, anywhere in it, or
     None: a question put to them ("Shall I move it?" in the middle of a report), or a
     statement that the work waits for them ("Waiting on you: approve GC-003"). "Nothing
     is waiting on you" is none, and so is a heading that asks itself ("Was it us?")."""
     t = _prose(text)
-    t = re.sub(r"\*\*|__", "", re.sub(r"[\"\u201c][^\"\u201d\n]{0,3}\?[\"\u201d]", " ", t))
+    t = _QUOTED_ASK.sub(" ", re.sub(r"\*\*|__", "", t))
     found = None
     for m in _SENTENCE.finditer(t):
         s = m.group(0).strip(" \t\n-*>#|")
