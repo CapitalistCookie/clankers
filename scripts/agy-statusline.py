@@ -90,6 +90,38 @@ def _agy_pid():
     return os.getppid()
 
 
+def quota_time(path, data, now):
+    """{quota_at, quota_sig[, last_quota]}: when this session's quota was news. agy runs the statusline
+    for a resize as well, with the quota it heard long ago. News is another quota, or more output
+    tokens (an answer). The first run of a session cannot tell: no quota_at. A payload without quota
+    keeps the last one."""
+    try:
+        with open(path) as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        old = {}
+    was = old.get("state") if isinstance(old, dict) and isinstance(old.get("state"), dict) else {}
+    if not was or (data.get("email") and was.get("email") and data["email"] != was["email"]):
+        old = {}
+    quota = data.get("quota")
+    if not isinstance(quota, dict):
+        last = was.get("quota") if old and isinstance(was.get("quota"), dict) else old.get("last_quota")
+        return {k: v for k, v in (("quota_at", old.get("quota_at")), ("quota_sig", old.get("quota_sig")),
+                                  ("last_quota", last)) if v}
+    out = (data.get("context_window") or {}).get("total_output_tokens") or 0
+    sig = [data.get("conversation_id"), out, sorted(
+        [str(k), b.get("remaining_fraction"), b.get("remaining_amount"), b.get("reset_time")]
+        for k, b in quota.items() if isinstance(b, dict))]
+    before = old.get("quota_sig")
+    if before == sig:
+        at = old.get("quota_at")
+    elif not before:
+        at = None
+    else:                                 # a new conversation in the same pane shows the quota it had
+        at = now if sig[2] != before[2] or (sig[0] == before[0] and out > before[1]) else old.get("quota_at")
+    return {"quota_sig": sig, **({"quota_at": at} if at else {})}
+
+
 def write_state(data, now):
     pane = os.environ.get("TMUX_PANE") or ""
     key = pane.lstrip("%") if pane.startswith("%") and pane[1:].isdigit() else f"pid-{_agy_pid()}"
@@ -104,6 +136,7 @@ def write_state(data, now):
         state_data["waiting_count"] = wc
     rec = {"at": now, "pane": pane or None, "slot": os.environ.get("CLANKER_SLOT") or None,
            "user": os.environ.get("USER") or os.environ.get("LOGNAME"), "state": state_data}
+    rec.update(quota_time(path, data, now))
     tmp = f"{path}.{os.getpid()}"
     with open(tmp, "w") as f:
         f.write(json.dumps(rec, separators=(",", ":")) + "\n")

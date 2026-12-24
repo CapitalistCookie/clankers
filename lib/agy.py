@@ -33,6 +33,7 @@ import sys
 import time
 
 import remote
+import usage_figures
 
 STATE_DIR = "$HOME/.cache/agy-state"     # on the host, written by agy-statusline.py
 DEFAULT_AGY = "$HOME/.local/bin/agy"     # the installer's default (antigravity.google/docs/getting-started)
@@ -328,6 +329,9 @@ for f in sorted(glob.glob(H + "/.cache/agy-state/*.json")):
                     continue
             d["pane"] = "pid-" + pid
         d = compact_state(d)
+        cid = str((d.get("state") or {}).get("conversation_id") or "")
+        tr = H + "/.gemini/antigravity-cli/brain/" + cid + "/.system_generated/logs/transcript.jsonl"
+        d["said_at"] = os.path.getmtime(tr) if cid and "/" not in cid and os.path.isfile(tr) else None
         print(str(int(st_info.st_mtime)) + "\t" + json.dumps(d, separators=(",", ":")))
         s = d.get("state") or {}
         if isinstance(s, dict) and d.get("pane"):
@@ -842,12 +846,57 @@ def quota_of(payload):
     return out
 
 
+def quota_time(st):
+    """When the quota in a session's state file was true. agy re-runs its statusline for a resize
+    too, with the quota it last heard, so the file's own time is not it: the script on the host keeps
+    `quota_at`. Without it (an older script): never later than a bucket's reset that has passed."""
+    at = usage_figures.number(st.get("at"))
+    if usage_figures.number(st.get("quota_at")):
+        return st["quota_at"]
+    resets = [w["resets_at"] for w in usage_figures.windows_in(st["state"].get("quota")).values()]
+    return min([at] + [r for r in resets if r and r <= at]) if at else None
+
+
+def _usage_cache_path():
+    return os.path.join(os.environ.get("CLANKER_DATA", "/data/clanker"), "cache", "agy-usage.json")
+
+
+def fetch_usage(h):
+    """Ask the host's agy itself (`agy usage --json`, agy 1.6: no model call, ~2 s) and keep the
+    answer for usage(). Returns an error text or None. An agy without the command is not run:
+    it would take the word for a prompt."""
+    a = agy_path(h)
+    try:
+        p = remote.run(h, f'"{a}" --help 2>&1 | grep -qE "^ +usage " || {{ echo "this agy has no usage command"; exit 3; }}; '
+                          f'timeout 40 "{a}" usage --json </dev/null 2>&1', user=h.get("user"), timeout=60)
+        ans, err = None, None
+        try:
+            ans = json.loads(p.stdout)
+        except ValueError:
+            err = (p.stdout or p.stderr or "").strip()[:160] or f"rc {p.returncode}, no answer"
+        if ans is not None and not usage_figures.windows_in(ans):
+            ans, err = None, "its answer has no quota bucket that clanker can read"
+    except remote.RemoteError as e:
+        ans, err = None, str(e)
+    path, now = _usage_cache_path(), time.time()
+    cache = usage_figures.read_json(path)
+    cache[h["name"]] = dict(cache.get(h["name"]) or {}, tried_at=now, error=err,
+                            **({"at": now, "answer": {"command": ans["command"]}} if ans else {}))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(cache, f)
+    os.replace(tmp, path)
+    return err
+
+
 def usage(reads=None, sess_rows=()):
     """One dict per agy host (its one login), shaped like accounts slots for
     lib/fleet.py, with id "agy": {id, agent, host, user, email, plan, usable, why,
-    warnings, five_hour, seven_day, resets_at, quota, figure_at, figure_source,
-    sessions, home}."""
+    warnings, quota, sessions, home} and the figure fields of lib/usage_figures.py:
+    5h and 7d are the tightest bucket of that kind, `windows` has every bucket."""
     reads = read_all() if reads is None else reads
+    asked = usage_figures.read_json(_usage_cache_path())
     count = {}
     for r in sess_rows:
         if r.get("agent") == "agy":
@@ -858,17 +907,20 @@ def usage(reads=None, sess_rows=()):
         mine = [st for st in (rd or {}).get("states", []) if isinstance(st.get("state"), dict)]
         mine.sort(key=lambda st: st.get("at") or 0)
         latest = mine[-1]["state"] if mine else {}
-        with_q = [st for st in mine if st["state"].get("quota") is not None]
-        newest = with_q[-1] if with_q else None
-        payload = (newest or {}).get("state") or {}
         who = next((st["state"] for st in reversed(mine) if st["state"].get("email")), {})
-        buckets = quota_of(payload)
-        fig = {"five_hour": None, "seven_day": None}
-        resets = {"five_hour": None, "seven_day": None}
-        for b in buckets:
-            k = b["kind"]
-            if k and b["used"] is not None and (fig[k] is None or b["used"] > fig[k]):
-                fig[k], resets[k] = b["used"], b["reset_time"]
+        # one login: a session that still shows another one's quota does not count
+        same = [st for st in mine if st["state"].get("email") in (None, who.get("email"))]
+        for st in same:                          # a payload without quota (before the first answer) erases nothing
+            if st["state"].get("quota") is None and isinstance(st.get("last_quota"), dict):
+                st["state"] = dict(st["state"], quota=st["last_quota"])
+        with_q = sorted((st for st in same if st["state"].get("quota") is not None), key=lambda st: quota_time(st) or 0)
+        buckets = quota_of(with_q[-1]["state"] if with_q else {})
+        reports = [usage_figures.report("live", quota_time(st), usage_figures.windows_in(st["state"]["quota"]), "all")
+                   for st in with_q]
+        own = asked.get(name) or {}
+        if own.get("at"):
+            reports.append(usage_figures.report("agy usage", own["at"], usage_figures.windows_in(own.get("answer")), "all"))
+        fig = usage_figures.fields(usage_figures.merge(reports), usage_figures.tightest)
         why = ""
         if rd is None:
             why = "not read"
@@ -877,17 +929,16 @@ def usage(reads=None, sess_rows=()):
         warn = []
         if latest.get("agent_state") == "authenticating":
             warn.append("not signed in: agy asks for a Google sign-in (the owner signs in: clanker open <session>)")
-        elif newest is None and not why:
+        elif not fig["figure_at"] and not why:
             warn.append("no quota figure yet" + ("" if mine else " (no session has run the statusline)"))
-        at = newest.get("at") if newest else None
-        out.append({"id": h.get("account") or "agy", "agent": "agy", "host": name, "user": h.get("user"),
-                    "email": who.get("email"), "plan": who.get("plan_tier"),
-                    "status": "live" if not why else "unreachable", "usable": not why, "why": why,
-                    "warnings": warn, "five_hour": fig["five_hour"], "seven_day": fig["seven_day"],
-                    "resets_at": resets, "quota": buckets, "home": False,
-                    "figure_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)) if at else None,
-                    "figure_source": "agy-statusline" if at else None, "stale": False,
-                    "sessions": count.get(name, 0)})
+        elif fig["stale"]:
+            warn.append(f"usage not known since {fig['figure_at']}")
+        out.append(usage_figures.with_sessions(
+            {"id": h.get("account") or "agy", "agent": "agy", "host": name, "user": h.get("user"),
+             "email": who.get("email"), "plan": who.get("plan_tier"),
+             "status": "live" if not why else "unreachable", "usable": not why, "why": why,
+             "warnings": warn, "quota": buckets, "home": False, **fig},
+            count.get(name, 0), usage_figures.tightest))
     return out
 
 

@@ -12,7 +12,10 @@ Rules (operator, 2026-09-24):
   * Read the OAuth access token from <config dir>/.credentials.json on every
     run, because Claude Code rotates it. Never store it anywhere else, never
     print it, never call a token or refresh endpoint.
-  * Write the cache only on HTTP 200 with a parseable Fable weekly entry.
+  * Write the F5 figure only on HTTP 200 with a parseable Fable weekly entry.
+  * The same answer names every limit window. All of them go into the cache
+    (`limits` as sent, `rate_limits` in the statusline's shape, `limits_at`,
+    `account`) for clanker's figures (lib/usage_figures.py), 2026-12-24.
   * On any failure keep the old cache and append one line to usage.err,
     rotated to usage.err.1 at 50 KB.
   * usage.next holds the earliest epoch at which the statusline may start
@@ -215,6 +218,41 @@ def parse_fable(data):
     return None
 
 
+def all_limits(data):
+    """{limits, rate_limits} of the answer: the list as it came, without what nobody reads, and the
+    two account windows as Claude Code hands them to a statusline. None without a readable window."""
+    if not isinstance(data, dict):
+        return None
+    keep = ("kind", "percent", "percent_precise", "resets_at", "scope")
+    items = [{k: i[k] for k in keep if k in i} for i in data.get("limits") or [] if isinstance(i, dict)] \
+        if isinstance(data.get("limits"), list) else []
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    rate = {}
+    for key, kind in (("five_hour", "session"), ("seven_day", "weekly_all")):
+        top = data.get(key) if isinstance(data.get(key), dict) else {}
+        it = next((i for i in items if i.get("kind") == kind), {})
+        pct = next((v for v in (it.get("percent_precise"), top.get("utilization_precise"), it.get("percent"),
+                                top.get("utilization")) if num(v)), None)
+        if pct is None:
+            continue
+        try:
+            reset = parse_iso(it.get("resets_at") or top.get("resets_at"))
+        except (TypeError, ValueError, AttributeError):
+            reset = None
+        rate[key] = {"used_percentage": pct, "resets_at": reset}
+    return {"limits": items, "rate_limits": rate} if rate or any(num(i.get("percent")) for i in items) else None
+
+
+def account_uuid():
+    """The account that this config dir is logged in to now (Claude Code's own state file), or None."""
+    cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+    try:
+        with open(os.path.join(cfg, ".claude.json") if cfg else os.path.expanduser("~/.claude.json")) as f:
+            return (json.load(f).get("oauthAccount") or {}).get("accountUuid")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def _alarm(signum, frame):
     raise HardLimit("run exceeded %d s" % HARD_LIMIT)
 
@@ -287,12 +325,19 @@ def refresh(d, force):
         except ValueError:
             data = None
         fable = parse_fable(data)
+        t = int(time.time())
+        every = all_limits(data)
+        if every:
+            every = dict(every, limits_at=t, account=account_uuid())
         if fable is None and (not isinstance(data, dict) or not isinstance(data.get("limits"), list)
                               or fable_scoped(data)):
+            if every:                     # F5 keeps its old figure and time; the other windows are news
+                write_atomic(os.path.join(d, "usage.json"), json.dumps(dict(old or {"v": 1}, **every),
+                                                                       separators=(",", ":")) + "\n")
             return fail("HTTP 200 without a parseable Fable weekly entry in limits[]")
-        t = int(time.time())
         # fable None: this account has no Fable weekly limit — the statusline shows no F5
-        entry = {"v": 1, "fetched_at": t, "source": urllib.parse.urlsplit(url).path, "fable": fable}
+        entry = {"v": 1, "fetched_at": t, "source": urllib.parse.urlsplit(url).path, "fable": fable,
+                 **(every or {})}
         write_atomic(os.path.join(d, "usage.json"), json.dumps(entry, separators=(",", ":")) + "\n")
         write_atomic(os.path.join(d, "usage.next"), "%d\n" % (t + TTL))
         print("ok: F5 %s%% resets %s" % (fable["percent"], utc(fable["resets_at"])) if fable

@@ -35,7 +35,7 @@ def _row(slot, cfg, real, status="live", declared=None, plan="max", fh=0.1, sd=0
          "five_hour": fh, "seven_day": sd, "stale": False, "fence": None, "leases": 0,
          "caps": {"five_hour_stand_down": 0.8, "seven_day_stand_down": 0.98},
          "config_dir": cfg, "resolves_to": real, "resets_at": {}, "owner_note": "test",
-         "figure_at": "2026-10-29T02:00:00Z", "figure_source": "mirror:clanker-statusline"}
+         "figure_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "figure_source": "mirror:clanker-statusline"}
     r.update(kw)
     return r
 
@@ -218,7 +218,8 @@ def test_copy_plan_verdicts_and_departure_manifest(tmp_path, monkeypatch):
     session_switch.copy_files(src, dst, copies)
     for rel in rels:
         assert open(os.path.join(dst, rel), "rb").read() == open(os.path.join(src, rel), "rb").read()
-        assert oct(os.stat(os.path.join(dst, rel)).st_mode & 0o777) in ("0o600", "0o644")
+        if rel in dict(copies):          # the others are this test's own, with the umask it runs under
+            assert oct(os.stat(os.path.join(dst, rel)).st_mode & 0o777) in ("0o600", "0o644")
     # someone writes to dst after it was recorded: diverged again, and nothing is copied
     _w(f"{dst}/tasks/{sid}/1.json", b'{"s":"edited elsewhere"}')
     _w(f"{src}/tasks/{sid}/1.json", b'{"s":"newer"}')

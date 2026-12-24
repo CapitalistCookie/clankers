@@ -132,6 +132,8 @@
   "lib/tmux_manager.py",
   "lib/turns.py",
   "lib/turnwatch.py",
+  "lib/usage_figures.py",
+  "lib/usage_watch.py",
   "lib/vendor/LICENSES.md",
   "lib/vendor/addon-fit.min.js",
   "lib/vendor/addon-web-links.min.js",
@@ -194,6 +196,9 @@
   "tests/fakes/ssh",
   "tests/fakes/tmux",
   "tests/fixtures/registry.yaml",
+  "tests/fixtures/usage/agy.json",
+  "tests/fixtures/usage/claude-endpoint.json",
+  "tests/fixtures/usage/claude-statusline.json",
   "tests/standin/Dockerfile",
   "tests/standin/fake_agy.py",
   "tests/standin/walk.py",
@@ -259,6 +264,7 @@
   "tests/test_tunnel_check.py",
   "tests/test_turns.py",
   "tests/test_unified_sessions.py",
+  "tests/test_usage_figures.py",
   "tests/test_vhost_proxy.py",
   "tests/test_webauth.py",
   "tests/test_webkeys.py",
@@ -266,5 +272,5 @@
   "tools/archive-transcripts.sh",
   "tools/hooktax.sh"
  ],
- "source_commit": "8443ea9"
+ "source_commit": "b19a36f"
 }

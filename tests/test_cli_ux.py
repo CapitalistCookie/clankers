@@ -1,6 +1,6 @@
 """The everyday CLI (2026-10-29): the account as a plain word, `clanker ls`, forgiving
 session names, the grouped help, completion, and every account's usage — from live
-sessions' statuslines (harvest_limits) to `clanker ls` and the dashboard.
+sessions' statuslines to `clanker ls` and the dashboard.
 
 The end-to-end tests reuse the tmp box of test_session_accounts.py (fake tmux, claude
 and claude-acct; nothing live is touched)."""
@@ -31,13 +31,6 @@ def _load_cli():
     spec = importlib.util.spec_from_loader("clanker_cli", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
-    return mod
-
-
-def _load_statusline():
-    spec = importlib.util.spec_from_file_location("statusline_ux", os.path.join(REPO, "scripts", "statusline.py"))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
     return mod
 
 
@@ -175,32 +168,7 @@ def test_completion_candidates(box):
     assert "complete -o default -F _clanker_complete clanker" in script
 
 
-# ─── every account's usage: statusline → mirror → ls / dashboard ───────────
-
-def test_harvest_publishes_only_real_api_responses(tmp_path, monkeypatch):
-    sl = _load_statusline()
-    monkeypatch.setenv("CLANKER_LIMITS_DIR", str(tmp_path))
-    path = tmp_path / "a3.json"
-    read = lambda: json.loads(path.read_text())
-    # a session already running when this code arrives: its figures may be old — record only
-    assert sl.harvest_limits("a3", "old", 40, 70, 2000000000, 2000500000, now=1000) is False
-    assert "five_hour" not in read()
-    # a new session: no figures yet, then its first API response — published
-    assert sl.harvest_limits("a3", "new", None, None, None, None, now=1010) is False
-    assert sl.harvest_limits("a3", "new", 55, 80, 2000000000, 2000500000, now=1020) is True
-    d = read()
-    assert (d["five_hour"], d["seven_day"], d["source"]) == (0.55, 0.8, "statusline")
-    assert d["windows_at"] == "1970-01-01T00:17:00Z" and d["resets_at"]["five_hour"].startswith("2033-")
-    # the idle session re-runs every 10 s with its old figures: nothing is published
-    assert sl.harvest_limits("a3", "old", 40, 70, 2000000000, 2000500000, now=1030) is False
-    assert read()["five_hour"] == 0.55
-    # the busy session's next response: published
-    assert sl.harvest_limits("a3", "new", 57, 80, 2000000000, 2000500000, now=1040) is True
-    assert read()["five_hour"] == 0.57
-    # no slot, or a dir that is no slot: nothing
-    assert sl.harvest_limits(None, "x", 1, 1, None, None) is False
-    assert sl.harvest_limits("?", "x", 1, 1, None, None) is False
-
+# ─── every account's usage: ls / dashboard (the figures: test_usage_figures.py) ───
 
 def test_dashboard_status_carries_every_accounts_usage(box, monkeypatch):
     from test_session_accounts import _import_serve, _use_box_env
@@ -212,7 +180,7 @@ def test_dashboard_status_carries_every_accounts_usage(box, monkeypatch):
     us = {u["id"]: u for u in serve.account_usage(sl, sessions)}
     assert set(us) == {"a1", "a2", "a3"}                              # a5 (empty) is not shown
     assert us["a3"]["sessions"] == 1 and us["a3"]["five_hour"] == 0.85
-    assert us["a3"]["figure_source"] == "mirror:clanker-statusline"
+    assert us["a3"]["figure_source"] == "live"
     assert us["a2"]["usable"] is False
 
 

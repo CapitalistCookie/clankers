@@ -21,6 +21,7 @@ import time
 
 import accounts
 import claude_registry
+import usage_figures
 
 # Claude's registry status → state. "idle" (at its prompt) is decided by the last turn
 # (lib/turns.py): done, waiting (it asks you something), limit or error.
@@ -182,7 +183,7 @@ def usage(sl, fleet_rows=()):
     for s in sl:
         if s["status"] == "empty" or s.get("single"):
             continue
-        out.append(dict(s, sessions=count.get(s["id"], 0)))
+        out.append(usage_figures.with_sessions(s, count.get(s["id"], 0)))
     return out
 
 
@@ -279,9 +280,14 @@ def pct(v):
     return f"{round(v * 100)}%" if isinstance(v, (int, float)) else "?"
 
 
+def _column(s, kind):
+    """The window that a 5H or 7D column shows (agy: the tightest of its model groups)."""
+    ws = s.get("windows") or []
+    return usage_figures.tightest(ws, kind) if s.get("agent") == "agy" else next((w for w in ws if w["id"] == kind), None)
+
+
 def _source(s, now):
     src = (s.get("figure_source") or "").replace("mirror:", "")
-    src = {"clanker-statusline": "live", "probe": "probe", "agy-statusline": "agy"}.get(src, src)
     at = s.get("figure_at")
     age = ""
     if at:
@@ -291,7 +297,11 @@ def _source(s, now):
             age = "just now" if a == "now" else a + " ago"
         except ValueError:
             age = ""
-    out = " ".join(x for x in (src, age) if x) + (" (stale)" if s.get("stale") else "")
+    out = f"not known for {age.replace(' ago', '')}" if s.get("stale") else " ".join(x for x in (src, age) if x)
+    shown = {id(w) for w in (_column(s, "five_hour"), _column(s, "seven_day"))}
+    more = [f"{w['label']} {pct(w['used'])}" for w in s.get("windows") or ()
+            if w["state"] != "none" and id(w) not in shown]
+    out = " · ".join(x for x in (out, *more) if x)
     if s.get("agent") == "agy":
         first = (s.get("warnings") or ["no figure yet"])[0].split(":")[0]
         out = " ".join(x for x in (out or first, s.get("email")) if x)
@@ -309,8 +319,9 @@ def render_usage(us, now, paint=None):
             off.append(f"{s['id']} ({s['why'].split(' (')[0]})")
             continue
         r = s.get("resets_at") or {}
-        five = paint(f"{pct(s.get('five_hour')):>4}", _load(s.get("five_hour")))
-        seven = paint(f"{pct(s.get('seven_day')):>4}", _load(s.get("seven_day")))
+        cell = lambda k: "-" if s.get("windows") and (_column(s, k) or {"state": "none"})["state"] == "none" else pct(s.get(k))
+        five = paint(f"{cell('five_hour'):>4}", _load(s.get("five_hour")))      # "-": the account has no such limit
+        seven = paint(f"{cell('seven_day'):>4}", _load(s.get("seven_day")))
         if s.get("agent") == "agy":                                  # one row per host: its one login
             lines.append(paint(f"Antigravity on {s['host']} — quota from agy's statusline, used = 1 - remaining", "dim"))
         plan = re.sub(r"^Google AI ", "", s.get("plan") or "-")     # agy's plan_tier: "Google AI Pro" → Pro
@@ -320,7 +331,7 @@ def render_usage(us, now, paint=None):
     if off:
         lines.append(paint("not usable: " + ", ".join(off), "dim"))
     if any(s["home"] and s["usable"] for s in us):
-        lines.append("* = the home login (~/.claude)    FIGURE: live = from a running session's statusline")
+        lines.append("* = the home login (~/.claude)    FIGURE: live = from a running session's answers")
     return "\n".join(lines)
 
 
@@ -406,7 +417,7 @@ def render_down(down, paint=None):
 
 def as_json(rs, us, down=()):
     keep = ("id", "status", "plan", "usable", "why", "warnings", "five_hour", "seven_day", "resets_at",
-            "figure_at", "figure_source", "stale", "sessions", "home", "agent", "host", "email", "quota")
+            "figure_at", "figure_source", "stale", "windows", "sessions", "home", "agent", "host", "email", "quota")
     return json.dumps({"accounts": [{k: s.get(k) for k in keep} for s in us], "sessions": rs,
                        "unreachable": list(down)}, indent=1)
 

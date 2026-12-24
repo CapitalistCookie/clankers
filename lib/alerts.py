@@ -224,6 +224,16 @@ def check_pings(now=None, agy_rows=None):
         ledger.close()
 
 
+def check_usage(now=None):
+    """The watchdog of the usage figures (lib/usage_watch.py): refreshes a figure that grows old and
+    raises one alert for an account whose chain has a broken link. Run like check_pings. Returns the
+    alerts that stand."""
+    import time
+    import usage_watch
+    return usage_watch.check(now or time.time(), _create_alert,
+                             lambda i: os.path.exists(os.path.join(ALERTS_DIR, f"{i}.json")) and _dismiss_alert(i))
+
+
 def _escalate_ignored(days=3):
     """P12 (audit §7): a warning ignored N days must get LOUDER, not quieter —
     the unpushed-commits warning sat active 3 days, visible only inside the
@@ -439,6 +449,12 @@ def handle_alert(action, alert_id=None, message=None, cron=False, json_output=Fa
                                 else {"status": "ok"})
         except Exception as e:
             results["pings"] = {"status": "error", "details": f"the ping watchdog failed: {e}"}
+        try:
+            standing = check_usage()
+            results["usage"] = ({"status": "warning", "details": [m for _k, m in standing]} if standing
+                                else {"status": "ok"})
+        except Exception as e:
+            results["usage"] = {"status": "error", "details": f"the usage watchdog failed: {e}"}
         esc = _escalate_ignored()
         if esc:
             results["escalations"] = {"status": "warning", "details": esc}

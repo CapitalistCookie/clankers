@@ -45,7 +45,7 @@ ORANGE  = "\033[38;5;208m"
 LABEL   = "\033[38;5;244m"   # muted gray for row labels
 DELTA   = "\033[38;5;244m"   # muted gray for (+N) deltas
 
-USAGE_DIR = os.path.expanduser("~/.cache/clanker")
+USAGE_DIR = os.environ.get("CLANKER_USAGE_DIR") or os.path.expanduser("~/.cache/clanker")
 USAGE_TTL = 300          # s: the F5 cache is fresh this long; older starts one detached refresher
 USAGE_MAX_AGE = 3600     # s: older than this the F5 segment is marked stale
 USAGE_REFRESHER = os.path.expanduser("~/.claude/scripts/statusline-usage-refresh.py")
@@ -324,7 +324,7 @@ def account_slot():
     return "?"
 
 
-LIMITS_KEEP_S = 7 * 86400   # a session's last-seen figures are kept this long in its slot's file
+LIMITS_KEEP_S = 86400       # a session that said nothing for this long is forgotten
 
 
 def limits_dir():
@@ -335,49 +335,106 @@ def _iso(ts):
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ts else None
 
 
-def harvest_limits(slot, session_id, five_pct, seven_pct, five_reset, seven_reset, now=None):
-    """Publish this session's rate_limits as its slot's usage figure: <limits dir>/<slot>.json in the
-    claude-acct figure-mirror format (five_hour/seven_day fractions, resets_at, windows_at), which
-    claude-acct, `clanker ls` and the dashboard read for every account.
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
-    Claude re-runs the statusline every 10 s with the figures of its LAST API response, so a refresh is
-    not a fresh figure. A session publishes only when its own figures change from a state it saw
-    before — from none (its first API response) or from older ones — so windows_at is the time of a
-    real response, an idle session never re-stamps old figures as new, and a session already running
-    when this code arrived only records its first observation. Returns True when it published."""
-    if not slot or slot == "?" or not session_id:
-        return False
+
+def account_uuid():
+    """The login of this session's config dir (Claude Code's own state file), or None."""
+    cfg = os.environ.get("CLAUDE_CONFIG_DIR")
     try:
-        v = None if five_pct is None or seven_pct is None else [
-            round(float(five_pct) / 100, 4), round(float(seven_pct) / 100, 4),
-            to_epoch(five_reset), to_epoch(seven_reset)]
+        with open(os.path.join(cfg, ".claude.json") if cfg else os.path.expanduser("~/.claude.json")) as f:
+            return (json.load(f).get("oauthAccount") or {}).get("accountUuid")
     except Exception:
+        return None
+
+
+def answered_at(data, now):
+    """When the main conversation got its last answer: the prompt cache's end minus its lifetime."""
+    pc = data.get("prompt_cache") if isinstance(data.get("prompt_cache"), dict) else {}
+    end, ttl = to_epoch(pc.get("expires_at")), {"5m": 300, "1h": 3600}.get(pc.get("ttl"))
+    return end - ttl if end and ttl and 0 < end - ttl <= now + 5 else None
+
+
+def _mirror(rate, at, source):
+    """The figure in claude-acct's figure-mirror format. A window that is not named holds nobody back:
+    0 used, no reset (claude-acct takes a figure without `five_hour` for unknown and probes)."""
+    w = {k: rate.get(k) if isinstance(rate.get(k), dict) else {} for k in ("five_hour", "seven_day")}
+    return dict({k: round((_num(x.get("used_percentage")) or 0) / 100, 4) for k, x in w.items()},
+                resets_at={k: _iso(to_epoch(x.get("resets_at"))) for k, x in w.items()},
+                windows_at=_iso(at), logged_in=True, source=source)
+
+
+def harvest_limits(slot, data, now=None):
+    """Publish this session's `rate_limits` as its account's figure, for clanker (lib/usage_figures.py:
+    `report`, verbatim, so a new window needs no change here) and claude-acct (the top-level fields).
+
+    Claude re-runs the statusline every 10 s with the limits of its LAST answer, so a run is not a fresh
+    figure. The figure's time is the time of the answer: now when the session's cost has risen since its
+    last run (only an answer does that), else the answer's own time. An idle session stamps nothing, a
+    payload without limits erases nothing, and an older answer never replaces a newer one.
+    `last` tells clanker's watchdog what the newest answer brought. Returns True when it published."""
+    sid = data.get("session_id")
+    if not slot or slot == "?" or not sid:
         return False
     now = int(now or time.time())
-    d = limits_dir()
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    path = os.path.join(d, slot + ".json")
+    rate = data.get("rate_limits") if isinstance(data.get("rate_limits"), dict) else {}
+    readable = any(isinstance(w, dict) and _num(w.get("used_percentage")) is not None for w in rate.values())
+    cost = _num((data.get("cost") or {}).get("total_cost_usd"))
+    me = {"c": cost, "a": answered_at(data, now)}
+    path = os.path.join(limits_dir(), slot + ".json")
+
+    def load(p):
+        try:
+            with open(p) as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def known(cur):
+        x = (cur.get("sessions") or {}).get(sid) if isinstance(cur.get("sessions"), dict) else None
+        return x if isinstance(x, dict) else None
+
+    def fetched(cur):      # the refresher's answer, when it is clearly newer than claude-acct's figure
+        t = _num(ans.get("limits_at"))
+        return bool(t and isinstance(ans.get("rate_limits"), dict) and t <= now + 5
+                    and t > (to_epoch(cur.get("windows_at")) or 0) + 60)
+
+    ans = load(os.path.join(slot_usage_dir(), "usage.json"))
+    cur = load(path)
+    was = known(cur)
+    if was and (was.get("c"), was.get("a")) == (me["c"], me["a"]) and not fetched(cur):
+        return False                           # nothing new since this session's last run: no lock, no write
+    os.makedirs(limits_dir(), mode=0o700, exist_ok=True)
     with open(path + ".lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        try:
-            with open(path) as f:
-                cur = json.load(f)
-        except Exception:
-            cur = {}
-        seen = cur.get("sessions") if isinstance(cur.get("sessions"), dict) else {}
-        seen = {k: x for k, x in seen.items() if isinstance(x, dict) and now - (x.get("at") or 0) < LIMITS_KEEP_S}
-        known = session_id in seen
-        if known and seen[session_id].get("v") == v:
-            return False                       # unchanged since this session's last run
-        seen[session_id] = {"v": v, "at": now}
-        out = dict(cur, sessions=seen, slot=slot)
-        publish = known and v is not None
+        cur = load(path)
+        was = known(cur)
+        seen = {k: x for k, x in (cur.get("sessions") or {}).items()
+                if isinstance(x, dict) and now - (x.get("at") or 0) < LIMITS_KEEP_S}
+        at = None
+        if was and cost is not None and _num(was.get("c")) is not None and cost > was["c"]:
+            at = now
+        elif me["a"] and me["a"] != (was or {}).get("a"):
+            at = me["a"]
+        seen[sid] = dict(me, at=now)
+        out = {k: cur[k] for k in ("report", "last", "five_hour", "seven_day", "resets_at", "windows_at",
+                                   "logged_in", "source") if k in cur}
+        out.update(slot=slot, sessions=seen)
+        newest = lambda k: _num((out.get(k) or {}).get("at")) or 0
+        if at and (at >= newest("last") or newest("last") > now + 120):
+            out["last"] = {"at": at, "version": data.get("version"), "read": readable, "fields": sorted(rate)}
+        publish = bool(at and readable and (at >= newest("report") or newest("report") > now + 120))
         if publish:
-            out.update(five_hour=v[0], seven_day=v[1], resets_at={"five_hour": _iso(v[2]), "seven_day": _iso(v[3])},
-                       windows_at=_iso(now), logged_in=True, source="statusline")
+            out["report"] = {"at": at, "session": sid, "version": data.get("version"), "account": account_uuid(),
+                             "rate_limits": rate}
+            out.update(_mirror(rate, at, "statusline"))
+        if fetched(out):
+            out.update(_mirror(ans["rate_limits"], ans["limits_at"], "usage-endpoint"))
         tmp = path + ".%d" % os.getpid()
         with open(tmp, "w") as f:
-            json.dump(out, f)
+            json.dump(out, f, separators=(",", ":"))
         os.replace(tmp, path)
     return publish
 
@@ -644,7 +701,7 @@ def main():
     five_pct, seven_pct = (rate.get("five_hour") or {}).get("used_percentage"), (rate.get("seven_day") or {}).get("used_percentage")
     five_reset, seven_reset = (rate.get("five_hour") or {}).get("resets_at"), (rate.get("seven_day") or {}).get("resets_at")
     try:   # every account's usage, fresh, for claude-acct / clanker ls / the dashboard (never fails the line)
-        harvest_limits(account_slot(), data.get("session_id"), five_pct, seven_pct, five_reset, seven_reset)
+        harvest_limits(account_slot(), data)
     except Exception:
         pass
     cost = data.get("cost") or {}

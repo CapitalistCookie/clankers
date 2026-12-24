@@ -25,6 +25,9 @@ import shutil
 import subprocess
 import time
 
+import usage_figures
+
+NOT_CHECKED = "login state not checked"
 SINGLE = "default"            # the one slot of single-slot mode
 LIST_TTL = 10.0               # s: how long a slot list is reused within one process
 LEASE_TTL = 86400             # s: a user lease lives 24 h unless renewed; its pid ends it sooner
@@ -91,10 +94,18 @@ def _real(p):
     return os.path.realpath(p) if p else None
 
 
-def _shape(row, home_real):
-    """One `claude-acct list --json` row → a clanker slot dict."""
+def _place(row, home_real):
+    """Where a slot lives: {id, real, home}."""
     real = row.get("resolves_to") or (_real(row.get("config_dir"))
                                       if row.get("config_dir") and os.path.exists(row["config_dir"]) else None)
+    return {"id": row.get("slot"), "real": real, "home": bool(real) and real == home_real}
+
+
+def _shape(row, home_real, places=()):
+    """One `claude-acct list --json` row → a clanker slot dict, with the newest usage figures
+    that this box holds (lib/usage_figures.py; `places`: every slot, two may share a login)."""
+    slot = _place(row, home_real)
+    real = slot["real"]
     status, declared = row.get("status") or "?", row.get("declared") or row.get("status")
     why, warn = "", []
     if declared == "disabled":
@@ -106,28 +117,26 @@ def _shape(row, home_real):
     if row.get("fence"):
         warn.append(f"fenced: {row['fence']}")
     if status == "live?":
-        warn.append("login state not checked")
-    if row.get("stale"):
-        warn.append("usage figure stale")
+        warn.append(NOT_CHECKED)
+    slot = {**slot, **{k: row.get(k) for k in ("five_hour", "seven_day", "resets_at", "figure_at", "figure_source")}}
+    fig = usage_figures.for_slot(slot, places) if real else dict(usage_figures.fields([]))
+    if fig["stale"]:
+        warn.append(f"usage not known since {fig['figure_at']}")
     caps = row.get("caps") or {}
     for key, cap, label in (("five_hour", "five_hour_stand_down", "5h"), ("seven_day", "seven_day_stand_down", "7d")):
-        v, c = row.get(key), caps.get(cap)
+        v, c = fig[key], caps.get(cap)
         if isinstance(v, (int, float)) and isinstance(c, (int, float)) and v >= c:
             warn.append(f"{label} {round(v * 100)}% >= stand-down {round(c * 100)}%")
-    return {"id": row.get("slot"), "status": status, "plan": row.get("plan"),
-            "config_dir": row.get("config_dir"), "real": real,
-            "home": bool(real) and real == home_real, "usable": not why, "why": why, "warnings": warn,
-            "five_hour": row.get("five_hour"), "seven_day": row.get("seven_day"),
-            "resets_at": row.get("resets_at") or {}, "leases": row.get("leases") or 0,
-            "figure_at": row.get("figure_at"), "figure_source": row.get("figure_source"),
-            "stale": bool(row.get("stale")), "fence": row.get("fence"), "owner_note": row.get("owner_note")}
+    return {**slot, "status": status, "plan": row.get("plan"), "config_dir": row.get("config_dir"),
+            "usable": not why, "why": why, "warnings": warn, **fig, "leases": row.get("leases") or 0,
+            "fence": row.get("fence"), "owner_note": row.get("owner_note")}
 
 
 def _single():
     return [{"id": SINGLE, "status": "live", "plan": None, "config_dir": None,
              "real": _real(os.environ.get("CLAUDE_CONFIG_DIR") or home_dir()),
              "home": True, "single": True, "usable": True, "why": "", "warnings": [],
-             "five_hour": None, "seven_day": None, "resets_at": {}, "leases": 0,
+             **usage_figures.fields([]), "leases": 0,
              "fence": None, "owner_note": None}]
 
 
@@ -147,7 +156,9 @@ def slots(online=False, max_age=LIST_TTL):
     if p.returncode != 0 or not isinstance(rows, list):
         raise AccountsError(f"list: rc {p.returncode}: {(p.stderr or '').strip()[:300]}")
     home_real = _real(home_dir())
-    out = [_shape(r, home_real) for r in rows if isinstance(r, dict) and r.get("slot")]
+    rows = [r for r in rows if isinstance(r, dict) and r.get("slot")]
+    places = [p for p in (_place(r, home_real) for r in rows) if p["real"]]
+    out = [_shape(r, home_real, places) for r in rows]
     _cache[key] = (time.time(), out)
     return out
 
@@ -177,10 +188,15 @@ def slots_display():
         on = checked_logins(LOGIN_TTL)
     except AccountsError:
         return sl, err
-    return [dict(s, **on[s["id"]]) if s["id"] in on else s for s in sl], err
+    out = []
+    for s in sl:
+        if s["id"] in on:        # the login was checked; the figures and their warnings are this second's
+            s = dict(s, **on[s["id"]], warnings=[w for w in s["warnings"] if w != NOT_CHECKED])
+        out.append(s)
+    return out, err
 
 
-_CHECKED = ("status", "plan", "usable", "why", "warnings")
+_CHECKED = ("status", "plan", "usable", "why")
 
 
 def _login_cache_path():
@@ -198,7 +214,7 @@ def checked_logins(max_age=LOGIN_TTL):
         with open(path) as f:
             d = json.load(f)
         if d.get("key") == key and 0 <= time.time() - d["at"] < max_age:
-            return d["slots"]
+            return {i: {k: v.get(k) for k in _CHECKED} for i, v in d["slots"].items()}
     except (OSError, ValueError, KeyError, TypeError):
         pass
     on = {s["id"]: {k: s.get(k) for k in _CHECKED} for s in slots(online=True, max_age=max_age)}

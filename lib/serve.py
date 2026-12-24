@@ -107,6 +107,7 @@ import ccpings
 import claude_registry
 import pingledger
 import promptbox
+import usage_figures
 import vhost_proxy
 import webkeys
 
@@ -1528,7 +1529,7 @@ def _format_agy_status(rows, usage, down):
     """Format raw (rows, usage, down) into /api/status (sessions, account_usage, down)."""
     by_host = {u["host"]: u for u in usage}     # agy has no accounts: one login per host
     keep = ("id", "status", "plan", "usable", "why", "warnings", "five_hour", "seven_day", "resets_at",
-            "figure_at", "figure_source", "stale", "home", "sessions", "agent", "host", "email", "quota")
+            "figure_at", "figure_source", "stale", "windows", "home", "sessions", "agent", "host", "email", "quota")
     from newsession import SHELLS
     out = []
     asked = _open_questions()
@@ -1710,8 +1711,8 @@ def account_usage(sl, sessions):
         if a.get("slot"):
             names.setdefault(a["slot"], set()).add(s.get("session"))
     keep = ("id", "status", "plan", "usable", "why", "warnings", "five_hour", "seven_day", "resets_at",
-            "figure_at", "figure_source", "stale", "home")
-    return [dict({k: s.get(k) for k in keep}, sessions=len(names.get(s["id"], ())))
+            "figure_at", "figure_source", "stale", "windows", "home")
+    return [usage_figures.with_sessions({k: s.get(k) for k in keep}, len(names.get(s["id"], ())))
             for s in sl if s["status"] not in ("empty", "?") and not s.get("single")]
 
 
@@ -2582,7 +2583,7 @@ async def handle_accounts(request):
         except accounts.AccountsError as e:
             return {"enabled": accounts.enabled(), "error": str(e), "slots": []}
         keep = ("id", "status", "plan", "usable", "why", "warnings", "five_hour",
-                "seven_day", "home", "single")
+                "seven_day", "windows", "figure_at", "stale", "home", "single")
         return {"enabled": accounts.enabled(),
                 "slots": [{k: s.get(k) for k in keep} for s in sl if s["status"] != "empty"]}
     return web.json_response(await asyncio.to_thread(_get))
@@ -4354,11 +4355,28 @@ async def _ping_watchdog():
             _monitor_fault(fault_at, "watchdog", "the ping watchdog", e, time.time())
 
 
+async def _usage_watchdog():
+    """Keep the usage figures of every account fresh and say which link broke (lib/usage_watch.py),
+    once a minute. `clanker alert check` (cron) runs the same check from outside."""
+    fault_at, said = {}, set()
+    while True:
+        await asyncio.sleep(60)
+        try:
+            import alerts
+            standing = await asyncio.to_thread(alerts.check_usage)
+            for key, msg in standing:
+                if key not in said:
+                    log.warning("usage watchdog: %s", msg)
+            said = {key for key, _msg in standing}
+        except Exception as e:
+            _monitor_fault(fault_at, "usage", "the usage watchdog", e, time.time())
+
+
 async def monitor_sessions(app):
     """The notifier: the cc loop, the agy loop and the watchdog, side by side. None waits
     for another (an agy host that does not answer took the cc pings along)."""
     async with ClientSession() as http:
-        await asyncio.gather(_monitor_cc(http), _monitor_agy(), _ping_watchdog())
+        await asyncio.gather(_monitor_cc(http), _monitor_agy(), _ping_watchdog(), _usage_watchdog())
 
 
 async def session_reaper(app):

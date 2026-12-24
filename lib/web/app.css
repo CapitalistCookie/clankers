@@ -1744,6 +1744,7 @@ body.overlay-open .fab-btop { display: none; }
 .acct-pct { min-width: 3em; text-align: right; color: var(--text-primary); font-variant-numeric: tabular-nums; }
 .acct-reset, .acct-src, .acct-why { color: var(--text-muted); }
 .acct-n { color: var(--text-secondary); }
+.acct-note { color: var(--accent-amber); }
 
 /* ─── Mobile iOS Anti-Zoom (ALL inputs/selects >= 16px on <= 768px) ─── */
 @media (max-width: 768px) {

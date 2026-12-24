@@ -1,0 +1,66 @@
+{
+ "recorded": "2026-12-24, the plan-usage endpoint's answer as Claude Code 2.1.354 keeps it",
+ "answer": {
+  "five_hour": null,
+  "seven_day": {
+   "utilization": 45,
+   "utilization_precise": 44.1,
+   "resets_at": "2026-12-29T00:00:00+00:00",
+   "limit_dollars": null,
+   "used_dollars": null,
+   "remaining_dollars": null,
+   "locked_reason": null
+  },
+  "seven_day_opus": null,
+  "seven_day_sonnet": null,
+  "extra_usage": {
+   "is_enabled": false,
+   "monthly_limit": null,
+   "used_credits": 0,
+   "utilization": null,
+   "currency": "USD",
+   "decimal_places": 2,
+   "disabled_reason": "out_of_credits",
+   "user_disabled": false,
+   "spend_limit_reached": false,
+   "credits_can_pay": "no",
+   "credits_ever_enabled": true,
+   "daily": null,
+   "weekly": null
+  },
+  "meter": {
+   "show_from": 70,
+   "warning": 75,
+   "critical": 90
+  },
+  "limits": [
+   {
+    "kind": "weekly_all",
+    "group": "weekly",
+    "percent": 45,
+    "severity": "normal",
+    "resets_at": "2026-12-29T00:00:00+00:00",
+    "scope": null,
+    "is_active": true,
+    "percent_precise": 44.1
+   },
+   {
+    "kind": "weekly_scoped",
+    "group": "weekly",
+    "percent": 34,
+    "severity": "normal",
+    "resets_at": "2026-12-29T00:00:00+00:00",
+    "scope": {
+     "model": {
+      "id": null,
+      "display_name": "Fable"
+     },
+     "surface": null
+    },
+    "is_active": false,
+    "percent_precise": 33.2,
+    "scope_key": "fable"
+   }
+  ]
+ }
+}

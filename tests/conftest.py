@@ -42,4 +42,7 @@ def _isolated_clanker_data():
         # from the box accounts command (claude-acct). Single-slot mode here, so
         # no test reads a live slot; tests that need slots set a fake command.
         os.environ["CLANKER_ACCOUNTS_CMD"] = "none"
+        # 2026-12-24: the usage figures of running sessions live in ~/.cache/clanker.
+        os.environ["CLANKER_USAGE_DIR"] = os.path.join(d, "usage")
+        os.environ["CLANKER_LIMITS_DIR"] = os.path.join(d, "usage", "limits")
         yield d

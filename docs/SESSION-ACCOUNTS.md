@@ -83,13 +83,40 @@ position. A slot-shaped typo (`a9`) is an error, never a session name. Two accou
 
 ## 4b. Usage of every account
 
-- Each live session's statusline publishes its account's `rate_limits` to `~/.cache/clanker/limits/<slot>.json`
-  (claude-acct figure-mirror format) when its own figures change after an API response. An idle session never
-  re-stamps old figures; a session already running when this ships only records its first observation.
-- `claude-acct` reads that file as the mirror `clanker-statusline`; the newest figure wins. `clanker ls`, the
-  dashboard and every job picker on the box then see live figures without a probe.
-- The dashboard shows a row for each account above the sessions: 5h and 7d meters, reset countdowns, session
-  count, and the age and source of the figure.
+Changed 2026-12-24 (`lib/usage_figures.py`, `lib/usage_watch.py`). Before, the live figure was dropped when Claude sent no
+5-hour window, and no part of clanker told the owner.
+
+**Sources.** Each limit window takes its newest reading.
+
+| Source | From | Age | Cost |
+|--------|------|-----|------|
+| `live` | `rate_limits`, which Claude gives to the status line of each session. `scripts/statusline.py` writes it to `~/.cache/clanker/limits/<slot>.json` | seconds | none |
+| `endpoint` | the plan-usage endpoint. `scripts/statusline-usage-refresh.py` writes `usage.json` | 5 min | 1 request in 300 s for each account, as before |
+| `claude` | the copy of the same answer in Claude Code's state file (`.claude.json`) | varies | none |
+| others | what `claude-acct` knows (a probe, a mirror) | varies | none for clanker |
+| `live` (agy) | `quota` in the status line payload of each agy session | seconds | none |
+| `agy usage` | `agy usage --json` on the agy host (agy 1.6 and later) | 5 min; 30 min when nobody works | 2 s on the host, no model call |
+
+**Rules.**
+
+- The time of a figure is the time of the answer that brought it. A status line that runs again is not a new figure.
+- An answer without limits erases nothing. A reading from the future or from a damaged file is ignored.
+- A reading belongs to the login (account UUID) that made it. Two slots with the same login show the same figures.
+- After its reset time, a window is 0 % and its next reset is not known. If sessions run on the account and no reading came
+  for 45 min after the reset, the figure is not known.
+- After 45 min without a reading, the figure is "not known since" that time. The page does not show the old number as current.
+- `windows_in` in `lib/usage_figures.py` is the only code that knows the field names of Claude Code and agy. A new window
+  shows by itself, with its own name. The test `test_contract_every_recorded_payload_is_read` uses recorded payloads.
+- The top-level fields of `limits/<slot>.json` are for `claude-acct` (mirror `clanker-statusline`). There, a window that
+  Claude does not send is 0.
+
+**Watchdog.** The dashboard runs it each minute and `clanker alert check` runs it each 15 min. It refreshes a figure that
+becomes old. It also tests each source separately. If a source is broken for approximately 15 min while sessions run,
+the alert `usage-<slot>` or `usage-agy-<host>` names it. The alert goes away when the source works again.
+
+**Installation.** `clanker sync` does not install the two scripts. Copy `scripts/statusline.py` to `~/.claude/` and
+`scripts/statusline-usage-refresh.py` to `~/.claude/scripts/`. For agy, use `clanker sync --host <host> --apply`. If an
+installed Claude script is too old, the alert says so.
 
 ## 4d. Command-line conventions (owner, 2026-10-29: "do 1-12")
 
