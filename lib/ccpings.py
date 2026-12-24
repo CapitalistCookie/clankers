@@ -1,7 +1,8 @@
 """The pings of Claude Code sessions: from finished turns to rows of the ledger.
 
   Watcher.step(registry, now, names)   read what is new, decide, commit (blocking: run
-                                       it in a thread)
+                                       it in a thread); with part=True of some sessions only
+  Watcher.again                        when only time can change a decision that waits
   lib/turnwatch.py  what a finished turn is, and whether it is the operator's turn
   lib/pingledger.py the rows, the delivery state, the watchdog
 
@@ -101,6 +102,8 @@ class Watcher:
         self.readers = {p: r for p, r in ledger.readers().items() if "://" not in p}    # agy's: lib/agypings.py
         self.saved = {}                  # path -> when its state was last stored
         self.paths = {}                  # sessionId -> transcript path
+        self.recs = {}                   # sessionId -> its record, as last seen
+        self.again = {}                  # sessionId -> when to look at it again: only time changes the answer
         self.pending = True              # some ping is due and not delivered
         self.ticked = 0.0
         last = ledger.meta("tick_at")
@@ -109,13 +112,18 @@ class Watcher:
         # resumed session's file starts with its old turns)
         self.since = max(self.installed, (last or 0) - 60)
 
-    def step(self, registry, now, names=None):
-        """One pass over all sessions. Returns the number of rows committed."""
+    def step(self, registry, now, names=None, part=False):
+        """One pass over all sessions; `part`: `registry` has only those with news. Returns the
+        number of rows committed."""
         n, live, self.pending = 0, set(), self.ledger.pending()
+        sids = set()
         for rec in registry:
             sid = str(rec.get("sessionId") or "")
             if not sid or str(rec.get("entrypoint") or "").startswith("sdk"):
                 continue                 # a `claude -p` run has no operator who waits
+            sids.add(sid)
+            self.recs[sid] = rec
+            self.again.pop(sid, None)
             try:
                 p = self._path(rec, sid)
                 if p:
@@ -124,7 +132,10 @@ class Watcher:
                 n += self._dialog(rec, sid, label(rec, names), now)
             except Exception as e:
                 self.on_fault(label(rec, names), e)
-        for p, (sid, name, _st, seen) in list(self.readers.items()):
+        for sid in set(self.recs) - sids if not part else ():
+            self.recs.pop(sid, None)
+            self.again.pop(sid, None)
+        for p, (sid, name, _st, seen) in list(self.readers.items()) if not part else ():
             if p not in live and now - seen < GONE_SECS:
                 try:
                     n += self._session(p, sid, name, None, now, seen=seen)
@@ -152,6 +163,8 @@ class Watcher:
         if not known:
             found = [t for t in found if t["t"] >= self.since]
         rows, waiting = decide_all(st, found, status, now, sid, name, self.muted, "Claude Code is waiting for input")
+        for turn in waiting:
+            self._later(sid, now, *(turn.get("done", turn["t"]) + s for s in (turnwatch.TAKEN_SECS, turnwatch.STATUS_LAG_SECS, turnwatch.SETTLE_SECS)))
         moved = st["pos"] != pos or bool(found)
         if rows or waiting or st["human_t"] > human_t or (moved and now - self.saved.get(p, 0) >= SAVE_SECS) or not known:
             self.ledger.commit(sid, name, st, rows, now if seen is None else seen)
@@ -160,6 +173,9 @@ class Watcher:
         if st["human_t"] > human_t:
             self.ledger.answered(sid, st["human_t"])
         return len(rows)
+
+    def _later(self, sid, now, *times):
+        self.again[sid] = min([t for t in (*times, self.again.get(sid)) if t and t > now], default=now + 1)
 
     def _dialog(self, rec, sid, name, now):
         """A dialog holds the session (a permission, a question form, a plan): one ping per
@@ -175,6 +191,7 @@ class Watcher:
             return 0
         ask = turns.pending_dialog(rec)
         if not ask and now - at < DIALOG_TEXT_SECS:
+            self._later(sid, now, at + DIALOG_TEXT_SECS)
             return 0
         why = rec.get("waitingFor")
         body = ask or (f"waiting for: {why}" if why else "Claude is waiting on an approval/choice dialog")

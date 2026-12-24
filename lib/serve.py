@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 import errno
 import hashlib
 import hmac
@@ -12,6 +13,7 @@ import logging
 import os
 import pty
 import fcntl
+import functools
 import re
 import secrets
 import shlex
@@ -105,8 +107,11 @@ import accounts
 import agypings
 import ccpings
 import claude_registry
+import fswatch
+import livelist
 import pingledger
 import promptbox
+import tmuxctl
 import usage_figures
 import vhost_proxy
 import webkeys
@@ -765,6 +770,40 @@ def _rekey(old, new, *stores):
             st.add(new)
 
 
+_tmux_ctl = None         # tmuxctl.Control of the running server; None in the CLI and in tests
+
+
+def _tmux_out(*args, timeout=3):
+    """The output of `tmux args`: over the server's lasting tmux client, else (none, or it does
+    not answer) from a process. Raises as subprocess.check_output does."""
+    if _tmux_ctl is not None:
+        try:
+            return _tmux_ctl.run(*args, timeout=timeout)
+        except OSError:
+            pass
+    return subprocess.check_output(["tmux", *args], stderr=subprocess.PIPE, text=True, timeout=timeout)
+
+
+_files = None            # fswatch.Watch of the running server; None in the CLI and in tests
+
+
+@contextlib.contextmanager
+def _changes(*what, then=None):
+    """An asyncio.Event that is set (or a call of `then`) when one of `what` changes: (file, None), or
+    (folder, the name of a file in it, None for any). A hint only: who waits for it also looks by itself
+    from time to time."""
+    news, on, files = asyncio.Event(), [], _files
+    for path, only in what if files is not None else ():
+        cb = lambda name, only=only: (then or news.set)() if only in (None, name) or not name else None
+        if path and files.add(path, cb):
+            on.append((path, cb))
+    try:
+        yield news
+    finally:
+        for path, cb in on:
+            files.remove(path, cb)
+
+
 def _read_panes():
     """All tmux panes with metadata. Raises when tmux cannot be read (an error, or its
     5 s timeout on a loaded box): a caller that must tell a failed read from "no panes"
@@ -773,12 +812,9 @@ def _read_panes():
         "#{session_name}", "#{window_index}", "#{pane_index}",
         "#{pane_title}", "#{pane_current_command}",
         "#{pane_width}", "#{pane_height}", "#{session_attached}",
-        "#{pane_id}", "#{pane_pid}",
+        "#{pane_id}", "#{pane_pid}", "#{window_activity}",
     ])
-    out = subprocess.check_output(
-        ["tmux", "list-panes", "-a", "-F", fmt],
-        stderr=subprocess.PIPE, text=True, timeout=5,
-    )
+    out = _tmux_out("list-panes", "-a", "-F", fmt, timeout=5)
     panes = []
     for line in out.strip().split("\n"):
         if not line:
@@ -803,6 +839,7 @@ def _read_panes():
             "attached": int(attached) > 0,
             "pane_id": pane_id,                     # "%58" — the registry's key
             "pane_pid": int(pane_pid) if pane_pid.isdigit() else None,
+            "wrote": int(parts[10]) if len(parts) > 10 and parts[10].isdigit() else None,   # s: its last output
         })
     return panes
 
@@ -819,13 +856,38 @@ def list_panes():
 def capture_pane_tail(target, lines=5):
     """Capture last N lines of a tmux pane as plain text."""
     try:
-        out = subprocess.check_output(
-            ["tmux", "capture-pane", "-p", "-t", target, "-S", f"-{lines}"],
-            stderr=subprocess.DEVNULL, text=True, timeout=3,
-        )
-        return out.rstrip()
+        return _tmux_out("capture-pane", "-p", "-t", target, "-S", f"-{lines}").rstrip()
     except Exception:
         return ""
+
+
+TAIL_LINES = 12         # enough to see a dialog, a banner or an agent tree, not just the 3-line preview
+_tails = {}             # pane id -> (captured at, its place and size, its tail)
+
+
+def _pane_tails(panes):
+    """{pane id: its tail}. A pane that has written nothing since it was last captured is not asked
+    again (tmux tells the second of a window's last output), and the others are one question."""
+    out, ask = {}, []
+    for p in panes:
+        at, was, tail = _tails.get(p["pane_id"], (0, None, ""))
+        if p.get("wrote") and p["wrote"] < int(at) and was == (p["target"], p["width"], p["height"]):
+            out[p["pane_id"]] = tail
+        else:
+            ask.append(p)
+    now, got = time.time(), None
+    if _tmux_ctl is not None and ask:
+        try:
+            got = _tmux_ctl.run_each(*(("capture-pane", "-p", "-t", p["target"], "-S", f"-{TAIL_LINES}") for p in ask))
+        except OSError:
+            pass
+    for i, p in enumerate(ask):
+        tail = out[p["pane_id"]] = (got[i] or "").rstrip() if got else capture_pane_tail(p["target"], lines=TAIL_LINES)
+        if tail:
+            _tails[p["pane_id"]] = (now, (p["target"], p["width"], p["height"]), tail)
+    for gone in set(_tails) - {p["pane_id"] for p in panes}:
+        _tails.pop(gone, None)
+    return out
 
 
 # ─── Claude Code session registry: the session-state source ───
@@ -1126,6 +1188,7 @@ def _registry_watch(panes, registry, now, watch, alert=None):
     return covered, total
 
 
+@functools.lru_cache(256)
 def classify_rest_state(tail):
     """Classify WHY an at-rest Claude pane is at rest, from its captured tail.
 
@@ -1170,6 +1233,7 @@ def classify_rest_state(tail):
     return "waiting", ""
 
 
+@functools.lru_cache(256)
 def classify_working_state(tail):
     """Classify WHAT a working (spinner) pane is doing, from its captured tail.
 
@@ -1278,7 +1342,7 @@ def cleanup_web_sessions():
         )
         killed = 0
         for name in out.strip().split("\n"):
-            if name.startswith("web-") and name not in _active_bridges:
+            if name.startswith("web-") and name not in _active_bridges and not (_tmux_ctl and name == _tmux_ctl.session):
                 subprocess.run(
                     ["tmux", "kill-session", "-t", name],
                     capture_output=True, timeout=5,
@@ -1323,7 +1387,8 @@ def _web_size_back(session):
     w = shlex.quote(f"={session}:")
     drop = f"tmux set-option -wqu -t {w} window-size"
     return (f"set -- $(tmux show-options -wqv -t {w} @clanker_web_size); [ -n \"$2\" ] || exit 0; {drop}; "
-            f"[ -n \"$(tmux list-clients -t {shlex.quote('=' + session)})\" ] || "
+            # a client without a terminal is the feed of a pane that somebody watches (lib/tmuxctl.py): it has no size
+            f"[ -n \"$(tmux list-clients -F '#{{client_tty}}' -t {shlex.quote('=' + session)})\" ] || "
             f"{{ tmux resize-window -t {w} -x \"$1\" -y \"$2\"; {drop}; }}; "
             f"tmux set-option -wqu -t {w} @clanker_web_size")
 
@@ -1500,6 +1565,7 @@ async def _agy_snapshot(max_age=4.0):
         _agy_cache["usage"] = usage
         _agy_cache["down"] = down
         _agy_cache["at"] = time.monotonic()
+        _list_touch()
         return rows, usage, down
 
 
@@ -1794,18 +1860,47 @@ def _paneless_rest(rec):
     return {"state": state, "substate": substate, "detail": detail, **({"preview": detail} if detail else {})}
 
 
+_ENV_KEYS = ("CLAUDE_CONFIG_DIR", "CLANKER_SESSION")     # what account_fields() reads of it
+_proc_envs = {}            # (pid, start time) -> what _read_proc_env() said of a live Claude
+
+
+@functools.lru_cache(256)
+def _tail_facts(tail):
+    """(last activity, model, context %, 5 h %, 7 d %) that a pane's tail shows."""
+    plain = _SGR_RE.sub("", tail)
+    model = ctx = b5h = b7d = None
+    for line in reversed(plain.split("\n")):
+        if "ctx:" not in line:
+            continue
+        m = re.search(r"ctx:(\d+)%", line)
+        if not m:
+            continue
+        ctx = int(m.group(1))
+        model = line.split(" | ", 1)[0].strip() or None
+        m = re.search(r"5h:(\d+)%", line)
+        if m:
+            b5h = int(m.group(1))
+        m = re.search(r"7d:(\d+)%", line)
+        if m:
+            b7d = int(m.group(1))
+        break
+    return _last_activity_line(plain)[:120], model, ctx, b5h, b7d
+
+
 def _collect_local_status():
     """Synchronous sweep of local tmux panes, registry, and accounts (runs off-loop)."""
     panes = list_panes()
     sl, ls = _slots_and_leases()
     registry = claude_registry.read_all(sl)
-    env_cache = {}
+    # the environment of a process does not change: one that is known is not read again
+    env_cache = {r["pid"]: _proc_envs[k] for r in registry if (k := (r["pid"], r.get("procStart"))) in _proc_envs}
     sessions = []
     matched_pids = set()
     now_ts = time.time()
     asked = _open_questions()
     agents_in = {p["session"] for p in panes if p["command"] == "claude"}
     shells = _bare_shells() - agents_in
+    tails = _pane_tails([p for p in panes if p["command"] == "claude"])
     for p in panes:
         if p["command"] != "claude":
             if p["session"] in shells:
@@ -1816,9 +1911,7 @@ def _collect_local_status():
         if rec is not None:
             matched_pids.add(rec.get("pid"))
         state = record_state(rec)
-        # 12 lines: enough to see a dialog/banner/agent-tree for substates,
-        # not just the 3-line preview.
-        preview = capture_pane_tail(p["target"], lines=12)
+        preview = tails[p["pane_id"]]
         substate = ""
         agents = 0
         detail = ""
@@ -1827,24 +1920,7 @@ def _collect_local_status():
         elif state == "working":
             wsub, agents, _ = classify_working_state(preview)
             substate = "" if wsub == "working" else wsub
-        plain_preview = _SGR_RE.sub("", preview)
-        preview_line = _last_activity_line(plain_preview)[:120]
-        model = ctx = b5h = b7d = None
-        for line in reversed(plain_preview.split("\n")):
-            if "ctx:" not in line:
-                continue
-            m = re.search(r"ctx:(\d+)%", line)
-            if not m:
-                continue
-            ctx = int(m.group(1))
-            model = line.split(" | ", 1)[0].strip() or None
-            m = re.search(r"5h:(\d+)%", line)
-            if m:
-                b5h = int(m.group(1))
-            m = re.search(r"7d:(\d+)%", line)
-            if m:
-                b7d = int(m.group(1))
-            break
+        preview_line, model, ctx, b5h, b7d = _tail_facts(preview)
         changed = ((rec or {}).get("statusUpdatedAt") or 0) / 1000
         sessions.append({
             "session": p["session"],
@@ -1855,6 +1931,7 @@ def _collect_local_status():
             "substate": substate,
             "detail": detail,
             "since_s": round(max(0, now_ts - changed)) if changed else None,
+            "since": int(changed) or None,
             "registered": rec is not None,
             "agents": agents,
             "preview": detail or preview_line,
@@ -1873,35 +1950,29 @@ def _collect_local_status():
                                                           **account_fields(r, sl, ls, env_cache=env_cache),
                                                           **_paneless_rest(r),
                                                           **_asks_meanwhile(r, record_state(r), asked)}))
+    _proc_envs.clear()
+    _proc_envs.update({(r["pid"], r.get("procStart")): (True, {k: v for k, v in env_cache[r["pid"]][1].items() if k in _ENV_KEYS})
+                       for r in registry if env_cache.get(r["pid"], (False,))[0]})
     return sessions, sl, accounts.enabled()
 
 
-async def handle_status(request):
-    """Return current tmux + remote agy session status (single-flight, cached 2s)."""
-    cached = _status_cache.get()
-    if cached:
-        resp = web.json_response(cached)
-        resp.enable_compression()
-        return resp
-
-    lock = _loop_lock(_status_locks)
-    async with lock:
+async def _status(max_age=4.0):
+    """The local and the remote agy sessions, the accounts and what was not reached (single-flight,
+    kept for 2 s). The agy part is `max_age` s old at most."""
+    async with _loop_lock(_status_locks):
         cached = _status_cache.get()
         if cached:
-            resp = web.json_response(cached)
-            resp.enable_compression()
-            return resp
+            return cached
 
         async def _get_agy():
             if agy_status is not _DEFAULT_AGY_STATUS:
                 return await asyncio.to_thread(agy_status)
-            rows, usage, down = await _agy_snapshot()
+            rows, usage, down = await _agy_snapshot(max_age)
             return _format_agy_status(rows, usage, down)
 
-        local_task = asyncio.to_thread(_collect_local_status)
-        agy_task = asyncio.wait_for(_get_agy(), timeout=20)
         (sessions, sl, acct_enabled), agy_res = await asyncio.gather(
-            local_task, agy_task, return_exceptions=True
+            asyncio.to_thread(_collect_local_status), asyncio.wait_for(_get_agy(), timeout=20),
+            return_exceptions=True
         )
         if isinstance(sessions, BaseException):
             raise sessions
@@ -1919,21 +1990,110 @@ async def handle_status(request):
                   "accounts": acct_enabled, "account_usage": usage_rows,
                   "unreachable": agy_down}
         _status_cache.set(result)
+        return result
 
-    resp = web.json_response(result)
+
+async def handle_status(request):
+    """Return current tmux + remote agy session status (single-flight, cached 2s)."""
+    resp = web.json_response(await _status())
     resp.enable_compression()
     return resp
 
 
+# ── The list as changes, for a page that watches it (lib/livelist.py) ──
+
+LIST_AGY_SECS = 5           # how often an agy host is asked while somebody watches the list
+_list_feeds = {}            # event loop -> its livelist.Feed
+
+
+async def _list_look():
+    """/api/status as it is now. An agy host is not waited for: _list_events asks it, and its answer is news."""
+    _status_cache.set(None)
+    return await _status(max_age=1e9)
+
+
+def _list_touch(*_):
+    """Something of the list has changed: whoever watches it hears it now."""
+    for feed in _list_feeds.values():
+        feed.touch()
+
+
+async def _list_events():
+    """While somebody watches: the files that tell of a changed session, and the agy hosts."""
+    folders = [(d, None) for _slot, d in accounts.sessions_dirs((await asyncio.to_thread(accounts.slots_or_home))[0])]
+    with _changes(*folders, then=_list_touch):
+        while True:
+            try:
+                await _agy_snapshot(LIST_AGY_SECS - 0.5)
+            except Exception as e:
+                log.warning("agy for the list: %s", e)
+            await asyncio.sleep(LIST_AGY_SECS)
+
+
+async def handle_list(request):
+    """WebSocket: the session list, then what changes in it. The page may send {"type": "ping"}."""
+    if not _ws_origin_ok(request):
+        return web.Response(status=403, text="Origin not allowed")
+    ws = web.WebSocketResponse(heartbeat=30, compress=True)
+    await ws.prepare(request)
+    loop = asyncio.get_running_loop()
+    feed = _list_feeds.setdefault(loop, livelist.Feed(_list_look))
+    if not feed.watchers:
+        feed.events = asyncio.create_task(_list_events())
+    q = await feed.watch()
+
+    async def send():
+        while True:
+            try:
+                frame = await asyncio.wait_for(q.get(), VIEW_HEARTBEAT_SECS)
+            except asyncio.TimeoutError:
+                frame = {"type": "hb"}
+            if q.qsize() > 20:                       # a slow line: the list as it is, not each step to it
+                while not q.empty():
+                    q.get_nowait()
+                frame = feed.whole()
+            await ws.send_str(json.dumps(frame, separators=(",", ":")))
+    out = asyncio.create_task(send())
+    try:
+        async for msg in ws:
+            if msg.type == web.WSMsgType.TEXT and '"ping"' in msg.data:
+                await ws.send_str('{"type":"pong"}')
+    finally:
+        out.cancel()
+        feed.leave(q)
+        if not feed.watchers:
+            feed.events.cancel()
+            _list_feeds.pop(loop, None)
+    return ws
+
+
 READER_WAIT_MAX = 25.0      # s: the longest one request of Chat waits for news
-READER_STEP = 0.5           # s: between two looks at the transcript's size
+READER_STEP = 0.5           # s: between two looks at the transcript's size without a file event
 _SRC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
-def _reader_session(name):
+READER_KNOWN_SECS = 5       # Chat asks again and again: whose session a name is, is looked up so often
+_reader_known = {}          # session name -> (looked up at, its record)
+
+
+def _reader_session(name, again=False):
     """(found, record) of a local session: its Claude's registry record, or None (a shell,
     or a Claude that has not written one). Never a guess from the folder: with two sessions
-    in one project that showed the other one's conversation."""
+    in one project that showed the other one's conversation. `again`: a page that follows the
+    session asks, and gets the record that it had, as it is on disk now."""
+    at, rec = _reader_known.get(name, (0.0, None)) if again else (0.0, None)
+    rec = _reader_record_now(rec) if rec and time.monotonic() - at < READER_KNOWN_SECS else None
+    if rec:
+        return True, rec
+    found, rec = _reader_lookup(name)
+    if rec:
+        if len(_reader_known) > 100:
+            _reader_known.clear()
+        _reader_known[name] = (time.monotonic(), rec)
+    return found, rec
+
+
+def _reader_lookup(name):
     rec = paneless_record(name)
     if rec:
         return True, rec
@@ -1978,39 +2138,45 @@ async def _reader_local(request, _reader, rec, q):
     offset = q["offset"]
     while True:
         path = await asyncio.to_thread(turns.transcript_path, rec)
-        status = rec.get("status")
-        src = str(rec.get("sessionId") or "")
-        if not path:
-            out = {"units": [], "error": "no-transcript"}
-        elif q["find"]:
-            out = await asyncio.to_thread(_reader.find, path, q["find"])
-        elif q["said"]:
-            return {**await asyncio.to_thread(_reader.said, path, q["before"]), "agent": "cc", "src": src}
-        elif q["before"] is not None:
-            out = await asyncio.to_thread(_reader.parse_window, path, q["before"], q["until"])
-        else:
-            same = not q["src"] or q["src"] == src        # /clear starts another transcript
-            out = await asyncio.to_thread(_reader.parse_tail, path, offset if same else None)
-        out.update(agent="cc", src=src, status=status, waiting_for=rec.get("waitingFor") or "")
-        if (out.get("units") or out.get("reset") or out.get("error") or q["find"] or q["before"] is not None
-                or status != q["status"]):
-            return out
-        offset = out["offset"]
-        while True:                                       # nothing new: look at the file's size only
-            if time.monotonic() >= end or _gone(request):
+        # watched from before the read on: nothing is written between the two unseen
+        with _changes(*[(path, None), (rec.get("sessions_dir"), f"{rec.get('pid')}.json")] if path and q["wait"] else []) as news:
+            status = rec.get("status")
+            src = str(rec.get("sessionId") or "")
+            if not path:
+                out = {"units": [], "error": "no-transcript"}
+            elif q["find"]:
+                out = await asyncio.to_thread(_reader.find, path, q["find"])
+            elif q["said"]:
+                return {**await asyncio.to_thread(_reader.said, path, q["before"]), "agent": "cc", "src": src}
+            elif q["before"] is not None:
+                out = await asyncio.to_thread(_reader.parse_window, path, q["before"], q["until"])
+            else:
+                same = not q["src"] or q["src"] == src        # /clear starts another transcript
+                out = await asyncio.to_thread(_reader.parse_tail, path, offset if same else None)
+            out.update(agent="cc", src=src, status=status, waiting_for=rec.get("waitingFor") or "")
+            if (out.get("units") or out.get("reset") or out.get("error") or q["find"] or q["before"] is not None
+                    or status != q["status"]):
                 return out
-            await asyncio.sleep(READER_STEP)
-            now = _reader_record_now(rec)
-            if now is None:
-                return dict(out, more=True)               # it ended: ask again at once, and hear it
-            if (now.get("status"), now.get("sessionId")) != (status, rec.get("sessionId")):
-                rec = now
-                break
-            try:
-                if os.path.getsize(path) != out["size"]:
+            offset = out["offset"]
+            while True:                                       # nothing new: look at the file's size only
+                if time.monotonic() >= end or _gone(request):
+                    return out
+                try:
+                    await asyncio.wait_for(news.wait(), READER_STEP)
+                    news.clear()
+                except asyncio.TimeoutError:
+                    pass
+                now = _reader_record_now(rec)
+                if now is None:
+                    return dict(out, more=True)               # it ended: ask again at once, and hear it
+                if (now.get("status"), now.get("sessionId")) != (status, rec.get("sessionId")):
+                    rec = now
                     break
-            except OSError:
-                return out
+                try:
+                    if os.path.getsize(path) != out["size"]:
+                        break
+                except OSError:
+                    return out
 
 
 async def _reader_remote(request, _reader, row, q):
@@ -2092,7 +2258,7 @@ async def handle_reader(request):
          "wait": min(num("wait") or 0, READER_WAIT_MAX), "status": arg("st") or None,
          "find": (arg("find") or "")[:200], "said": arg("said") == "1", "src": arg("src") if _SRC_RE.match(arg("src") or "") else None}
     import reader as _reader
-    found, rec = await asyncio.to_thread(_reader_session, name)
+    found, rec = await asyncio.to_thread(_reader_session, name, bool(q["wait"]))
     if rec:
         out = await _reader_local(request, _reader, rec, q)
     elif found:
@@ -2160,13 +2326,8 @@ def capture_pane_ansi(target, scrollback=False, scrollback_lines=400):
     WebSocket frame stays small on mobile. Otherwise captures only the visible screen.
     """
     try:
-        cmd = ["tmux", "capture-pane", "-e", "-p", "-t", target]
-        if scrollback:
-            cmd.extend(["-S", f"-{int(scrollback_lines)}"])
-        out = subprocess.check_output(
-            cmd, stderr=subprocess.DEVNULL, text=True, timeout=3,
-        )
-        return out
+        more = ["-S", f"-{int(scrollback_lines)}"] if scrollback else []
+        return _tmux_out("capture-pane", "-e", "-p", "-t", target, *more)
     except Exception:
         return ""
 
@@ -2205,6 +2366,9 @@ VIEW_HEARTBEAT_SECS = 10
 # at connect. After this many consecutive empty captures, re-resolve it (and end
 # the stream honestly if the session is gone).
 VIEW_EMPTY_RECHECK = 5
+VIEW_FRAME_SECS = 1 / 30       # a pane that writes without a pause is looked at so often
+VIEW_SETTLE_SECS = 0.003       # from the first byte of a drawing to the look
+VIEW_LOOK_SECS = 2             # a look without a reason (a cleared history, a lost event)
 # One send-keys burst may block this long before we call it lost. Deliberately
 # short: the client is waiting on an ack, and a slow answer is worse than an
 # honest failure it can retry.
@@ -2453,6 +2617,7 @@ async def handle_session_new(request):
 
     result = await asyncio.to_thread(_create)
     _status_cache.set(None)
+    _list_touch()
     if result.get("error"):
         status = 409 if "exists" in result["error"] else 400
         return web.json_response(result, status=status)
@@ -2490,6 +2655,7 @@ async def handle_session_close(request):
     rc, msg = await asyncio.to_thread(_close_agy if row else _close)
     _invalidate_agy_cache()
     _status_cache.set(None)
+    _list_touch()
     log.info("Close of shell %s by %s: %s", name, request.get("user", "?"), msg.splitlines()[0] if msg else rc)
     return web.json_response({"ok": rc == 0, "message": msg}, status=200 if rc == 0 else 409)
 
@@ -2563,6 +2729,7 @@ async def _session_new_agy(request, data):
 
     result = await asyncio.to_thread(_create)
     _status_cache.set(None)
+    _list_touch()
     _invalidate_agy_cache()
     if result.get("error"):
         return web.json_response(result, status=409 if "exists" in result["error"] else 400)
@@ -2639,6 +2806,7 @@ async def handle_session_switch(request):
         ok, msg = False, (f"internal error during the switch ({type(e).__name__}: {e}) — "
                           f"look at the session before retrying: clanker open {name}")
     _status_cache.set(None)
+    _list_touch()
     log.info("account switch of %s to %s by %s: %s", name, account,
              request.get("user", "?"), "ok" if ok else "failed")
     return web.json_response({"ok": ok, "message": msg}, status=200 if ok else 409)
@@ -2952,9 +3120,7 @@ _pane_watchers = {}  # (loop_id, kind, key) -> _PaneWatcher
 def _pane_is_alternate(target):
     """True when the local tmux pane sits on the alternate screen (TUI)."""
     try:
-        alt = subprocess.run(["tmux", "display", "-p", "-t", target, "#{alternate_on}"],
-                             capture_output=True, text=True, timeout=3)
-        return alt.stdout.strip() == "1"
+        return _tmux_out("display", "-p", "-t", target, "#{alternate_on}").strip() == "1"
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -3147,6 +3313,8 @@ class _PaneWatcher:
         self.subscribers = set()
         self.last_content = ""
         self.typed = asyncio.Event()          # a key was delivered: look now, and closely for a while
+        self.wrote = asyncio.Event()          # the pane has written something (its feed says so)
+        self.feed, self.feed_after = None, 0.0
         self.cursors = set()                  # the viewers that type straight into the terminal
         self.task = None
 
@@ -3170,6 +3338,7 @@ class _PaneWatcher:
     def show_cursor(self, viewer, on):
         (self.cursors.add if on else self.cursors.discard)(viewer)
         self.typed.set()
+        self.wrote.set()
 
     def _publish(self, item):
         for q in list(self.subscribers):
@@ -3192,16 +3361,64 @@ class _PaneWatcher:
         self.typed.clear()
         return True
 
+    def _listen(self):
+        """True while the pane's feed (tmuxctl.Feed) says when it writes."""
+        if self.feed is not None and self.feed.alive and self.feed.session == self.session_name:
+            return True
+        self._deaf()
+        now = time.monotonic()
+        if _tmux_ctl is None or now < self.feed_after:
+            return False
+        self.feed_after = now + tmuxctl.RETRY_SECS
+        try:
+            self.feed = tmuxctl.Feed(asyncio.get_running_loop(), self.session_name, self.wrote.set, self.wrote.set)
+        except OSError as e:
+            log.info("No feed of %s: %s", self.session_name, e)
+            return False
+        return True
+
+    def _deaf(self):
+        if self.feed is not None:
+            self.feed.end()
+            self.feed = None
+
+    async def _look(self):
+        if _tmux_ctl is not None:
+            asks = [("capture-pane", "-e", "-p", "-t", self.target)]
+            if self.cursors:
+                asks.append(("display-message", "-p", "-t", self.target, _CURSOR_MARK + _CURSOR))
+            try:
+                return "".join(await _tmux_ctl.arun_all(*asks))
+            except (OSError, subprocess.CalledProcessError):
+                pass
+        return await asyncio.to_thread(_capture_with_cursor if self.cursors else capture_pane_ansi, self.target, False)
+
+    async def _until_news(self, idle):
+        """Wait for a reason to look again. With a feed: the pane wrote (a moment later, so that
+        one drawing of the program is one picture), at most one look a frame. Without: after
+        50 to 200 ms, or a key."""
+        if not self._listen():
+            return await self._pause(0.05 if idle < 10 else 0.2)
+        if idle == 0:
+            await asyncio.sleep(VIEW_FRAME_SECS)
+        try:
+            await asyncio.wait_for(self.wrote.wait(), VIEW_LOOK_SECS)
+            await asyncio.sleep(VIEW_SETTLE_SECS)
+        except asyncio.TimeoutError:
+            pass
+        self.wrote.clear()
+        return False
+
     async def _run_local(self):
         idle = 0
         empties = 0
         gone_rounds = 0
         blank = False             # nothing captured, yet the pane is there: it shows nothing
         try:
+            self._listen()        # before the first look: nothing written after it is missed
             while self.subscribers:
                 try:
-                    content = await asyncio.to_thread(_capture_with_cursor if self.cursors else capture_pane_ansi,
-                                                      self.target, False)
+                    content = await self._look()
                 except Exception as e:
                     log.warning("View capture failed for %s: %s", self.session_name, e)
                     content = ""
@@ -3241,11 +3458,12 @@ class _PaneWatcher:
                     idle = 0
                 else:
                     idle += 1
-                if await self._pause(0.05 if idle < 10 else 0.2):
+                if await self._until_news(idle):
                     idle = 0
         except asyncio.CancelledError:
             raise
         finally:
+            self._deaf()
             _pane_watchers.pop(self.key, None)
             self._publish(_STREAM_ENDED)
 
@@ -3956,6 +4174,7 @@ async def handle_terminal(request):
 # ══════════════════════════════════════════════════════════════════════════════
 
 NOTIFY_TICK_SECS = 3                 # how often the cc notifier looks for finished turns
+BURST_GAP_SECS = 0.5                 # pings that follow each other closer than this are one burst
 FLEET_WATCH_SECS = 6                 # how often it asks tmux (that costs more than all the rest)
 
 _NTFY_TOKEN_TTL_OK = 300.0
@@ -4008,7 +4227,7 @@ def _session_link(name=None):
     return BASE_URL.rstrip("/") + (f"/#s={quote(name, safe='')}" if name else "/")
 
 
-async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, agent="cc", click=None):
+async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, agent="cc", click=None, wake=True):
     """POST one ntfy message. Returns (delivered, muted_until) — 'delivered'
     only on a 200 (evidence, never assumption); a 429 arms the 30-min mute."""
     if _ntfy_muted(title, agent=agent):
@@ -4017,6 +4236,8 @@ async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, age
     headers = {"Title": title, "Priority": priority, "Tags": tags}
     if click:
         headers["Click"] = click
+    if not wake:
+        headers["UnifiedPush"] = "1"     # ntfy does not ask ntfy.sh to wake the iPhone app; web push and Android get it
     token = await _get_ntfy_token()      # env, or cached off-loop CLANKER_NTFY_TOKEN_CMD
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -4038,15 +4259,16 @@ async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, age
 
 
 _DEFAULT_POST_NTFY = _post_ntfy
+UPDATE_WAKES = 150             # ntfy.sh wakes the iPhone app 250 times a day at most: the rest is for questions and answers
 
 
-async def _send_ntfy(http, title, priority, tags, body, now, muted_until, agent="cc", click=None):
+async def _send_ntfy(http, title, priority, tags, body, now, muted_until, agent="cc", click=None, wake=True):
     """Check agent-aware mute and dispatch to _post_ntfy (7-arg mock safe)."""
     if _ntfy_muted(title, agent=agent):
         log.info("Muted (%s): %s", agent, title)
         return False, muted_until
     if _post_ntfy is _DEFAULT_POST_NTFY:
-        return await _post_ntfy(http, title, priority, tags, body, now, muted_until, agent=agent, click=click)
+        return await _post_ntfy(http, title, priority, tags, body, now, muted_until, agent=agent, click=click, wake=wake)
     return await _post_ntfy(http, title, priority, tags, body, now, muted_until)
 
 
@@ -4223,14 +4445,30 @@ class CcNotifier:
         self.state = _new_cc_monitor_state()
         self.muted_until, self.pruned_at = 0.0, 0.0      # ntfy's quota; the ledger's last prune
         self.fleet_at, self.names = 0.0, {}              # the last tmux read: pane id -> session name
+        self.sent_at, self.folders = 0.0, []             # the last ping; the registry folders
+        self.rows = 0                                    # how many turns the last look decided
+        self.held = None                                 # when the newest of the pings that wait for a burst's end came
 
-    def look(self, clock=time.time):
+    def look(self, clock=time.time, touched=None):
+        """`touched`: {(registry folder, record file)} of the sessions with news; None: look at all."""
         if self.watcher is None:
             self.ledger = self.ledger or pingledger.Ledger()
             self.watcher = ccpings.Watcher(
                 self.ledger, muted=self._muted,
                 on_fault=lambda name, e: _monitor_fault(self.state["fault_at"], f"turns:{name}",
                                                         f"reading the turns of {name}", e, time.time()))
+        if touched is not None:
+            some = [claude_registry.read_record(*t) for t in touched]
+            if all(some):                                    # one that is gone: look at all
+                now = clock()
+                self.rows = self.watcher.step(some, now, self.names, part=True)
+                if self.rows:
+                    self.held = now
+                # A burst (a usage limit for all) stays one ping: soon after a ping, the next ones wait until no
+                # more come, or for the next full look.
+                burst = now - self.sent_at < NOTIFY_TICK_SECS and self.held and now - self.held < BURST_GAP_SECS
+                return [] if burst else self._due(now)
+        self.folders = [d for _slot, d in accounts.sessions_dirs(accounts.slots_or_home()[0])]
         fleet = clock() - self.fleet_at >= FLEET_WATCH_SECS
         panes, registry = _monitor_local_snapshot() if fleet else (None, read_session_registry())
         now = clock()
@@ -4247,10 +4485,14 @@ class CcNotifier:
                 self.ledger.commit(None, None, None, notes, now)
         except Exception as e:
             _monitor_fault(self.state["fault_at"], "cc-fleet", "the cc fleet watch", e, now)
-        self.watcher.step(registry, now, self.names)
+        self.rows = self.watcher.step(registry, now, self.names)
         if now - self.pruned_at > 3600:
             self.pruned_at = now
             self.ledger.prune(now)
+        return self._due(now)
+
+    def _due(self, now):
+        self.held = None
         return [(*ping, *self._link(ping[-1])) for ping in self.ledger.due(now)] if now >= self.muted_until else []
 
     def _link(self, keys):
@@ -4268,16 +4510,78 @@ class CcNotifier:
     def _muted(title):
         return not NTFY_TOPIC or _ntfy_muted(title)      # no topic: decided and kept, never sent
 
-    async def tick(self, http, clock=time.time):
-        run = asyncio.get_running_loop().run_in_executor
-        for title, prio, tags, body, keys, agent, link in await run(self.thread, self.look, clock):
+    async def tick(self, http, clock=time.time, touched=None):
+        """One look and what it found to send. True when a ping went out."""
+        run, sent = asyncio.get_running_loop().run_in_executor, False
+        for title, prio, tags, body, keys, agent, link in await run(self.thread, self.look, clock, touched):
+            wake = not keys[0].startswith("quiet:") or await run(self.thread, self.ledger.sent_today, clock()) < UPDATE_WAKES
             ok, self.muted_until = await _send_ntfy(http, title, prio, tags, body, clock(), self.muted_until,
-                                                    agent=agent, click=link)      # each agent has its own mute
+                                                    agent=agent, click=link,      # each agent has its own mute
+                                                    **({} if wake else {"wake": False}))
             now = clock()
             if ok:
+                self.sent_at, sent = now, True
                 await run(self.thread, self.ledger.sent, keys, now)
             else:
                 await run(self.thread, self.ledger.failed, keys, now, self.muted_until)
+        return sent
+
+
+class CcNews:
+    """Which cc sessions have news on disk (lib/fswatch.py), so that the notifier looks at those at
+    once. A record of the registry that changes is news. A transcript changes with every tool call:
+    the lines that are new count when a turn ends in them, or when a decision of the session waits."""
+
+    def __init__(self):
+        self.event, self.touched, self.on, self.watcher = asyncio.Event(), set(), {}, None
+
+    def follow(self, folders, watcher):
+        """Watch these registry folders, and the transcripts that `watcher` (lib/ccpings.py) reads."""
+        self.watcher, files = watcher, _files
+        if files is None:                        # no server runs, or it stops
+            return
+        want = {d: None for d in folders}
+        want.update({watcher.paths[sid]: sid for sid in watcher.recs if sid in watcher.paths})
+        for p in [p for p in self.on if p not in want or not files.watching(p)]:
+            files.remove(p, self.on.pop(p)[0])
+        for p, sid in want.items():
+            if p not in self.on:
+                cb = functools.partial(self._transcript, p, sid) if sid else functools.partial(self._record, p)
+                if files.add(p, cb):
+                    self.on[p] = (cb, watcher.readers[p][2]["pos"] if p in watcher.readers else 0)
+
+    def _record(self, d, name):
+        if name.endswith(".json"):
+            self._look((d, name))
+
+    def _transcript(self, path, sid, _name):
+        cb, at = self.on.get(path, (None, 0))
+        rec = self.watcher.recs.get(sid)
+        if cb is None or rec is None:
+            return
+        try:
+            with open(path, "rb") as f:
+                f.seek(at)
+                raw = f.read(1 << 20)
+        except OSError:
+            return
+        self.on[path] = (cb, at + raw.rfind(b"\n") + 1)
+        if b'"turn_duration"' in raw or sid in self.watcher.again or len(raw) == 1 << 20:
+            self._look((rec["sessions_dir"], f"{rec['pid']}.json"))
+
+    def _look(self, record):
+        self.touched.add(record)
+        self.event.set()
+
+    async def wait(self, secs):
+        """The records with news as soon as there are some, None after `secs` without."""
+        try:
+            await asyncio.wait_for(self.event.wait(), max(0.0, secs))
+        except asyncio.TimeoutError:
+            return None
+        self.event.clear()
+        touched, self.touched = self.touched, set()
+        return touched
 
 
 class AgyNotifier:
@@ -4313,17 +4617,35 @@ class AgyNotifier:
         news = await run(self.thread, watcher.read, rows, clock())
         rows, _usage, down = await _agy_snapshot(max_age=0 if news else 4.0)     # the state after the news
         await run(self.thread, watcher.judge, rows, down, clock())
+        if news:
+            _list_touch()                                        # a card may show a question now
         return True
 
 
 async def _monitor_cc(http):
-    notifier, fault_at = CcNotifier(), {}
+    """Every session every NOTIFY_TICK_SECS, whatever the file events say; one with news at once,
+    and one whose decision waits for a time at that time."""
+    notifier, news, fault_at, touched, full_at = CcNotifier(), CcNews(), {}, None, 0.0
     while True:
         try:
-            await notifier.tick(http)
+            sent = await notifier.tick(http, touched=touched)
+            if notifier.rows:
+                _list_touch()                                    # a card may show a question now
+            if touched is None or sent:
+                full_at = time.monotonic() + NOTIFY_TICK_SECS
+            if touched is None:
+                news.follow(notifier.folders, notifier.watcher)
         except Exception as e:
+            full_at = time.monotonic() + NOTIFY_TICK_SECS
             _monitor_fault(fault_at, "cc", "the cc tick", e, time.time())
-        await asyncio.sleep(NOTIFY_TICK_SECS)
+        left, touched = full_at - time.monotonic(), None
+        again = notifier.watcher.again if notifier.watcher else {}
+        if left > 0:
+            soon = min([*again.values(), (notifier.held or 1e18) + BURST_GAP_SECS]) - time.time()
+            touched = await news.wait(min(left, max(0.05, soon)))
+        if touched is None and time.monotonic() < full_at:       # the time of a decision that waited
+            recs = [notifier.watcher.recs[sid] for sid, t in again.items() if t <= time.time() and sid in notifier.watcher.recs]
+            touched = {(r["sessions_dir"], f"{r['pid']}.json") for r in recs}
 
 
 async def _monitor_agy():
@@ -4512,7 +4834,12 @@ _BG_TASK_KEYS = {
 
 
 async def start_background(app):
+    global _tmux_ctl, _files
     await asyncio.to_thread(cleanup_web_sessions)
+    _tmux_ctl = tmuxctl.Control(asyncio.get_running_loop(), _list_touch)
+    _files = fswatch.Watch(asyncio.get_running_loop())
+    import agy
+    agy.keep_readers(True)
     app[_BG_TASK_KEYS["monitor_task"]] = asyncio.create_task(monitor_sessions(app))
     app[_BG_TASK_KEYS["reaper_task"]] = asyncio.create_task(session_reaper(app))
     app[_BG_TASK_KEYS["orch_task"]] = asyncio.create_task(orch_supervise(app))
@@ -4522,6 +4849,14 @@ async def start_background(app):
 
 
 async def stop_background(app):
+    global _tmux_ctl, _files
+    ctl, _tmux_ctl, files, _files = _tmux_ctl, None, _files, None
+    if ctl is not None:
+        ctl.close()
+    if files is not None:
+        files.close()
+        import agy
+        await asyncio.to_thread(agy.keep_readers, False)
     for key in _BG_TASK_KEYS.values():
         task = app.get(key)
         if task:
@@ -4562,6 +4897,7 @@ def create_app():
     app.router.add_get("/healthz", handle_healthz)   # unauthenticated (see auth_middleware)
     app.router.add_get("/favicon.ico", handle_favicon)  # unauthenticated SVG icon
     app.router.add_get("/api/status", handle_status)
+    app.router.add_get("/ws/sessions", handle_list)
     app.router.add_get("/api/reader/{session}", handle_reader)
     app.router.add_get("/api/actions/{session}", handle_actions)
     app.router.add_get("/api/orch", handle_orch_state)
@@ -4598,7 +4934,7 @@ def create_app():
     # Graceful no-op if wyc isn't installed (see lib/wyc_mount.py); clanker's
     # auth_middleware covers the sub-app, so /wyc/* needs the same login.
     from wyc_mount import mount_wyc
-    mount_wyc(app)
+    mount_wyc(app, tmux_out=_tmux_out)
 
     app.on_startup.append(start_background)
     _reader_stop[0] = False

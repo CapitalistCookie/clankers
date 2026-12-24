@@ -29,7 +29,10 @@ import inspect as _source
 import json
 import os
 import re
+import select
+import subprocess
 import sys
+import threading
 import time
 
 import remote
@@ -121,7 +124,7 @@ def screen_line(text):
 # An agy outside tmux has no pane: its state file is pid-<n>.json, and it is a session as long
 # as that process is an agy.
 _TURN_PY = _source.getsource(screen_line) + r"""
-import glob, json, os, subprocess
+import json, os, sys, time
 
 H = os.path.expanduser("~")
 MAX_ST = 8 * 1024 * 1024
@@ -225,7 +228,6 @@ def compact_state(d):
 
 def read_turn(pane, s):
     cid = str(s.get("conversation_id") or "")
-    confirm = bool(s.get("tool_confirmation_pending"))
     tp = str(s.get("transcript_path") or "")
     if tp.startswith("~/"):
         tp = H + tp[1:]
@@ -236,6 +238,12 @@ def read_turn(pane, s):
     if tp:
         cands += [tp, H + "/.clanker-agy/ct" + tp]
     p = next((x for x in cands if x and os.path.isfile(x)), None)
+    confirm = bool(s.get("tool_confirmation_pending"))
+    said = kept("turn", p, signature(p) + (confirm,), lambda: last_turn(p, confirm)) if p else last_turn(None, confirm)
+    return dict({"pane": pane, "found": bool(p) or not cid}, **said)
+
+
+def last_turn(p, confirm):
     text = status = error_msg = pending_tool = ask_question = turn_end = None
     pending_user = False
     if p:
@@ -299,8 +307,6 @@ def read_turn(pane, s):
                     if c.strip():
                         text = c[-4000:]
     return {
-        "pane": pane,
-        "found": bool(p) or not cid,
         "transcript_path": p,
         "text": text,
         "status": status,
@@ -312,59 +318,137 @@ def read_turn(pane, s):
     }
 
 
-turns_todo = []
-for f in sorted(glob.glob(H + "/.cache/agy-state/*.json")):
+def run(*a):
+    # the output of a tmux command, without `subprocess`: its import takes longer than the rest
+    r, w = os.pipe()
     try:
-        st_info = os.stat(f)
-        if st_info.st_size > MAX_ST:
-            continue
-        with open(f, "r", encoding="utf-8", errors="replace") as fh:
-            d = json.load(fh)
-        if not isinstance(d, dict):
-            continue
-        if not d.get("pane"):
-            pid = os.path.basename(f)[4:-5]
-            with open("/proc/" + pid + "/comm") as fh:
-                if fh.read().strip() != "agy":
-                    continue
-            d["pane"] = "pid-" + pid
-        d = compact_state(d)
-        cid = str((d.get("state") or {}).get("conversation_id") or "")
-        tr = H + "/.gemini/antigravity-cli/brain/" + cid + "/.system_generated/logs/transcript.jsonl"
-        d["said_at"] = os.path.getmtime(tr) if cid and "/" not in cid and os.path.isfile(tr) else None
-        print(str(int(st_info.st_mtime)) + "\t" + json.dumps(d, separators=(",", ":")))
-        s = d.get("state") or {}
-        if isinstance(s, dict) and d.get("pane"):
-            if s.get("agent_state") in ("idle", "error", "tool_use") or s.get("tool_confirmation_pending"):
-                turns_todo.append((d.get("pane"), s))
+        pid = os.posix_spawnp("tmux", ["tmux", *a], os.environ, file_actions=[
+            (os.POSIX_SPAWN_OPEN, 0, "/dev/null", os.O_RDONLY, 0), (os.POSIX_SPAWN_DUP2, w, 1),
+            (os.POSIX_SPAWN_OPEN, 2, "/dev/null", os.O_WRONLY, 0)])
+    except OSError:
+        os.close(r)
+        return ""
+    finally:
+        os.close(w)
+    with os.fdopen(r, "rb") as fh:
+        raw = fh.read()
+    os.waitpid(pid, 0)
+    return raw.decode("utf-8", "replace")
+
+
+KEPT = {}               # what a lasting reader knows: (what, path) -> (signature of the files, result)
+
+
+def kept(what, path, sig, make):
+    # make(), or its result of the last time while `sig` is the same. A file of the last 0.1 s may
+    # change once more within one step of its clock: its result is not kept.
+    hit = KEPT.get((what, path))
+    if hit and hit[0] == sig:
+        return hit[1]
+    now = time.time()
+    res = make()
+    if all(now - t > 0.1 for t in sig if isinstance(t, float)):
+        KEPT[(what, path)] = (sig, res)
+    else:
+        KEPT.pop((what, path), None)
+    return res
+
+
+def signature(path):
+    st = os.stat(path)
+    return st.st_ino, st.st_size, st.st_mtime
+
+
+def state_of(f):
+    with open(f, "r", encoding="utf-8", errors="replace") as fh:
+        d = json.load(fh)
+    return compact_state(d) if isinstance(d, dict) else None
+
+
+def files(d, tail):
+    # the paths that a shell's d/*tail names, sorted
+    try:
+        return [d + "/" + n for n in sorted(os.listdir(d)) if n.endswith(tail) and n[0] != "."]
+    except OSError:
+        return []
+
+
+def once(ask):
+    # all that a read of the host says, as text; ask(): its panes and projects
+    out, turns_todo, live = [], [], set()
+    for f in files(H + "/.cache/agy-state", ".json"):
+        try:
+            sig = signature(f)
+            if sig[1] > MAX_ST:
+                continue
+            d = kept("state", f, sig, lambda: state_of(f))
+            if d is None:
+                continue
+            live.add(f)
+            d = dict(d)
+            if not d.get("pane"):
+                pid = os.path.basename(f)[4:-5]
+                with open("/proc/" + pid + "/comm") as fh:
+                    if fh.read().strip() != "agy":
+                        continue
+                d["pane"] = "pid-" + pid
+            cid = str((d.get("state") or {}).get("conversation_id") or "")
+            tr = H + "/.gemini/antigravity-cli/brain/" + cid + "/.system_generated/logs/transcript.jsonl"
+            d["said_at"] = os.path.getmtime(tr) if cid and "/" not in cid and os.path.isfile(tr) else None
+            out.append(str(int(sig[2])) + "\t" + kept("line", f, sig + (repr(d["said_at"]),), lambda: json.dumps(d, separators=(",", ":"))))
+            s = d.get("state") or {}
+            if isinstance(s, dict) and d.get("pane"):
+                if s.get("agent_state") in ("idle", "error", "tool_use") or s.get("tool_confirmation_pending"):
+                    turns_todo.append((d.get("pane"), s))
+        except Exception:
+            pass
+
+    out.append("@@clanker-agy-turns@@")
+    for pane, s in turns_todo:
+        try:
+            turn = read_turn(pane, s)
+            # an open question form: tool_use without tool_confirmation_pending (agy 1.6.3);
+            # any other running tool says nothing here
+            if s.get("agent_state") == "tool_use" and not s.get("tool_confirmation_pending") and not turn["ask_question"]:
+                continue
+            live.add(turn["transcript_path"])
+            out.append(json.dumps(turn, separators=(",", ":")))
+        except Exception:
+            pass
+
+    out.append("@@clanker-agy-screens@@")
+    head = ask()
+    listing = head.partition("@@")[0]
+    try:
+        want, mark = [], "@@pane "
+        for ln in listing.splitlines():
+            p = ln.split("|:|")
+            if len(p) > 3 and (p[3] == "agy" or (p[0] + (p[7] if len(p) > 7 else "")).endswith("agy")):
+                want += ["display-message", "-p", mark + p[1][1:], ";", "capture-pane", "-p", "-t", p[1], ";"]
+        for part in ("\n" + run("-u", *want[:-1])).split("\n" + mark)[1:] if want else []:
+            n, _, text = part.partition("\n")
+            out.append(json.dumps({"pane": "%" + n.strip(), "screen": screen_line(text)}))
     except Exception:
         pass
+    for k in [k for k in KEPT if k[1] not in live]:
+        del KEPT[k]
+    return head + "\n".join(out)
 
-print("@@clanker-agy-turns@@")
-for pane, s in turns_todo:
-    try:
-        turn = read_turn(pane, s)
-        # an open question form: tool_use without tool_confirmation_pending (agy 1.6.3);
-        # any other running tool says nothing here
-        if s.get("agent_state") == "tool_use" and not s.get("tool_confirmation_pending") and not turn["ask_question"]:
-            continue
-        print(json.dumps(turn, separators=(",", ":")))
-    except Exception:
-        pass
 
-print("@@clanker-agy-screens@@")
-try:
-    run = lambda *a: subprocess.run(["tmux", *a], capture_output=True, text=True, errors="replace", timeout=5).stdout
-    want, mark = [], "@@pane "
-    for ln in run("list-panes", "-a", "-F", "#{pane_id} #{pane_current_command} #{session_name}#{@clanker_slot}").splitlines():
-        pid, cmd, name = ln.split(" ", 2)
-        if cmd == "agy" or name.endswith("agy"):
-            want += ["display-message", "-p", mark + pid[1:], ";", "capture-pane", "-p", "-t", pid, ";"]
-    for part in ("\n" + run("-u", *want[:-1])).split("\n" + mark)[1:] if want else []:
-        n, _, text = part.partition("\n")
-        print(json.dumps({"pane": "%" + n.strip(), "screen": screen_line(text)}))
-except Exception:
-    pass
+FMT = "|:|".join(["#{session_name}", "#{pane_id}", "#{pane_pid}", "#{pane_current_command}", "", "", "", "#{@clanker_slot}"])
+if sys.argv[1:2] == ["serve"]:                   # a lasting reader (Link): each line on stdin asks once
+    root = os.path.expanduser(sys.argv[3]).rstrip("/")
+    for ln in sys.stdin:
+        dirs = [d for d in files(root, "") if os.path.isdir(d)] if root else []
+        # the mark in two parts: a host without a projects_root has no such section
+        sys.stdout.write(once(lambda: "\n".join([run("list-panes", "-a", "-F", sys.argv[2]) + "@@clanker-agy-" + "projects@@", *dirs, "@@clanker-agy-state@@\n"]))
+                         + "\n@@clanker-agy-end@@\n")
+        sys.stdout.flush()
+elif sys.argv[1:2] == ["pipe"]:                  # one read: the shell lists the panes while this starts and reads the files
+    print(once(sys.stdin.read))
+else:
+    listing = run("list-panes", "-a", "-F", FMT)
+    print(once(lambda: listing)[len(listing):])
 """
 
 
@@ -380,12 +464,12 @@ def _root_word(root):
 def _list_script(h=None):
     """The one remote command that reads a host user: tmux panes, optional project
     directories, compacted agy state files, and transcript turn summaries."""
-    s = f"tmux list-panes -a -F {remote.q(_FMT)} 2>/dev/null"
+    s = f"{{ tmux list-panes -a -F {remote.q(_FMT)} 2>/dev/null"
     root = (h or {}).get("projects_root")
     if root:
         s += (f"; echo {_PMARK}; for d in {_root_word(root)}/*/; do "
               "[ -d \"$d\" ] && printf '%s\\n' \"${d%/}\"; done")
-    s += f"; echo {_MARK}; python3 -c {remote.q(_TURN_PY)} 2>/dev/null"
+    s += f"; echo {_MARK}; }} | python3 -I -S -c {remote.q(_TURN_PY)} pipe 2>/dev/null"
     return s
 
 
@@ -489,12 +573,92 @@ def read_host(h, user=None):
     rest is empty) when the host cannot be reached."""
     user = user or h.get("user")
     try:
-        p = remote.run(h, _list_script(h), user=user)
+        out = _asked(h, user) or remote.run(h, _list_script(h), user=user).stdout
     except remote.RemoteError as e:
         return {"panes": [], "states": [], "projects": {}, "turns": {}, "screens": {}, "user": user, "error": str(e)}
-    panes, states = _parse(p.stdout)
-    return {"panes": panes, "states": states, "projects": _parse_projects(p.stdout),
-            "turns": _parse_turns(p.stdout), "screens": _parse_screens(p.stdout), "user": user, "error": None}
+    panes, states = _parse(out)
+    return {"panes": panes, "states": states, "projects": _parse_projects(out),
+            "turns": _parse_turns(out), "screens": _parse_screens(out), "user": user, "error": None}
+
+
+# ─── the dashboard's lasting reader ────────────────────────────────────────
+# One read is mostly the start of an ssh channel and of a Python. The dashboard asks every few
+# seconds, so it keeps one of each per host (keep_readers); a command line reads in the plain way.
+# Nothing is installed on the host: the reader ends with its ssh.
+
+READER_RETRY_SECS = 30
+READER_ANSWER_SECS = 5             # then the plain way, which says why the host does not answer
+_readers = None                    # (host name, user) -> Reader; None: no lasting readers
+_readers_lock = threading.Lock()
+
+
+class Reader:
+    END = b"@@clanker-agy-end@@\n"
+
+    def __init__(self, h, user):
+        self.sig, self.lock, self.tried = self.what(h), threading.Lock(), time.monotonic()
+        cmd = " ".join(["exec python3 -I -S -c", *map(remote.q, (_TURN_PY, "serve", _FMT, h.get("projects_root") or ""))])
+        self.proc = subprocess.Popen(remote.ssh_argv(h, user) + [cmd + " 2>/dev/null"], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+
+    @staticmethod
+    def what(h):
+        return h.get("address"), h.get("projects_root")
+
+    def ask(self, timeout):
+        """One read as text, or None: this reader is no good any more."""
+        with self.lock:
+            if self.proc.returncode is not None:
+                return None
+            got, end, fd = bytearray(), time.monotonic() + timeout, self.proc.stdout.fileno()
+            try:
+                self.proc.stdin.write(b"\n")
+                while not got.endswith(self.END):
+                    if not select.select([fd], [], [], max(0.0, end - time.monotonic()))[0]:
+                        raise OSError("no answer")
+                    raw = os.read(fd, 1 << 18)
+                    if not raw:
+                        raise OSError("it has ended")
+                    got += raw
+            except OSError:
+                self.stop()
+                return None
+        return got[:-len(self.END)].decode("utf-8", "replace")
+
+    def stop(self):
+        for f in (self.proc.stdin, self.proc.stdout):
+            f.close()
+        self.proc.kill()
+        self.proc.wait()
+
+
+def keep_readers(on):
+    """The dashboard, at its start and its end."""
+    global _readers
+    old, _readers = _readers, {} if on else None
+    for r in (old or {}).values():
+        if r.proc.returncode is None:
+            r.stop()
+
+
+def _asked(h, user):
+    """What the lasting reader of the host says, or None: read it in the plain way."""
+    if _readers is None or remote.down_since(h, user):
+        return None
+    with _readers_lock:
+        k, readers = (h["name"], user), _readers
+        r = readers.get(k)
+        if r is not None and r.sig != Reader.what(h):          # the registry names another place now
+            r.stop()
+            r = None
+        if r is None or r.proc.returncode is not None:
+            if r is not None and time.monotonic() - r.tried < READER_RETRY_SECS:
+                return None
+            try:
+                r = readers[k] = Reader(h, user)
+            except OSError:
+                return None
+    return r.ask(READER_ANSWER_SECS)
 
 
 def projects(h, rd=None):

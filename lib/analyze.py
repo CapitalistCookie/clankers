@@ -71,8 +71,10 @@ def _sessions_signature(sdir=None):
     return (newest_ns, total_size, len(files))
 
 
-def _load_file_records(path, st=None):
-    """Parse one JSONL session file with per-file (size, mtime_ns) caching."""
+def _load_file_records(path, st=None, dedup=True):
+    """Parse one JSONL session file with per-file (size, mtime_ns) caching. The cache keeps the last
+    row of each session of the file, at the place of its first: every resume appends one more row, and
+    half of all rows are such old ones. dedup=False reads all rows and keeps nothing."""
     try:
         if st is None:
             st = os.stat(path)
@@ -80,29 +82,36 @@ def _load_file_records(path, st=None):
     except OSError:
         _file_cache.pop(path, None)
         return []
-    cached = _file_cache.get(path)
+    cached = _file_cache.get(path) if dedup else None
     if cached is not None and cached[0] == fp:
         return cached[1]
-    recs = []
     try:
         with open(path) as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    s = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(s, dict):
-                    continue
-                s["project"] = normalize_project(s.get("project", "global"))
-                if s["project"] in TEST_PROJECTS:
-                    continue
-                s["kind"] = session_kind(s)
-                recs.append(s)
+            lines = [ln for ln in map(str.strip, fh) if ln]
     except OSError:
         return []
+    by_id, recs, same = {}, [], {}
+    for s in _parse_lines(lines):
+        if not isinstance(s, dict):
+            continue
+        s["project"] = normalize_project(s.get("project", "global"))
+        if s["project"] in TEST_PROJECTS:
+            continue
+        s["kind"] = session_kind(s)
+        for k, v in s.items():                 # equal values of a file are one object in memory
+            if type(v) is str:
+                s[k] = same.setdefault(v, v)
+            elif type(v) in (dict, list):
+                s[k] = same.setdefault((repr(v),), v)
+        sid = dedup and s.get("session_id")
+        if sid and sid in by_id:
+            recs[by_id[sid]] = s
+            continue
+        if sid:
+            by_id[sid] = len(recs)
+        recs.append(s)
+    if not dedup:
+        return recs
     _file_cache.pop(path, None)
     _file_cache[path] = (fp, recs)
     if len(_file_cache) > _FILE_CACHE_MAX:
@@ -110,6 +119,24 @@ def _load_file_records(path, st=None):
         for k in list(_file_cache)[:drop]:
             del _file_cache[k]
     return recs
+
+
+def _parse_lines(lines):
+    """The value of each line that is JSON. All lines as one array: the rows then share the strings
+    of their keys, which are most of the memory of a row, and it takes less time."""
+    try:
+        rows = json.loads("[" + ",".join(lines) + "]")
+        if len(rows) == len(lines):
+            return rows
+    except json.JSONDecodeError:
+        pass
+    rows = []
+    for ln in lines:
+        try:
+            rows.append(json.loads(ln))
+        except json.JSONDecodeError:
+            pass
+    return rows
 
 
 def _prune_sessions_memo():
@@ -228,7 +255,7 @@ def _load_sessions(last_days, dedup):
     for path, basename, st in files:
         if basename < cutoff_str:
             continue
-        records.extend(_load_file_records(path, st))
+        records.extend(_load_file_records(path, st, dedup))
 
     if not dedup:
         _sessions_memo[key] = records

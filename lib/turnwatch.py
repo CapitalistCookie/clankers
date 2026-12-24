@@ -31,17 +31,19 @@ import turns
 
 FIRST_READ_BYTES = 4 * 1024 * 1024   # of a transcript that is new to the ledger
 CHUNK_BYTES = 32 * 1024 * 1024       # at most this much of one transcript per call
+STOPPED_SECS = 4                     # turn_duration follows the summary of the stop hooks after 0.05 s, 3.2 s at most
 UNCONFIRMED_SECS = 20                # a final message without the turn_duration line, session at rest
 UNCONFIRMED_BUSY_SECS = 90           # the same while the registry says busy (stop hooks may run)
 STATUS_LAG_SECS = 4                  # the registry's status can lag the transcript by a second or two
 SETTLE_SECS = 12                     # a wake that leaves nothing running: the session stays quiet this long
-_WANTED = (b'"type":"user"', b'"type":"assistant"', b'"type":"system"', b'"type":"attachment"')
+TAKEN_SECS = 3                       # a message taken from the queue starts the next turn within 2 s
+_WANTED = (b'"type":"user"', b'"type":"assistant"', b'"type":"system"', b'"type":"attachment"', b'"type":"queue-operation"')
 _SPACED = tuple(w.replace(b":", b": ") for w in _WANTED)
 
 
 def new_state(path, pos=0):
     return {"path": path, "pos": pos, "by": None, "human": False, "human_t": 0.0,
-            "said": "", "last_id": None, "end": None, "owed": False, "asked": [], "cmd": None}
+            "said": "", "last_id": None, "end": None, "owed": False, "asked": [], "cmd": None, "taken": False}
 
 
 def when(entry):
@@ -125,6 +127,8 @@ def feed(st, entry):
         else:
             st["end"] = None
     elif kind == "system":
+        if entry.get("subtype") == "stop_hook_summary" and st["end"]:
+            st["end"]["stopped"] = when(entry) or st["end"]["t"]
         if entry.get("subtype") == "turn_duration" and (st["end"] or st["last_id"]):
             # no final message: the turn ended on a silent tool call
             st["end"] = st["end"] or {"key": st["last_id"], "t": when(entry) or 0.0, "text": st["said"], "err": None}
@@ -133,6 +137,11 @@ def feed(st, entry):
                 st["owed"] = True
             st["end"]["done"] = when(entry) or st["end"]["t"]
             out.append(_finish(st, None))
+    elif kind == "queue-operation":
+        # The queue's next message is taken before the turn's end is written (8 days of transcripts: in 117
+        # of 3798 ends, and its turn began within 2 s each time): the end is no rest.
+        if entry.get("operation") == "dequeue":
+            st["taken"] = True
     elif kind == "attachment":
         # a message that came while the turn ran and was given to it
         a = entry.get("attachment") or {}
@@ -164,6 +173,7 @@ def feed(st, entry):
         if why == "hook" and st["end"]:
             st["end"] = None                     # a stop hook sent the turn back to work
             return out
+        st["taken"] = False
         if st["end"]:
             out.append(_finish(st, why))
         st["cmd"] = (st["by"], st["human"]) if text.lstrip().startswith("<command-name>") else None
@@ -208,8 +218,12 @@ def read(st, now, at_rest=True, on_fault=None):
                 if on_fault:
                     on_fault(e)
         st["pos"] += cut
-    if st["end"] and st["pos"] >= size:
-        if now - st["end"]["t"] >= (UNCONFIRMED_SECS if at_rest else UNCONFIRMED_BUSY_SECS):
+    end = st["end"]
+    if end and st["pos"] >= size:
+        # The stop hooks have run and none sent the turn back: it is over. In 677 of 2827 ends of 3 days
+        # no turn_duration came, and a hook that sent the turn back said so before the summary (33 of 33).
+        if end.get("stopped") and now - end["stopped"] >= STOPPED_SECS or \
+                now - end["t"] >= (UNCONFIRMED_SECS if at_rest else UNCONFIRMED_BUSY_SECS):
             out.append(_finish(st, None))
     return out
 
@@ -276,14 +290,16 @@ def decide(turn, st, status, now):
         return "skip", "the operator interrupted it", None, None
     if turn["next"] == "human" or st["human_t"] > turn["t"]:
         return "skip", "the operator has written since", None, None
+    went_on = bool(turn["next"] or st["by"])         # the next turn has started
+    age = now - turn.get("done", turn["t"])          # the stop hooks ran in between, for seconds on a busy box
+    if st.get("taken") and not went_on and age < TAKEN_SECS:
+        return "wait", "the next message is on its way", None, None
     if turn["err"]:
         if not turn["human"] and _asked_before(st, turn["text"], now, remind=float("inf")):
             return "skip", "the same error again", None, None
         _remember(st, turn["text"], now)
         return "ping", turn["err"], turn["err"], None
     ask = turns.asks(turn["text"]) or turns.needs_you(turn["text"])
-    went_on = bool(turn["next"] or st["by"])         # the next turn has started
-    age = now - turn.get("done", turn["t"])          # the stop hooks ran in between, for seconds on a busy box
     if turn["human"]:
         if status == "busy" and not (ask or went_on or turn["agents"]) and age < STATUS_LAG_SECS:
             return "wait", "is it at rest, or do agents run?", None, None

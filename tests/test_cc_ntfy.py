@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import types
 from datetime import datetime, timezone
 
@@ -313,6 +314,27 @@ def test_the_link_goes_out_as_ntfys_click_header(monkeypatch):
     for click in ("https://dash.example/#s=a", None):
         assert asyncio.run(serve._send_ntfy(Http(), "t", "high", "x", "b", 0, 0, click=click))[0]
     assert seen[0]["Click"] == "https://dash.example/#s=a" and "Click" not in seen[1]
+    assert asyncio.run(serve._send_ntfy(Http(), "t", "high", "x", "b", 0, 0, wake=False))[0]
+    assert seen[2]["UnifiedPush"] == "1" and "UnifiedPush" not in seen[0]
+
+
+def test_updates_leave_the_wakes_of_an_iphone_to_the_questions(cc, monkeypatch):
+    # ntfy.sh wakes the iPhone app 250 times a day at most
+    wakes = []
+
+    async def send(http, title, prio, tags, body, now, muted, agent="cc", click=None, wake=True):
+        wakes.append((title, wake))
+        return True, muted
+
+    monkeypatch.setattr(serve, "_send_ntfy", send)
+    monkeypatch.setattr(serve, "UPDATE_WAKES", 1)
+    a = cc.session("a").status("shell", 1).task(1).say(3, "One.")
+    cc.until(4, 200, 20)
+    cc.session("b").status("shell", 201).task(201).say(203, "Two.")
+    cc.until(204, 420, 20)
+    a.task(430).say(432, "May I delete volume B?")
+    cc.tick(434)
+    assert wakes == [("a still working", True), ("b still working", False), ("a: asks you", True)]
 
 
 def test_the_same_answer_twice_is_two_pings(cc):
@@ -513,6 +535,20 @@ def test_a_turn_without_the_turn_duration_line_still_pings(cc):
     assert cc.posted == []
     cc.tick(24)
     assert cc.titles() == ["n1 finished — your turn"]
+
+
+def test_a_turn_that_only_its_stop_hooks_confirm_pings_in_seconds(cc):
+    # 2026-12-24: every fourth turn has no turn_duration line, and with an agent at work its ping came after 93 s
+    s = cc.session("n1").status("busy", 1).task(1).say(3, "Is your phone an iPhone or Android?", end=False)
+    s.line(3.1, type="system", subtype="stop_hook_summary", hookCount=2)
+    cc.until(4, 7, 1)
+    assert cc.posted == []
+    cc.tick(8)
+    assert cc.titles() == ["n1: asks you"]
+    cc.until(10, 120, 10)
+    s.over(121)                                             # the line comes after all: no second ping
+    cc.tick(122)
+    assert len(cc.posted) == 1
 
 
 # ── Nothing is lost: restart, outage, odd data ──────────────────────────────
@@ -847,6 +883,118 @@ def test_cc_rows_reduce_a_session_to_its_most_urgent_pane():
     # a status that is not a known string is working, never at rest, and never raises
     r = rows(_unit("odd", ["busy"], "%1"), _unit("new", "compacting", "%2"), _unit("none", "", "%3"))
     assert [x["state"] for x in r] == ["working"] * 3
+
+
+# ── What the files tell at once (lib/fswatch.py), with the full look as the safety net ──
+
+def test_a_message_that_was_taken_from_the_queue_is_no_rest(cc):
+    """Claude takes the next message before it writes the end of the turn, and its turn begins up to 2 s later."""
+    s = cc.session("a1").human(1)
+    s.line(4, type="queue-operation", operation="enqueue", content="and then this")
+    s.line(5, type="queue-operation", operation="dequeue")
+    s.say(5, "All green.").status("idle", 5)
+    cc.tick(5.5)
+    assert cc.posted == []
+    s.human(6.5, "and then this").status("busy", 6.5)
+    cc.tick(6.6)
+    assert cc.posted == [] and [r["reason"] for r in cc.rows()] == ["the operator has written since"]
+    s.line(8, type="queue-operation", operation="dequeue")       # taken, and nothing came: late, never lost
+    s.say(8, "That too.").status("idle", 8)
+    cc.tick(9)
+    assert cc.posted == []
+    cc.tick(12)
+    assert cc.titles() == ["a1 finished — your turn"]
+
+
+@pytest.fixture
+def disk(cc, monkeypatch):
+    """The notifier's own loop, on real files: a full look only every `secs`, file events at any time."""
+    folder = str(cc.cfg / "sessions")
+    monkeypatch.setattr(serve, "read_session_registry", lambda d=None: serve.claude_registry.read_dir(folder))
+    monkeypatch.setattr(serve.accounts, "sessions_dirs", lambda sl: [("home", folder)])
+    monkeypatch.setattr(serve, "CcNotifier", lambda make=serve.CcNotifier: make(cc.notifier.ledger))
+    monkeypatch.setattr(serve.claude_registry, "alive", lambda rec: True)
+
+    def save(s, status=None):
+        if status:
+            s.rec.update(status=status, statusUpdatedAt=time.time() * 1000)
+        with open(os.path.join(folder, f"{s.rec['pid']}.tmp"), "w") as f:
+            json.dump(s.rec, f)
+        os.replace(f.name, os.path.join(folder, f"{s.rec['pid']}.json"))
+
+    def run(body, secs):
+        monkeypatch.setattr(serve, "NOTIFY_TICK_SECS", secs)
+
+        async def pings(n, within=5):
+            end = time.monotonic() + within
+            while len(cc.posted) < n and time.monotonic() < end:
+                await asyncio.sleep(0.01)
+            return len(cc.posted)
+
+        async def go():
+            monkeypatch.setattr(serve, "_files", serve.fswatch.Watch(asyncio.get_running_loop()))
+            t = asyncio.create_task(serve._monitor_cc(None))
+            await asyncio.sleep(0.5)                       # the first full look is over
+            try:
+                await body(pings)
+            finally:
+                t.cancel()
+                serve._files.close()
+        asyncio.run(go())
+    now = lambda: time.time() - T0
+    return types.SimpleNamespace(save=save, run=run, now=now)
+
+
+def test_the_end_of_a_turn_on_disk_is_a_ping_at_once_and_only_one(cc, disk):
+    s = cc.session("a1").human(disk.now())
+    disk.save(s, "busy")
+
+    async def body(pings):
+        s.say(disk.now(), "All green.")
+        assert await pings(1, 0.5) == 0                    # busy: do agents run?
+        disk.save(s, "idle")
+        assert await pings(1) == 1                         # the full look is 60 s away
+        for _ in range(5):
+            disk.save(s, "idle")
+            s.line(disk.now(), type="mode")
+            await asyncio.sleep(0.05)
+        assert cc.posted == [("a1 finished — your turn", "default", "robot", "All green.")]
+        new = cc.session("a2").human(disk.now()).say(disk.now(), "I am new.")
+        disk.save(new, "idle")                             # a session that nobody watched yet
+        cc.notifier.sent_at = 0
+        assert await pings(2, 0.3) == 1                    # right after a ping, the next waits for the full look
+    disk.run(body, 60)
+
+
+def test_a_dialog_is_a_ping_when_its_text_is_there_or_after_4_seconds(cc, disk):
+    a, b = cc.session("a1"), cc.session("a2")
+    disk.save(a, "busy")
+    disk.save(b, "busy")
+
+    async def body(pings):
+        disk.save(a, "waiting")
+        assert await pings(1, 0.4) == 0                    # its tool call is not in the transcript yet
+        a.tool(disk.now(), "Bash", {"command": "make deploy", "description": "Deploy it"})
+        assert await pings(1, 2) == 1 and cc.posted[0][3] == "Bash: Deploy it"
+        await asyncio.sleep(1.1)
+        disk.save(b, "waiting")
+        t0 = time.monotonic()
+        assert await pings(2, 8) == 2 and 3.5 < time.monotonic() - t0 < 6      # no text: the time tells
+    disk.run(body, 1)
+
+
+def test_many_turns_that_end_together_are_few_pings(cc, disk):
+    all_ = [cc.session(f"b{i}").human(disk.now()) for i in range(12)]
+    for s in all_:
+        disk.save(s, "busy")
+
+    async def body(pings):
+        for s in all_:
+            s.say(disk.now(), "Done.")
+            disk.save(s, "idle")
+        await asyncio.sleep(3)
+        assert len(cc.posted) < 8 and {r["status"] for r in cc.rows()} == {"sent"} and len(cc.rows()) == 12
+    disk.run(body, 1)
 
 
 # ── cc and agy side by side ─────────────────────────────────────────────────

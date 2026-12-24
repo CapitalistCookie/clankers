@@ -239,7 +239,7 @@ elif cmd == "list-panes":
             continue
         print(fmt.replace("#{pane_id}", s["pane"]).replace("#{session_name}", n).replace("#{pane_pid}", "0")
                  .replace("#{pane_current_command}", "claude" if claude_pid(s) else "bash")
-                 .replace("#{session_attached}", "0").replace("#{pane_current_path}", s["cwd"]))
+                 .replace("#{session_attached_list}", "").replace("#{pane_current_path}", s["cwd"]))
 elif cmd in ("show-options",):
     rc = 1
 print_rc = rc

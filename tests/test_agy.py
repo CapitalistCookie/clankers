@@ -798,6 +798,74 @@ def test_turns_read_on_the_host_parse():
     assert agy._parse(out) == ([], [])                    # the turns section is not state lines
 
 
+def test_the_lasting_reader_says_what_a_plain_read_says(host, monkeypatch):
+    """The dashboard keeps one reader per host: one ssh call for all its reads, each as fresh as a plain one."""
+    import remote
+    for k in [k for k in os.environ if k.startswith(("TMUX", "CLANKER_SESSION"))]:
+        monkeypatch.delenv(k)
+    for k in ("CLANKER_REGISTRY", "CLANKER_DATA", "CLANKER_SSH", "FAKE_SSH_HOME", "FAKE_SSH_TMUX", "TMUX_TMPDIR"):
+        monkeypatch.setenv(k, host.env[k])
+    os.makedirs(os.path.dirname(host.remote_sock()), mode=0o700, exist_ok=True)
+    p = host.remote_tmux("new-session", "-d", "-s", "one-agy", "-x", "100", "-y", "10", "echo first answer; exec sleep 600")
+    assert p.returncode == 0, p.stderr
+    pane = host.remote_tmux("list-panes", "-a", "-F", "#{pane_id}").stdout.strip()
+    logs = os.path.join(host.home, ".gemini/antigravity-cli/brain/c1/.system_generated/logs")
+    os.makedirs(logs)
+    os.makedirs(os.path.join(host.home, ".cache/agy-state"))
+
+    def state(what):
+        with open(os.path.join(host.home, ".cache/agy-state/1.json"), "w") as f:
+            json.dump({"at": 2e9, "pane": pane, "state": {"agent_state": what, "conversation_id": "c1"}}, f)
+
+    def says(text):
+        with open(os.path.join(logs, "transcript.jsonl"), "a") as f:
+            f.write(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": text}) + "\n")
+    h = agy.hosts()["gemini"]
+    calls = lambda: sum(ln.startswith("user@") for ln in host.calls())        # a call is logged with its line ends
+
+    def same(**want):
+        agy._readers = None                                      # the plain way
+        plain = agy.read_host(h)
+        agy._readers = readers
+        n = calls()
+        got = agy.read_host(h)
+        assert got == plain and calls() == n and got["error"] is None
+        assert got["turns"][pane]["text"] == want["text"] and got["states"][0]["state"]["agent_state"] == want["state"]
+    state("idle")
+    says("one")
+    agy.keep_readers(True)
+    readers = agy._readers
+    n = calls()
+    end = time.time() + 10
+    while agy.read_host(h)["screens"][pane][0] != "first answer" and time.time() < end:
+        time.sleep(0.05)
+    assert calls() == n + 1
+    same(text="one", state="idle")
+    says("two")
+    same(text="two", state="idle")                               # what is new is read, though the rest is kept
+    state("error")
+    time.sleep(0.15)
+    same(text="two", state="error")
+    same(text="two", state="error")
+    os.makedirs(os.path.join(host.home, "projects", "newer"))
+    assert "newer" in agy.read_host(h)["projects"]
+    r = readers[("gemini", "user")]
+    r.proc.kill()                                                # it ended: the plain way, and no second one at once
+    r.proc.wait()
+    n = calls()
+    assert agy.read_host(h)["turns"][pane]["text"] == "two" and calls() == n + 1
+    r.tried -= agy.READER_RETRY_SECS
+    assert agy.read_host(h)["turns"][pane]["text"] == "two" and readers[("gemini", "user")] is not r
+    monkeypatch.setenv("FAKE_SSH_DOWN", "1")
+    agy.keep_readers(False)
+    assert readers[("gemini", "user")].proc.returncode is not None
+    agy.keep_readers(True)
+    assert "No route to host" in agy.read_host(h)["error"] and remote.down_since(h)
+    n = calls()
+    assert "unreachable" in agy.read_host(h)["error"] and calls() == n         # as down as for everybody
+    agy.keep_readers(False)
+
+
 def test_the_forms_the_operator_typed(host):
     # 2026-12-08, from the operator's shell history: `clanker open agy`, `clanker agy new
     # model4301 pentest`, `clanker new agy model pentest` failed; only

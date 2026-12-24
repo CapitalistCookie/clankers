@@ -6,7 +6,9 @@ and what to do when a ping is missing.
 ## How it works
 
 1. Claude Code writes each finished turn to the transcript of the session, on disk.
-   `lib/turnwatch.py` reads the new lines every 3 seconds and finds the finished turns.
+   The kernel tells the dashboard when a transcript or a session record changes (`lib/fswatch.py`), and
+   `lib/turnwatch.py` reads the new lines at once. It also reads all sessions every 3 seconds. Thus a
+   lost event makes a ping 3 seconds late, but the ping is not lost.
 2. `lib/turnwatch.py` (`decide`) selects ping or silence for each turn. See the table.
 3. `lib/ccpings.py` writes the decision to `$CLANKER_DATA/pings.db` (`lib/pingledger.py`). The key is
    the message ID of the turn. Thus each turn gets one decision, and a restart continues at the same line.
@@ -21,12 +23,13 @@ The registry status is not the source. It stays `shell` while a background comma
 | Event | Result |
 |---|---|
 | The session answered your message | Ping, also when work continues |
-| A dialog holds the session | Ping immediately |
+| A dialog holds the session | Ping immediately, or after 4 seconds if the transcript does not say what the dialog asks |
 | A usage limit or an API error | Ping |
 | The session continued by itself, and its message asks you for something | Ping, one time for each question. An open question comes again after 30 minutes if a later message repeats it |
 | The session continued by itself, and no work remains | Ping after 12 seconds of rest |
 | The session continued by itself, and work remains | Silence, until the session is quiet for 3 minutes. Then a ping "still working", 30 minutes or more after the last ping of that session |
 | You wrote to the session after the turn, or you interrupted it | Silence |
+| Claude took your next message from its queue before the turn ended | Silence. The session waits for that turn 3 seconds maximum |
 
 A question is a repeat when it has the same words as an earlier question (`_asked_before` in `lib/turnwatch.py`).
 When there is doubt, it is a new question. To stop the "still working" pings, add `still working` to `CLANKER_NTFY_MUTE`.
@@ -44,9 +47,33 @@ agy sessions use the same rule, database, sender and watchdog. Only the reader i
 
 ## More than one ping at a time
 
-Five or more sessions that are due at the same time become one ping.
+Five or more sessions that are due at the same time become one ping. For this, a ping that is due less than
+3 seconds after another ping waits until no more come for 0.5 seconds (3 seconds maximum).
 
 Tap a ping to open its session on the dashboard. The session card also shows a question that has no answer yet.
+
+## Devices
+
+| Device | How | Limit |
+|---|---|---|
+| Android | ntfy app, with "Instant delivery" on for the topic | None |
+| iPhone, iPad (iOS 16.4 or later) | The web page of the ntfy server on the home screen (web push) | None |
+| Windows, macOS, Linux | The web page of the ntfy server in Chrome, Edge, Firefox or Safari (web push) | The browser must run |
+| iPhone, iPad | ntfy app | ntfy.sh wakes the app approximately 250 times a day |
+
+Web push needs a server of your own with `web-push-public-key`, `web-push-private-key`, `web-push-file` and
+`web-push-email-address` (`ntfy webpush keys` makes the keys). To set up a device for web push:
+
+1. Open the web page of the server. On an iPhone or iPad, open it in Safari, select **Share**, then
+   **Add to Home Screen**. Close Safari and open the new icon.
+2. Select **Subscribe to topic**. Enter the topic, then the user name and the password.
+   Do not open the link of the topic: that page stays empty, because it does not ask for the password.
+3. Select **Settings**. Set **Background notifications** to **Enabled**, and permit notifications.
+4. Open the page again at least one time in 55 days. The server removes a device that did not open it for 60 days.
+
+For the ntfy app on an iPhone, the wakes are kept for questions and answers: after 150 pings in a day (UTC), the
+"still working" pings do not wake that app (`UPDATE_WAKES` in `lib/serve.py`). They are in its list, and all other
+devices get them immediately.
 
 ## A ping is missing
 

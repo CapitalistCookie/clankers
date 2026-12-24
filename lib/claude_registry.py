@@ -14,6 +14,7 @@ reused pid never vouches for a dead session. Each record is annotated with
 import json
 import os
 import re
+import time
 
 import accounts
 
@@ -45,32 +46,50 @@ def alive(rec):
     return start is not None and str(rec.get("procStart", "")) == start
 
 
+_FRESH_NS = 100_000_000   # a file's time has steps of some ms: a second write in the same step looks like none
+_records = {}             # path -> ((inode, size, time) of the file, its record)
+
+
+def _load(path):
+    """The JSON object in a registry file; one that has not changed is not read again."""
+    st = os.stat(path)
+    sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+    hit = _records.get(path)
+    if hit and hit[0] == sig:
+        return dict(hit[1])
+    before = time.time_ns()
+    with open(path) as f:
+        rec = json.load(f)
+    if isinstance(rec, dict) and before - st.st_mtime_ns > _FRESH_NS:
+        if len(_records) > 500:
+            _records.clear()
+        _records[path] = (sig, dict(rec))
+    return rec
+
+
+def read_record(d, name, slot_id=None):
+    """The record in file `name` of a registry dir, or None: no record, or its process is gone."""
+    try:
+        rec = _load(os.path.join(d, name))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict) or not isinstance(rec.get("pid"), int) or not alive(rec):
+        return None
+    m = _TMUX_REF_RX.match(rec.get("tmux") or "")
+    rec["pane_id"] = f"%{m.group(3)}" if m else None
+    rec["tmux_session"] = m.group(1) if m else None
+    rec["slot"] = slot_id
+    rec["sessions_dir"] = d
+    return rec
+
+
 def read_dir(d, slot_id=None):
     """The live records of one registry dir."""
-    live = []
     try:
         names = os.listdir(d)
     except OSError:
-        return live
-    for name in names:
-        if not name.endswith(".json"):
-            continue
-        try:
-            with open(os.path.join(d, name)) as f:
-                rec = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(rec, dict) or not isinstance(rec.get("pid"), int):
-            continue
-        if not alive(rec):
-            continue
-        m = _TMUX_REF_RX.match(rec.get("tmux") or "")
-        rec["pane_id"] = f"%{m.group(3)}" if m else None
-        rec["tmux_session"] = m.group(1) if m else None
-        rec["slot"] = slot_id
-        rec["sessions_dir"] = d
-        live.append(rec)
-    return live
+        return []
+    return [r for r in (read_record(d, n, slot_id) for n in names if n.endswith(".json")) if r]
 
 
 def read_all(sl=None):

@@ -246,17 +246,19 @@ def test_claude_exit_code_passes_through(fake):
 
 def test_timeout_kills_claude_and_exits_124(fake):
     env = dict(fake["env"], FAKE_MODE="sleep")
-    t0 = time.monotonic()
-    r = run_cli(["--caller", "t", "--model", "m", "--effort", "low", "--timeout", "1", "--", "-p", "x"], env)
-    assert r.returncode == wrap.TIMEOUT_RC, r.stderr
-    assert time.monotonic() - t0 < 50          # not the fake's own end; 15 s was too short at a load of 126
-    assert "timeout" in r.stderr
+    for secs in ("1", "5", "20"):              # at a load of 60 the fake had not started after 1 s: nothing to kill
+        t0 = time.monotonic()
+        r = run_cli(["--caller", "t", "--model", "m", "--effort", "low", "--timeout", secs, "--", "-p", "x"], env, timeout=60)
+        assert r.returncode == wrap.TIMEOUT_RC, r.stderr
+        assert time.monotonic() - t0 < 50      # not the fake's own end; 15 s was too short at a load of 126
+        assert "timeout" in r.stderr
+        if fake["log"].exists():
+            break
     pid = json.loads(fake["log"].read_text())["pid"]
     time.sleep(0.2)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
-    [row] = rows(fake["data"])
-    assert row["outcome"] == "timeout" and row["exit_code"] == 124
+    assert {(row["outcome"], row["exit_code"]) for row in rows(fake["data"])} == {("timeout", 124)}
 
 
 def test_usage_errors_exit_2_and_run_nothing(fake):

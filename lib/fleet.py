@@ -47,7 +47,7 @@ def _tmux(args):
 def panes():
     """Every pane of every non-bridge session."""
     fmt = "\t".join(["#{session_name}", "#{pane_id}", "#{pane_pid}", "#{pane_current_command}",
-                     "#{session_attached}", "#{pane_current_path}"])
+                     "#{session_attached_list}", "#{pane_current_path}"])
     out = []
     for ln in _tmux(["list-panes", "-a", "-F", fmt]).splitlines():
         parts = ln.split("\t")
@@ -59,7 +59,9 @@ def panes():
             ppid = None
         cmd = "claude" if parts[3] in ("claude", "claude.exe") else parts[3]
         out.append({"session": parts[0], "pane_id": parts[1], "pane_pid": ppid, "command": cmd,
-                    "attached": parts[4] not in ("", "0"), "path": parts[5]})
+                    # who is attached, by terminal; "client-<pid>" has none: the dashboard's
+                    # feed of a pane that somebody watches (lib/tmuxctl.py)
+                    "attached": any(c and not c.startswith("client-") for c in parts[4].split(",")), "path": parts[5]})
     return out
 
 

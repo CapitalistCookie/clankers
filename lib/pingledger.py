@@ -128,6 +128,10 @@ class Ledger:
     def sent(self, keys, now):
         self._set(keys, "status = 'sent', sent_at = ?, tries = tries + 1", now)
 
+    def sent_today(self, now):
+        """How many pings went out since midnight UTC, when ntfy.sh counts anew."""
+        return self.db.execute("SELECT count(DISTINCT sent_at) FROM turns WHERE sent_at >= ?", (now - now % 86400,)).fetchone()[0]
+
     def failed(self, keys, now, not_before=0.0):
         n = self.db.execute(f"SELECT max(tries) n FROM turns WHERE key IN ({','.join('?' * len(keys))})", keys).fetchone()["n"] or 0
         self._set(keys, "tries = tries + 1, due_at = ?", max(now + BACKOFF[min(n, len(BACKOFF) - 1)], not_before))
