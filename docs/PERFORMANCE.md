@@ -52,11 +52,20 @@ at 390x844 unless the row says something else. "=" in the column "now" means tha
 | dialog that the transcript never explains | `S ping` | 5213 ms | 4000 ms (the wait for its text) | 4015, 4017 ms | 1.0x | a shorter wait gives pings without the question: a decision |
 | one read of the agy host, plain | in the commit | 86 to 101 ms, 57 KB | 25 ms (`ssh true`) | 62 ms, 57 KB | 2.5x | start of Python and tmux on the host |
 | one read of the agy host, dashboard | in the commit | 86 to 101 ms | n.m.; estimate: 15 ms, two tmux calls | 18, 20 ms, 57 KB | about 1.3x | only what changed |
-| hook: Bash dispatcher, plain command | `C hooks` | 16.1 ms CPU | 1.5 ms (bash that reads stdin) | = | 11x | a filter in bash before jq |
-| hooks: Python gates | `C hooks` | 29 to 38 ms CPU | 18 ms (`python3 -I -S` with json) | = | 1.6x to 2.1x | `-I -S` |
-| CLI: `--version` | `C cli` | 88.8 ms CPU | 9 to 10 ms (`python3 -I -S`) | = | 9x | parser and imports on demand |
-| CLI: `ls` | `C cli` | 378 ms CPU | n.m. | = | n.m. | no git process for each session, one registry read |
-| suite, 8 workers | `pytest tests -n 8` | 95 s at load 70 | n.m. | 64 s at load 37 (not comparable) | n.m. | one test of 67 s |
+| hook: Bash dispatcher, plain command | `C hooks` | 16.7 ms CPU | 1.9 ms (bash that reads stdin) | 3.5 ms; 14 KB with accents 19.7 -> 7.6 | under 16 ms | nothing: 1.6 ms prove that the payload is valid |
+| hook: Bash dispatcher, a word of a gate and no need for it | in the commit | 15.2 to 44.4 ms | 1.9 ms | 3.5 to 4.7 ms; a 16 KB text 14.7 | under 16 ms | nothing |
+| hook: Bash dispatcher, its tmux guard runs | `C hooks` | 69.6 ms | about 28 ms (bash and `python3 -I -S` with json) | 42.4 ms | 1.5x | nothing |
+| hook: Bash dispatcher, `git commit` | `C hooks` | 134.9 ms | n.m. | 126.1 ms; the gate alone 130 -> 90 with the CLI's cache | n.m. | about 15 small programs in pre-commit-verification.sh |
+| hook: context gauge, silent (nearly every tool call) | in the commit | 12.2 ms; subagent 20.0; 500 KB 77.7 | 4.3 ms (bash and one `stat`) | 5.9 ms; subagent 6.7; 500 KB 46.5 | under 16 ms; 500 KB: n.m. | nothing |
+| hook: context gauge, its Python runs | `C hooks` | 70.4 ms; first call of a subagent 191.9 | about 28 ms | 35.9 ms; 37.2 | 1.3x | nothing |
+| hooks: Python gates | `C hooks` | 44.5 to 63 ms at load 55 | 26.1 ms (`python3 -I -S`, json) | =; with `-I -S` 28 to 49 ms at load 88 (45 to 65 without) | about 2x | `-I -S` in the operator's settings.json |
+| hook: Stop, iron law | `C hooks` | 112.8 ms | n.m. | 97.2 ms | n.m. | n.m. |
+| hook: session-end | in the commit | 679 ms | n.m. | 142 ms | n.m. | n.m. |
+| CLI: `--version` | `C cli` | 115.1 ms CPU | 12.5 ms (`python3 -I -S`) | 16.0 ms | 1.3x | nothing |
+| CLI: `ls` | `C cli` | 520.9 ms CPU | n.m. | 204.2 ms (about 100 with a filled cache) | n.m. | n.m. |
+| CLI: `project ls` | `C cli` | 501.3 ms CPU | n.m. | 123.2 ms | n.m. | n.m. |
+| CLI: `registry list` | in the commit | 965 ms CPU, 15.3 s at load 192 | 346 ms, 4.7 s (`git log` 82 times) | 431 ms, 3.7 s | 1.25x | nothing |
+| suite, 8 workers | `ci/fast.sh` | 270 s CPU; 95 s at load 70 | n.m.; 25 s if 8 cores are free (200 s CPU by 8 workers) | about 200 s CPU; 65 s at load 50, 112 at load 58, 156 at load 77 | n.m. | the CPU is spread over 1,500 tests: the box decides. Not under 60 s in the last five runs |
 
 Not measured yet: Chat search, a remote agy key and message, `clanker open` and `new`, timers and
 cron jobs, sysmon, event loop stalls, one hour of page memory.

@@ -87,11 +87,29 @@ fi
 # ~/projects/.clanker.yaml. Registered non-research repos AND unregistered dirs
 # (the lookup prints nothing) exit 0 here. Unregistered dirs used to fall
 # through to per-repo legacy heuristics.
-arch=$(python3 - "$(pwd)" <<'PY' 2>&1
-import os, re, subprocess, sys
+# (-S and the shorter path: `python3 -` looks for each import in the current folder first, and
+# listing /tmp with its 73,000 entries took most of the time. Site packages are for PyYAML only.)
+arch=$(python3 -S - "$(pwd)" <<'PY' 2>&1
+import sys
+sys.path[:] = [p for p in sys.path if p]
+import json, os, re, subprocess
+def cached(path):
+    """The registry as the clanker CLI keeps it parsed (lib/registry.py load: the same file, unchanged), or None."""
+    try:
+        st = os.stat(path)
+        with open(os.path.join(os.environ.get("CLANKER_DATA", "/data/clanker"), "cache", "registry.json")) as f:
+            d = json.load(f)
+        if d["key"] == [1, os.path.abspath(path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] and isinstance(d["data"], dict):
+            return d["data"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
 def read(text):
     """The registry; without PyYAML (an agy host) the block style that clanker writes there."""
     try:
+        import site
+        site.main()
         import yaml
         return yaml.safe_load(text) or {}
     except ImportError:
@@ -108,7 +126,7 @@ try:
     reg_path = os.environ.get("CLANKER_REGISTRY") or os.path.expanduser("~/projects/.clanker.yaml")
     if not os.path.exists(reg_path):
         sys.exit(0)                     # no registry: no research repos, not an error
-    reg = read(open(reg_path).read())
+    reg = cached(reg_path) or read(open(reg_path).read())
     for name, v in (reg.get("projects") or {}).items():
         if not isinstance(v, dict):
             continue

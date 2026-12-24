@@ -68,36 +68,63 @@ if [ -f "$HF" ]; then
 fi
 
 # ── stdin, and the fast path (2026-12-24) ──────────────────────────────────────
-# Most commands concern no gate. For them this file ends here, without a fork: `read -N` takes
-# stdin (a socket under Claude Code, so not </dev/stdin), and nothing_to_do proves two things:
-#   1. The payload is JSON that the jq call below accepts, so that a malformed one still gets
-#      its exit 2 there. Proved for the form that Claude Code sends: one line, objects two deep,
-#      no \u escape. An escape becomes the marker S, so that one outside a string does not vanish.
-#   2. No word that a gate's prefilter needs is anywhere in the payload.
-# Everything else, valid or not, takes the full path below, as before.
-# LC_ALL=C: bytes, not characters (in UTF-8, 16 KB with one accent took more than a second). The time
+# Most commands concern no gate. For them this file ends here, without a fork:
+#   1. no_gate: nothing in the payload can be what a gate's condition (below) needs in the command.
+#      It looks at the raw JSON, so it may only err towards "a gate may need this".
+#   2. proved: the payload is JSON that jq accepts, so that a malformed one still gets its exit 2.
+#      Proved for the form that Claude Code sends: one line, objects two deep, no \u escape.
+# For a command that a gate may need, `proved` also gives CMD, as jq does. A payload without the
+# proof, valid or not, goes to jq, as before.
+# LC_ALL=C: bytes, not characters (in UTF-8, 14 KB with accents took 277 ms). The time of `proved`
 # grows faster than the size: above 32 KB jq is the shorter way.
-nothing_to_do() {
-    local LC_ALL=C t s n v o
-    [[ ${#INPUT} -lt 32768 && $INPUT == '{'*'"tool_input":{'* && $INPUT != *[$'\001'-$'\037']* && $INPUT != *'\u'* ]] || return 1
-    case "$INPUT" in *python*|*gpu-train*|*commit*|*ssh*|*tmux*) return 1 ;; esac
-    if [[ -n "${GPU_HOST:-}" ]]; then
+no_gate() {
+    local LC_ALL=C re
+    if [[ -n "${GPU_HOST:-}" ]]; then                                                     # gate 2
         [[ $GPU_HOST != *[!A-Za-z0-9._:@-]* && $INPUT != *"$GPU_HOST"* ]] || return 1
     fi
+    case "$INPUT" in
+        *'\u'*|*gpu-train*) return 1 ;;                # \u: a letter of a word may hide in it
+        *python*|*commit*|*ssh*|*tmux*) ;;
+        *) return 0 ;;
+    esac
+    if [[ $INPUT == *python* && $INPUT == *.py* ]]; then                                  # gate 1
+        re='([^A-Za-z0-9_./=-]|\\[bfnrt])python3?[^A-Za-z0-9_./=-]'
+        [[ ! $INPUT =~ $re ]] || return 1
+    fi
+    [[ $INPUT != *git*commit* ]] || return 1                                              # gate 3
+    [[ $INPUT != *ssh* || $INPUT != *-[LD]* ]] || return 1                                # gate 4
+    [[ $INPUT != *tmux* ]] || return 1                                                    # gate 5
+}
+proved() {
+    local LC_ALL=C r t s n v o
+    [[ ${#INPUT} -lt 32768 && $INPUT == '{'*'"tool_input":{'* && $INPUT != *[$'\001'-$'\037']* ]] || return 1
     [[ ${INPUT#*'"tool_input"'} != *'"tool_input"'* ]] || return 1      # jq takes the last of two equal keys
-    t=${INPUT//'\\'/S}; t=${t//\\[\"\/bfnrt]/S}
+    t=${INPUT//'\\'/$'\001'}
+    if [[ ${1:-} == cmd ]]; then t=${t//'\"'/$'\002'}; r=$t; fi
+    t=${t//\\[\"\/bfnrt]/$'\001'}                      # an escape outside a string does not vanish
     s='"[^"\\]*"' n='-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?|true|false|null'
     v="($s|$n)" o="\\{($s:($s|$n)(,$s:($s|$n))*)?\\}"
-    [[ $t =~ ^\{$s:($v|$o)(,$s:($v|$o))*\}$ ]]
+    [[ $t =~ ^\{$s:($v|$o)(,$s:($v|$o))*\}$ ]] || return 1
+    [[ ${1:-} == cmd ]] || return 0
+    r=${r#*'"tool_input":{"command":"'}
+    [[ ${#r} -lt ${#INPUT} && $r != *'"command":'* && $r != *'\/'* ]] || return 1
+    printf -v r %b "${r%%\"*}"
+    r=${r//$'\002'/\"}; CMD=${r//$'\001'/\\}
+    while [[ $CMD == *$'\n' ]]; do CMD=${CMD%$'\n'}; done
 }
 read_input() {
     local LC_ALL=C
-    IFS= read -r -N 1000000000 INPUT 2>/dev/null
+    IFS= read -r -N 1000000000 INPUT 2>/dev/null       # stdin is a socket under Claude Code: </dev/stdin cannot open it
     while [[ $INPUT == *$'\n' ]]; do INPUT=${INPUT%$'\n'}; done      # as $(cat) does
 }
+CMD="" PROVED=""
 if (( BASH_VERSINFO[0] >= 5 )); then
     read_input
-    (( HF_RC == 0 )) && nothing_to_do && exit 0
+    if no_gate; then
+        (( HF_RC == 0 )) && proved && exit 0
+    else
+        proved cmd && PROVED=1
+    fi
 else
     INPUT=$(cat 2>/dev/null || true)
 fi
@@ -147,14 +174,11 @@ hook_err() {
 HOOK_ERR_IN="$INPUT"
 
 # ── stdin parse (fail-closed on malformed payload) ─────────────────────────────
-if ! CMD=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null); then
+if [[ -z "$PROVED" ]] && ! CMD=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null); then
     echo "pretooluse-bash-dispatch: malformed hook stdin, failing closed (pwb H-3 convention)" >&2
     exit 2
 fi
 [[ -z "$CMD" ]] && exit 0
-
-ERRF=$(mktemp "${TMPDIR:-/tmp}/ptbd-err.XXXXXX") || { hook_err $? "mktemp (gate stderr is lost)"; ERRF=/dev/null; }
-trap '[ "$ERRF" = /dev/null ] || rm -f "$ERRF" 2>/dev/null' EXIT
 
 declare -a CTX=()
 declare -a SYS=()
@@ -206,13 +230,22 @@ classify_and_route() {
 }
 
 # ── run one gate with its old per-hook timeout budget ───────────────────────────
+split_answer() {      # sets rc, out and err of run_gate from its `all`
+    local LC_ALL=C n
+    n=${all##*$'\n'}; rc=${n% *} n=${n#* }
+    [[ $rc =~ ^[0-9]+$ && $n =~ ^[0-9]+$ && $all == *$'\n'* ]] || return 1
+    all=${all%$'\n'*}
+    (( n <= ${#all} )) || return 1
+    err=${all:0:${#all}-n} out=${all:${#all}-n}
+    while [[ $err == *$'\n' ]]; do err=${err%$'\n'}; done
+}
 run_gate() {
     local label="$1" budget="$2"; shift 2
-    local out rc err=""
+    local out rc err="" all
     [ -n "${CLANKER_HOOKS_DIR:-}" ] && [ ! -f "${!#}" ] && return 0
-    out=$(printf '%s' "$INPUT" | timeout "$budget" "$@" 2>"$ERRF"); rc=$?
-    [[ -s "$ERRF" ]] && err=$(<"$ERRF")
-    : > "$ERRF" 2>/dev/null || true
+    # One answer without a temporary file: the gate's stderr, its stdout, then "<rc> <bytes of stdout>".
+    all=$({ out=$(printf '%s' "$INPUT" | timeout "$budget" "$@"); rc=$?; LC_ALL=C; printf '%s\n%s %s' "$out" "$rc" "${#out}"; } 2>&1)
+    split_answer || { hook_err 1 "gate $label: no answer (it could not start)" "$all"; return 0; }
     if (( rc == 2 )); then
         # Blocking gate: its stderr verbatim on our stderr; first blocker wins.
         if [[ -n "$err" ]]; then printf '%s\n' "$err" >&2
@@ -246,9 +279,11 @@ GPU_HOST="${GPU_HOST:-}"
 # ── gates, in their original relative order ─────────────────────────────────────
 # Prefilter comments state the gate's own internal trigger the prefilter supersets.
 
-# 1. check-compute (advisory) — gate needs `(^|\s)python3?\s`.
+# (no_gate above knows these conditions too: change them in both places.)
+
+# 1. check-compute (advisory) — gate needs `(^|\s)python3?\s` and a script, `\S+\.py`.
 re_python='(^|[[:space:]])python3?[[:space:]]'
-if [[ "$CMD" =~ $re_python ]]; then
+if [[ "$CMD" == *.py* && "$CMD" =~ $re_python ]]; then
     run_gate check-compute 5 bash "$H/check-compute.sh"
 fi
 
@@ -258,8 +293,10 @@ if [[ "$CMD" == *gpu-train* || ( -n "$GPU_HOST" && "$CMD" == *"$GPU_HOST"* ) ]];
     run_gate gpu-vm-guard 15 python3 -S "$H/gpu-vm-guard.py"
 fi
 
-# 3. pre-commit-verification (advisory) — re-detects commit precisely; superset: git…commit.
-if [[ "$CMD" == *git*commit* ]]; then
+# 3. pre-commit-verification (advisory) — the gate's own pattern, which it uses line by line.
+re_commit='(^|[^a-zA-Z0-9])(git-commit|git[[:space:]]+(-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?[[:space:]]+)*commit)([[:space:]]|$|;|&|\||\))'
+commits() { [[ "$CMD" =~ $re_commit ]] && return; local LC_ALL=C; [[ "$CMD" =~ $re_commit ]]; }
+if [[ "$CMD" == *git*commit* ]] && commits; then
     run_gate pre-commit-verification 5 bash "$H/pre-commit-verification.sh"
 fi
 

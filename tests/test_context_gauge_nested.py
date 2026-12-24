@@ -78,3 +78,22 @@ def test_selftest_branch_clears_the_nested_env(gauge):
                        capture_output=True, timeout=30,
                        env=_env(tmp_path, CLAUDE_CODE_ENTRYPOINT="sdk-cli", CLANKER_INJECT_NESTED="1"))
     assert r.returncode == 0 and r.stdout == "entry=unset inject=unset\n", r.stdout + r.stderr
+
+
+def test_a_subagents_own_transcript_is_found_without_a_search(gauge):
+    d, payload, _, tmp_path = gauge
+    p = json.loads(payload)
+    agent = "a" + p["session_id"]
+    own = tmp_path / p["session_id"] / "subagents" / f"agent-{agent}.jsonl"
+    own.parent.mkdir(parents=True)
+    own.write_text((tmp_path / (p["session_id"] + ".jsonl")).read_text().replace("199900", "499900"))
+    (d / "glob.py").write_text("raise ImportError('a search')\n")        # the first glob that python finds
+    try:
+        r = subprocess.run(["bash", str(d / "context-gauge.sh")], input=json.dumps(dict(p, agent_id=agent), separators=(",", ":")),
+                           text=True, capture_output=True, timeout=30, env=_env(tmp_path))
+        assert "~50% free" in r.stdout and r.returncode == 0, r.stdout + r.stderr
+        assert open(f"/tmp/cc-ctxgauge-fast-ag-{agent}").read().splitlines()[1] == str(own)
+    finally:
+        for m in ("fast-ag", "grounded-ag", "tp", "sub"):
+            if os.path.exists(f"/tmp/cc-ctxgauge-{m}-{agent}"):
+                os.remove(f"/tmp/cc-ctxgauge-{m}-{agent}")

@@ -12,15 +12,33 @@ OK = json.dumps({"session_id": "s", "tool_name": "Bash", "tool_input": {"command
                 ensure_ascii=False, separators=(",", ":"))
 
 
-def run(payload, tmp_path):
-    """(exit code, was jq started): a jq in front of the real one leaves a mark."""
-    fake = tmp_path / "bin"
+GATES = ("check-compute.sh", "gpu-vm-guard.py", "pre-commit-verification.sh", "ssh-tunnel-port-guard.py", "tmux-server-guard.py")
+
+
+def call(payload, tmp_path, answer="exit 0", **more):
+    """The hook with stand-in gates; each writes its name and its stdin to a file, then does `answer` (sh)."""
+    fake, hooks = tmp_path / "bin", tmp_path / "hooks"
     fake.mkdir(exist_ok=True)
+    hooks.mkdir(exist_ok=True)
     (fake / "jq").write_text(f'#!/bin/bash\n: > "{tmp_path}/jq-ran"\nPATH="${{PATH#*:}}" exec jq "$@"\n')
     (fake / "jq").chmod(0o755)
-    env = dict(os.environ, PATH=f"{fake}:{os.environ['PATH']}", CLANKER_HARNESS_ENV="/dev/null", CLANKER_HOOKS_DIR=str(tmp_path))
-    r = subprocess.run(["bash", HOOK], input=payload.encode(), capture_output=True, env=env, timeout=30)
+    (hooks / "answer").write_text(answer)
+    for g in GATES:
+        sh = f'cat > "{tmp_path}/ran-{g}"; . "{hooks}/answer"'
+        (hooks / g).write_text(sh if g.endswith(".sh") else f"import os\nos.execvp('bash', ['bash', '-c', {sh!r}])\n")
+    env = dict(os.environ, PATH=f"{fake}:{os.environ['PATH']}", CLANKER_HARNESS_ENV="/dev/null", CLANKER_HOOKS_DIR=str(hooks),
+               CLANKER_DATA=str(tmp_path / "data"), TMPDIR=str(tmp_path), **more)
+    return subprocess.run(["bash", HOOK], input=payload.encode(), capture_output=True, env=env, timeout=60)
+
+
+def run(payload, tmp_path):
+    """(exit code, was jq started): a jq in front of the real one leaves a mark."""
+    r = call(payload, tmp_path)
     return r.returncode, (tmp_path / "jq-ran").exists()
+
+
+def bash(command):
+    return json.dumps({"session_id": "s", "tool_name": "Bash", "tool_input": {"command": command}}, ensure_ascii=False, separators=(",", ":"))
 
 
 def test_a_plain_command_ends_without_jq(tmp_path):
@@ -34,9 +52,44 @@ def test_a_payload_that_jq_refuses_is_blocked(payload, tmp_path):
     assert run(payload, tmp_path) == (2, True)
 
 
-@pytest.mark.parametrize("command", ["tmux ls", "ssh host", "python3 x.py", "git commit", "gpu-train x", "\x01"])
-def test_a_word_of_a_gate_takes_the_full_path(command, tmp_path):
-    assert run(json.dumps({"tool_input": {"command": command}}, separators=(",", ":")), tmp_path) == (0, True)
+@pytest.mark.parametrize("command, gates", [
+    ("python3 x.py", "check"), ("a\npython\tx.py", "check"), ("cd /x && python3 -u 'y z.py'", "check"), ("python3 -c 'print(1)'", ""),
+    ("ls /usr/lib/python3/x.py", ""), ("python3.13 x.py", ""), ("x=python3 x.py", ""),
+    ("git commit -m x", "pre"), ("git -C /x -c a=b commit;", "pre"), ("a\ngit commit\nb", "pre"), ("(git-commit)", "pre"), ("git é commit", ""),
+    ("git log -1 | grep commitment", ""), ("git push; echo commit", ""),
+    ("ssh -N -L 1:a:2 h", "ssh"), ("ssh -D9 h", "ssh"), ("ssh h", ""), ("ssh h -L", ""), ("tmux ls", "tmux"), ('echo "tmux" \\ é', "tmux"),
+    ("gpu-train python x.py; tmux ls", "check gpu tmux")])
+def test_the_gates_that_a_command_needs_run_with_its_payload(command, gates, tmp_path):
+    p = bash(command)
+    r = call(p, tmp_path)
+    assert (r.returncode, r.stdout, r.stderr) == (0, b"", b"")
+    ran = [g for g in GATES if (tmp_path / f"ran-{g}").exists()]
+    assert [g.split("-")[0] for g in ran] == gates.split()
+    assert all((tmp_path / f"ran-{g}").read_text() == p for g in ran)
+    assert not (tmp_path / "jq-ran").exists()
+
+
+@pytest.mark.parametrize("payload", [
+    json.dumps({"tool_input": {"command": "tmux ls"}}), bash("tmux ls").replace("tmux", "tm\\u0075x"), bash("tmux ls").replace("{\"command", '{"command":"ls","command'),
+    bash("tmux ls \x01")])
+def test_a_payload_in_another_form_asks_jq_and_reaches_the_gate(payload, tmp_path):
+    assert run(payload, tmp_path) == (0, True)
+    assert (tmp_path / "ran-tmux-server-guard.py").exists()
+
+
+@pytest.mark.parametrize("answer, code, out, err", [
+    ("echo no >&2; echo x; exit 2", 2, "", "no\n"),
+    ("exit 2", 2, "", "tmux-server-guard: blocked (exit 2, no message)\n"),
+    ("printf 'a\\n2 0\\n\\n' >&2; printf '0 0'; exit 2", 2, "", "a\n2 0\n"),
+    ("printf 'half \\303' >&2; printf '%s\\n\\n' '" + '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"é"}}' + "'", 0, '"deny"', "half "),
+    ("echo broken >&2; exit 1", 0, "", "broken\n"), ("echo note >&2", 0, "", "note\n")])
+def test_what_a_gate_answers_arrives(answer, code, out, err, tmp_path):
+    r = call(bash("tmux ls"), tmp_path, answer)
+    assert r.returncode == code
+    assert out in r.stdout.decode() and bool(out) == bool(r.stdout)
+    assert r.stderr.decode(errors="ignore").rstrip("\n") == err.rstrip("\n")
+    assert ("rc\":1" in "".join(f.read_text() for f in tmp_path.glob("data/raw/health/*"))) == ("exit 1" in answer)
+    assert not list(tmp_path.glob("ptbd*"))                    # no temporary file
 
 
 def test_a_long_command_with_an_accent_in_it_costs_no_more(tmp_path):

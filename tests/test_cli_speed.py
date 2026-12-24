@@ -259,3 +259,30 @@ def test_registry_list_asks_git_once_for_a_project_and_says_the_same(tmp_path, c
     lines = capsys.readouterr().out.splitlines()[2:]
     assert lines == [f"{n:<20} {'tool':<12} {b:<10} {c}" for n, (b, c) in sorted(rows.items())]
     assert sum("normal" in a[2] for a in asked) == 1
+
+
+def test_the_commit_gate_takes_the_registry_that_the_cli_keeps_parsed(tmp_path, monkeypatch):
+    """hooks/harness/pre-commit-verification.sh reads registry.load's file: the form and the key must stay the same."""
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    (data / "cache").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    reg = tmp_path / "reg.yaml"
+    reg.write_text(f"projects:\n  r:\n    archetype: tool\n    path: {repo}\n")
+    os.utime(reg, (time.time() - 60,) * 2)
+    time.sleep(registry.SETTLED_S)
+    monkeypatch.setenv("CLANKER_DATA", str(data))
+    registry.load(str(reg))
+    cache = data / "cache" / "registry.json"
+    kept = json.loads(cache.read_text())
+    env = dict(os.environ, CLANKER_REGISTRY=str(reg))
+    call = json.dumps({"tool_input": {"command": 'git commit -m "backtest of the experiment"'}, "cwd": str(repo)})
+    gate = lambda: subprocess.run(["bash", os.path.join(REPO, "hooks", "harness", "pre-commit-verification.sh")], input=call, text=True,
+                                  capture_output=True, env=env, cwd=repo).stdout
+    assert gate() == ""                                        # a tool repository
+    kept["data"]["projects"]["r"]["archetype"] = "research"      # a mark that only the cache has
+    cache.write_text(json.dumps(kept))
+    assert "RESEARCH COMMIT" in gate()
+    kept["key"][3] += 1                                        # of another file: the YAML counts
+    cache.write_text(json.dumps(kept))
+    assert gate() == ""

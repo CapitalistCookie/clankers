@@ -92,17 +92,31 @@ def test_a_failed_push_is_told_and_the_next_publish_repeats_it(monkeypatch, tmp_
     git("remote", "add", "origin", origin)
     git("push", "-q", "-u", "origin", "main")
     monkeypatch.setenv("CLANKER_PUBLIC_REPO", pub)
+    (tmp_path / "bin").mkdir()                                  # the real gitleaks (5 s of CPU) runs in the test above
+    (tmp_path / "bin" / "gitleaks").write_text("#!/bin/sh\nexit 0\n")
+    (tmp_path / "bin" / "gitleaks").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     os.makedirs(os.path.join(str(tmp_path), "hooks"))
     hook = os.path.join(str(tmp_path), "hooks", "pre-push")
     with open(hook, "w") as f:
         f.write("#!/bin/sh\nexec sleep 30\n")
     os.chmod(hook, 0o755)
+    said, post = tmp_path / "said", os.path.join(str(tmp_path), "hooks", "post-commit")
+    with open(post, "w") as f:
+        f.write(f"#!/bin/sh\necho \"SKIP_CI=$SKIP_CI\" >> {said}\n")
+    os.chmod(post, 0o755)
     git("config", "core.hooksPath", os.path.dirname(hook))
     monkeypatch.setattr(publishcmd, "PUSH_TIMEOUT", 1)          # the mirror's gate takes too long
     assert publishcmd.publish(push=True) == 1
     assert "PUSH FAILED: no result in 1 s" in capsys.readouterr().err
+    assert said.read_text() == "SKIP_CI=1\n"                    # the suite runs once: for the push
     assert git("rev-parse", "main", repo=origin) != git("rev-parse", "HEAD")
     monkeypatch.setattr(publishcmd, "PUSH_TIMEOUT", 60)
+    with open(hook, "w") as f:                                  # the gate is red: the log names the test
+        f.write("#!/bin/sh\necho 'FAILED tests/test_x.py::test_y - AssertionError'\nseq 400\necho blocked >&2\nexit 1\n")
+    assert publishcmd.publish(push=True) == 1
+    err = capsys.readouterr().err
+    assert "blocked" in err and "FAILED tests/test_x.py::test_y" in err
     with open(hook, "w") as f:
         f.write("#!/bin/sh\nexit 0\n")
     assert publishcmd.publish(push=True) == 0                   # nothing new to copy, and still pushed

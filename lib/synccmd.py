@@ -294,6 +294,9 @@ def apply(repo_root=None, claude=None, force=False):
         shutil.copy2(src, dst)
         os.chmod(dst, 0o755)
         new_state[key] = _sha(dst)
+    # The selftests come after the last copy: a hook may start one that is later in the list (on an
+    # empty home iron-law-check.sh was tested before its helpers were there).
+    for label, src, dst, key, kind in todo:
         st = _selftest(dst)
         forced = "  (--force: overwrote a copy changed outside sync)" if kind not in ("new", "update") else ""
         if st is False:

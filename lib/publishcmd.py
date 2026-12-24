@@ -48,9 +48,9 @@ def _public_repo():
     return p
 
 
-def _git(repo, *args, check=True, capture=True):
+def _git(repo, *args, check=True, capture=True, env=None):
     r = subprocess.run(["git", "-C", repo, *args],
-                       capture_output=capture, text=True, timeout=120)
+                       capture_output=capture, text=True, timeout=120, env=env)
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed in {repo}: {r.stderr.strip()[:300]}")
     return r.stdout if capture else ""
@@ -74,7 +74,9 @@ def _push(public):
         print(f"publish: PUSH FAILED: no result in {PUSH_TIMEOUT} s", file=sys.stderr)
         return 1
     if r.returncode != 0:
-        print(f"publish: PUSH FAILED: {(r.stderr.strip() or r.stdout.strip())[-600:]}", file=sys.stderr)
+        # the push runs the mirror's own tests: say which one failed, not only that one did
+        failed = [ln[:300] for ln in (r.stdout + r.stderr).splitlines() if ln.startswith(("FAILED ", "ERROR "))][:20]
+        print("\n".join([f"publish: PUSH FAILED: {(r.stderr.strip() or r.stdout.strip())[-600:]}", *failed]), file=sys.stderr)
         return 1
     print("publish: pushed to origin")
     return 0
@@ -245,10 +247,13 @@ def publish(check_only=False, push=False):
     if not staged:
         print("publish: nothing to publish — public already in sync")
         return _push(public) if push and _unpushed(public) else 0
+    # The push below runs the suite on this very commit. The commit hook's own run at the same moment
+    # made both slow, and tests failed on their time limits (2026-12-24: two publishes were lost).
     _git(public, "commit", "-q", "-m",
          f"publish: sync from clanker@{head}\n\n"
          f"{len(staged)} file(s) staged; {len(deletions)} stale removed. "
-         f"Gates: publint clean" + (", gitleaks clean" if shutil.which("gitleaks") else "") + ".")
+         f"Gates: publint clean" + (", gitleaks clean" if shutil.which("gitleaks") else "") + ".",
+         env=dict(os.environ, SKIP_CI="1") if push else None)
     print(f"publish: committed {len(staged)} file(s) "
           f"({len(deletions)} stale removed) in {public} [source clanker@{head}]")
     return _push(public) if push else 0

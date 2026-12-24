@@ -261,6 +261,11 @@ def main() -> None:
                 cands = [cached]
         except Exception:
             pass
+        if not cands and isinstance(tp, str):
+            # The layout of today, without a search: tasks/<agent_id>.output is a link to this same file.
+            # (Listing all of /tmp for the glob below cost 128 ms of CPU with 73,000 entries in it.)
+            own = os.path.join(tp.removesuffix(".jsonl"), "subagents", f"agent-{agent_key}.jsonl")
+            cands = [own] if os.path.exists(own) else []
         if not cands:
             import glob
             cands = [c for c in glob.glob(f"/tmp/claude-*/**/tasks/{agent_id}.output", recursive=True)

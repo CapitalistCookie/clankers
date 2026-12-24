@@ -10,6 +10,7 @@ of the program and all it starts) and wall. The floors are programs that do noth
 import json
 import os
 import resource
+import shutil
 import statistics
 import subprocess
 import sys
@@ -63,7 +64,12 @@ def hooks(trees):
                 "usage": {"input_tokens": 5, "cache_read_input_tokens": 20000, "cache_creation_input_tokens": 100,
                           "output_tokens": 50}}}) + "\n")
     base = {"session_id": "0a1b2c3d-0000-4000-8000-000000000000", "transcript_path": tr, "cwd": tmp}
-    pay = lambda **k: json.dumps({**base, **k}).encode()
+    # the form that Claude Code sends (recorded 2026-12-24): one line, no space after , and :
+    pay = lambda **k: json.dumps({**base, **k}, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+    side = os.path.join(tmp, "t", "subagents")               # a subagent has its own transcript there
+    os.makedirs(side)
+    agent = "perf" + os.path.basename(tmp)[-8:]
+    shutil.copy(tr, os.path.join(side, f"agent-{agent}.jsonl"))
     bash = lambda c, **k: pay(tool_name="Bash", tool_input={"command": c, "description": "x"}, **k)
     say = "git status --short && ls -la lib | head -20"
     out = {"tool_response": {"stdout": "line of output\n" * 200, "stderr": "", "interrupted": False}}
@@ -74,7 +80,7 @@ def hooks(trees):
         "Pre  Bash: names tmux": (["bash", H + "pretooluse-bash-dispatch.sh"], bash("tmux list-panes -a", hook_event_name="PreToolUse")),
         "Pre  Bash: git commit": (["bash", H + "pretooluse-bash-dispatch.sh"], bash("git commit -m 'x y'", hook_event_name="PreToolUse")),
         "Post any: context gauge": (["bash", H + "context-gauge.sh"], bash(say, hook_event_name="PostToolUse", **out)),
-        "Post any: gauge, in a subagent": (["bash", H + "context-gauge.sh"], bash(say, hook_event_name="PostToolUse", agent_id="a1b2c3", **out)),
+        "Post any: gauge, in a subagent": (["bash", H + "context-gauge.sh"], bash(say, hook_event_name="PostToolUse", agent_id=agent, **out)),
         "Post git: review reminder": (["bash", H + "post-build-review-reminder.sh"], bash(say, hook_event_name="PostToolUse", **out)),
         "Post Edit: governance gates": (["bash", H + "governance-gates-autorun.sh"], pay(tool_name="Edit", hook_event_name="PostToolUse", tool_input={"file_path": tmp + "/a.py"}, tool_response={"filePath": tmp + "/a.py"})),
         "Pre  Agent: tier gate": (["python3", "hooks/subagent-tier-gate.py"], pay(tool_name="Agent", hook_event_name="PreToolUse", tool_input={"model": "opus", "prompt": "x"})),
@@ -109,7 +115,7 @@ def cli(trees):
     cases["floor: python3 -I + argparse + json"] = {"-": (["python3", "-I", "-c", "import argparse,json"], b"")}
     cases["floor: tmux list-panes -a"] = {"-": (["tmux", "list-panes", "-a"], b"")}
     for name, args in rows.items():
-        cases[name] = {os.path.basename(t): (["python3", os.path.join(t, "bin", "clanker"), *args], b"") for t in trees}
+        cases[name] = {os.path.basename(t): ([os.path.join(t, "bin", "clanker"), *args], b"") for t in trees}
     table(cases, env, os.path.expanduser("~"))
 
 

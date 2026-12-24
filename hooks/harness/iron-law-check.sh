@@ -132,7 +132,7 @@ transcript=$(printf '%s' "$input" | jq -r '.transcript_path // empty' 2>/dev/nul
 # extraction remains as fallback for older payloads and the selftest fixtures.
 msg=$(printf '%s' "$input" | jq -r '.last_assistant_message // empty' 2>/dev/null || true)
 if [ -z "$msg" ] && [ -n "$transcript" ] && [ -f "$transcript" ]; then
-  msg=$(python3 "$HOOKS_DIR/last-assistant-msg.py" "$transcript" 2>&1) \
+  msg=$(python3 -S "$HOOKS_DIR/last-assistant-msg.py" "$transcript" 2>&1) \
     || { hook_err $? "last-assistant-msg.py" "$msg"; msg=""; }
 fi
 
@@ -218,7 +218,7 @@ fi
 
 # --- Pattern 5: a gain on one axis and silence on the others (global rule 35) ---
 # The same claim is named once, and at most 3 claims in a session.
-pareto=$(printf '%s' "$msg" | python3 "$HOOKS_DIR/pareto-gate.py" --claim 2>&1) \
+pareto=$(printf '%s' "$msg" | python3 -S "$HOOKS_DIR/pareto-gate.py" --claim 2>&1) \
   || { hook_err $? "pareto-gate.py" "$pareto"; pareto=""; }
 if [ -n "$pareto" ]; then
   claim_id=$(printf '%s' "$pareto" | cksum | cut -d' ' -f1)

@@ -121,6 +121,20 @@ def test_selftest_failure_fails_apply():
         assert rc == 1
 
 
+def test_the_selftests_run_when_every_file_is_there(capsys):
+    """On an empty home iron-law-check.sh was tested before the files that it starts were copied:
+    a new install said SELFTEST FAILED (2026-12-24)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _mk_repo(tmp)
+        harness = os.path.join(repo, "hooks", "harness")
+        with open(os.path.join(harness, "a-hook.sh"), "w") as f:
+            f.write('#!/bin/bash\n[ "${1:-}" != "--selftest" ] || exec bash "$(dirname "$0")/z-helper.sh"\n')
+        with open(os.path.join(harness, "z-helper.sh"), "w") as f:
+            f.write("#!/bin/bash\nexit 0\n")
+        assert synccmd.apply(repo, os.path.join(tmp, "claude")) == 0
+        assert "a-hook.sh  (selftest PASS)" in capsys.readouterr().out
+
+
 def test_a_document_that_names_the_selftest_flag_is_not_run():
     """The harness README mentions `--selftest` in its text; apply ran
     `python3 README.md --selftest` and failed on it (2026-09-24)."""
