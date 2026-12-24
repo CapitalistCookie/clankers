@@ -249,7 +249,7 @@ def test_timeout_kills_claude_and_exits_124(fake):
     t0 = time.monotonic()
     r = run_cli(["--caller", "t", "--model", "m", "--effort", "low", "--timeout", "1", "--", "-p", "x"], env)
     assert r.returncode == wrap.TIMEOUT_RC, r.stderr
-    assert time.monotonic() - t0 < 15
+    assert time.monotonic() - t0 < 50          # not the fake's own end; 15 s was too short at a load of 126
     assert "timeout" in r.stderr
     pid = json.loads(fake["log"].read_text())["pid"]
     time.sleep(0.2)

@@ -1,6 +1,9 @@
 """When a due ping goes out (owner 2026-11-30: "do the pings but make them bullet proof").
 
-The notifier (lib/serve.py monitor_sessions) decides WHEN a session's wait earns a
+For the remote `agy` sessions. The pings of Claude Code sessions do not pass here since
+2026-12-23: their ledger is on disk (lib/pingledger.py, docs/NOTIFY.md).
+
+The notifier (lib/serve.py _monitor_agy_step) decides WHEN a session's wait earns a
 ping: an observed working→waiting edge, a 12 s debounce (none for a dialog, an error
 or a usage limit), once per episode. This
 decides what happens to a ping that is due, so that none is lost and none is noise:
@@ -18,7 +21,7 @@ decides what happens to a ping that is due, so that none is lost and none is noi
 
 Pure and clock-driven (every method takes `now`), so the policy is tested without a
 server, a tmux or a phone. State lives in memory: a dashboard restart seeds every
-waiting session as already pinged (monitor_sessions), so nothing bursts after one.
+waiting session as already pinged (_monitor_agy_step), so nothing bursts after one.
 """
 import os
 import re

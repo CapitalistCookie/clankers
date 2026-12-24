@@ -28,7 +28,6 @@ from serve import (  # noqa: E402
     classify_rest_state,
     classify_working_state,
     handle_healthz,
-    _craft_notification,
     _last_activity_line,
     rest_state,
 )
@@ -148,18 +147,6 @@ def test_last_activity_prefers_action_lines():
     assert _last_activity_line("") == ""
 
 
-def test_craft_priorities_and_titles():
-    t, p, _, _ = _craft_notification("eigenstate", PERMISSION_DIALOG)
-    assert p == "max" and "decision" in t
-    t, p, _, body = _craft_notification("eigenstate", LIMIT_BANNER)
-    assert p == "default" and "limit" in t and "resets" in body.lower()
-    t, p, _, _ = _craft_notification("eigenstate", ERROR_BANNER)
-    assert p == "high" and "erroring" in t
-    t, p, _, body = _craft_notification("eigenstate", PLAIN_PROMPT)
-    assert p == "default" and "your turn" in t
-    assert "Done" in body  # the content line, not a box-drawing row
-
-
 # ── /healthz: the unauthenticated liveness probe ──
 
 def test_healthz_returns_200_with_build_id():
@@ -220,7 +207,6 @@ def test_last_activity_uses_the_2_1_marker_and_skips_statusline_chrome():
     # 2026-09-07 ping body was the "⏵⏵ bypass permissions on …" hint)
     tail = STATUSLINE_TAIL.replace("● done", "the fix is committed")
     assert _last_activity_line(tail) == "the fix is committed"
-    assert _craft_notification("s", tail)[3] == "the fix is committed"
 
 
 def test_last_activity_skips_the_agent_panel_and_clankers_statusline():
@@ -276,44 +262,6 @@ def test_rest_state_trusts_the_registry_about_dialogs_and_reads_the_last_turn(tm
     assert rest_state("Usage limit reached · resets 3pm", gone)[:2] == ("waiting", "limit")
 
 
-def test_ping_uses_the_record_and_transcript(tmp_path):
-    # 2026-11-30 pings: "learnharness: usage limit hit" for a finished report that mentioned limits, and
-    # "decision needed" bodies that were one wrapped screen line ("it again as part of this deploy?")
-    import json
-    sdir = tmp_path / "cfg" / "sessions"
-    sdir.mkdir(parents=True)
-    rec = {"status": "idle", "sessionId": "abc-2", "cwd": "/p/y", "sessions_dir": str(sdir)}
-    tr = tmp_path / "cfg" / "projects" / "-p-y" / "abc-2.jsonl"
-    tr.parent.mkdir(parents=True)
-    n = [0]
-
-    def entry(content, **kw):
-        n[0] += 1
-        tr.write_text(json.dumps({"type": "assistant", "message": {"content": content}, **kw}) + "\n")
-        os.utime(tr, ns=(n[0], n[0]))
-
-    report = "Done.\n- Shared limits: lessons now draw on a1's 5-hour and weekly limits."
-    entry([{"type": "text", "text": report}])
-    t, p, _, body = _craft_notification("learnharness", "● " + report, rec=rec)
-    assert t == "learnharness finished — your turn" and "Shared limits" in body
-    entry([{"type": "text", "text": "Both commits are local.\nShould I pass the items to their sessions?"}])
-    t, p, _, body = _craft_notification("learnharness", "", rec=rec)
-    assert (t, p, body) == ("learnharness: asks you", "high", "Should I pass the items to their sessions?")
-    q = "CT 129 (voice) has been stopped since Nov 17. Should I restart it again as part of this deploy?"
-    entry([{"type": "tool_use", "name": "AskUserQuestion", "input": {"questions": [{"question": q}, {"question": "x?"}]}}])
-    t, p, _, body = _craft_notification("learnharness", "it again as part of this deploy?\n 1. Yes\n 2. No",
-                                        rec=dict(rec, status="waiting", waitingFor="question"))
-    assert (t, p, body) == ("learnharness: decision needed", "max", q + " (+1 more)")
-    entry([{"type": "tool_use", "name": "Bash", "input": {"command": "sudo systemctl restart ntfy",
-                                                          "description": "Restart ntfy"}}])
-    t, _, _, body = _craft_notification("x", PERMISSION_DIALOG, rec=dict(rec, status="waiting", waitingFor="permission"))
-    assert body == "Bash: Restart ntfy"
-    entry([{"type": "text", "text": "You've hit your weekly limit · resets 12am (UTC)"}],
-          isApiErrorMessage=True, error="rate_limit")
-    t, _, _, body = _craft_notification("x", "", rec=rec)
-    assert t == "x: usage limit hit" and "resets 12am" in body
-
-
 def test_gate_send_delivers_retries_and_never_sends_a_muted_ping(monkeypatch):
     # owner 2026-11-30: "do the pings but make them bullet proof"
     import asyncio
@@ -340,43 +288,6 @@ def test_gate_send_delivers_retries_and_never_sends_a_muted_ping(monkeypatch):
     assert posted == ["comms: asks you"] * 2 and last == {"comms": 30}
     run({"comms": ask}, 40)
     assert len(posted) == 2                                      # the same question: once
-
-
-def test_a_finished_cc_turn_is_delivered_when_only_fan_outs_are_muted(monkeypatch):
-    # 2026-12-22: the mute "your turn|fanned out" dropped every finished cc turn, while agy's own mute let them through
-    import asyncio
-    import serve
-    from pings import PingGate
-    monkeypatch.setenv("CLANKER_NTFY_MUTE", "fanned out")
-    monkeypatch.delenv("CLANKER_AGY_NTFY_MUTE", raising=False)
-    posted = []
-
-    async def fake_post(http, title, priority, tags, body, now, muted_until):
-        posted.append((title, priority))
-        return True, muted_until
-
-    monkeypatch.setattr(serve, "_post_ntfy", fake_post)
-    ping = _craft_notification("comms", PLAIN_PROMPT)
-    asyncio.run(serve._gate_send(PingGate(), None, {"comms": ping}, 0, 0.0, {}))
-    assert posted == [("comms finished — your turn", "default")]
-    assert serve._ntfy_muted("comms: 2 agent(s) fanned out") is True
-
-
-def test_cc_and_agy_pings_have_the_same_priority(monkeypatch):
-    import serve
-    import turns
-    for state, detail, text in (("done", "", "All green."), ("waiting", "question", "Ship it?")):
-        monkeypatch.setattr(turns, "claude_rest", lambda rec, s=state, t=text: (s, t))
-        cc = _craft_notification("p", "", rec={"status": "idle"})
-        agy = serve._craft_agy_notification({"name": "p", "state": state, "substate": detail, "detail": text})
-        assert (cc[1], cc[3]) == (agy[1], agy[3])
-
-
-def test_session_ping_falls_back_to_the_screen_when_the_record_breaks(monkeypatch):
-    import serve
-    monkeypatch.setattr(serve, "rest_state", lambda tail, rec: 1 / 0)
-    t, _p, _tags, _body = serve._session_ping("s", PERMISSION_DIALOG, {"status": "idle"})
-    assert t == "s: decision needed"
 
 
 def test_the_gpu_card_has_figures_or_says_why(monkeypatch):

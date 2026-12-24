@@ -15,7 +15,7 @@
 </button>
 
 <!-- Native System Monitor overlay -->
-<div class="sysmon-overlay" id="sysmon-overlay" role="dialog" aria-label="System Monitor">
+<div class="sysmon-overlay" id="sysmon-overlay" role="dialog" aria-modal="true" aria-label="System Monitor">
   <div class="sysmon-header">
     <h3>System Monitor</h3>
     <span class="sm-host" id="sm-host">—</span>
@@ -29,58 +29,65 @@
 
 <div class="terminal-overlay" id="terminal-overlay" role="dialog" aria-label="Session Terminal">
   <div class="terminal-header">
-    <h3 id="terminal-title"></h3>
+    <div class="terminal-name">
+      <h3 id="terminal-title"></h3>
+      <span class="session-state" id="terminal-state"></span>
+    </div>
     <div class="hdr-actions">
       <span class="terminal-account" id="terminal-account" title="account slot of this session"></span>
       <button type="button" class="terminal-hdr-btn" id="terminal-acct-btn" onclick="openAccountSwitch()" title="Move this session to another account" aria-label="Switch account" style="display:none">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 16V4m0 0L3 8m4-4 4 4"/><path d="M17 8v12m0 0 4-4m-4 4-4-4"/></svg>
       </button>
-      <span class="session-state" id="terminal-state"></span>
-      <div class="term-mode-seg" id="terminal-mode-seg" role="group" aria-label="Display mode">
-        <button type="button" class="term-seg-btn" data-term-mode="reader" onclick="setTerminalMode('reader')" title="Reader mode — reflowed markdown transcript">Reader</button>
-        <button type="button" class="term-seg-btn" data-term-mode="view" onclick="setTerminalMode('view')" title="Capture view — read-only wrapped pane">View</button>
-        <button type="button" class="term-seg-btn" data-term-mode="pty" onclick="setTerminalMode('pty')" title="Interactive PTY terminal (xterm.js)">Term</button>
+      <div class="term-mode-seg" id="terminal-mode-seg" role="group" aria-label="Chat or Terminal">
+        <button type="button" class="term-seg-btn" data-term-mode="reader" onclick="setTerminalMode('reader')" title="The conversation: history, search, copy">Chat</button>
+        <button type="button" class="term-seg-btn" data-term-mode="terminal" onclick="setTerminalMode('terminal')" title="The real screen of the session">Terminal</button>
       </div>
-      <button type="button" class="terminal-hdr-btn term-mode-mobile" id="terminal-mode-btn" onclick="toggleMobileMode()" title="Cycle Reader / View / Terminal">Reader</button>
       <button type="button" class="terminal-hdr-btn term-split-btn" id="terminal-split-btn" onclick="toggleSplitView()" title="Toggle desktop split view beside Live Sessions" aria-label="Toggle split view">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1"/><line x1="10" y1="4" x2="10" y2="20"/></svg>
         <span class="split-lbl">Split</span>
       </button>
-      <button type="button" class="terminal-hdr-btn" id="terminal-compose-btn" onclick="toggleComposeMode()" title="Compose bar (native autocorrect/glide typing; Enter sends)" aria-label="Toggle compose bar">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>
-      </button>
       <button type="button" class="terminal-hdr-btn" onclick="openSysmon()" title="System monitor" aria-label="Open System Monitor">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 15v-3"/><path d="M12 15V9"/><path d="M17 15v-5"/></svg>
       </button>
-      <button type="button" class="terminal-close" onclick="closeTerminal()" aria-label="Close terminal">&times;</button>
+      <button type="button" class="terminal-close" onclick="closeTerminal()" aria-label="Close session">&times;</button>
     </div>
   </div>
+  <!-- The session is over or cannot be opened: why, and the one thing to do about it -->
+  <div class="terminal-end" id="terminal-end" role="status">
+    <span id="terminal-end-text"></span>
+    <button type="button" class="terminal-hdr-btn" id="terminal-end-btn">Close</button>
+  </div>
   <div class="terminal-body" id="terminal-body"></div>
+  <!-- The verdict on the last message: it did not reach the session, or nobody knows -->
+  <div class="compose-note" id="compose-note" role="status">
+    <span id="compose-note-text"></span>
+    <button type="button" class="terminal-hdr-btn" id="compose-retry">Retry</button>
+  </div>
   <div class="compose-bar" id="compose-bar">
-    <textarea id="compose-input" rows="1" placeholder="Message — Enter sends" enterkeyhint="send" autocomplete="on" autocapitalize="sentences" spellcheck="true"></textarea>
+    <textarea id="compose-input" rows="1" aria-label="Message" enterkeyhint="enter" autocomplete="on" autocapitalize="sentences" spellcheck="true"></textarea>
+    <button type="button" class="compose-key" id="key-up" title="Up arrow, hold to repeat" aria-label="Up arrow key">&uarr;</button>
+    <button type="button" class="compose-key" id="key-down" title="Down arrow, hold to repeat" aria-label="Down arrow key">&darr;</button>
     <button type="button" class="compose-send" id="compose-send" title="Send" aria-label="Send message">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
     </button>
   </div>
-  <!-- Delivery verdict for the last composed message. A send that did not reach
-       the pane says so here instead of looking exactly like one that did. -->
-  <div class="compose-note" id="compose-note"></div>
-  <div class="mobile-input">
-    <button type="button" class="signal" id="key-esc" title="Escape · hold: hide/show todos">esc</button>
-    <button type="button" class="signal" onclick="sendNamed('Tab')" title="Tab">tab</button>
-    <button type="button" class="signal" onclick="viewScroll('up')" title="Scroll transcript up">PgUp</button>
-    <button type="button" class="signal" onclick="viewScroll('down')" title="Scroll transcript down">PgDn</button>
-    <button type="button" class="signal" onclick="sendNamed('Up')" title="Up">&uarr;</button>
-    <button type="button" class="signal" onclick="sendNamed('Down')" title="Down">&darr;</button>
-    <button type="button" class="signal" onclick="sendNamed('Left')" title="Left">&larr;</button>
-    <button type="button" class="signal" onclick="sendNamed('Right')" title="Right">&rarr;</button>
-    <button type="button" class="signal" onclick="sendNamed('Enter')" title="Enter">&crarr;</button>
-    <button type="button" class="signal" onclick="sendNamed('C-c')" title="Ctrl+C">^C</button>
+  <div class="mobile-input" id="mobile-input">
+    <button type="button" id="key-esc" title="Escape · hold: hide/show todos">esc</button>
+    <button type="button" onclick="sendNamed('C-c')" title="Ctrl+C">^C</button>
+    <button type="button" onclick="sendNamed('Enter')" title="The Enter key of the session">&crarr;</button>
+    <button type="button" onclick="viewScroll('up')" title="Page up">PgUp</button>
+    <button type="button" onclick="viewScroll('down')" title="Page down">PgDn</button>
+    <button type="button" id="key-more" aria-expanded="false" title="More keys">more</button>
+    <div class="key-extra">
+      <button type="button" onclick="sendNamed('Tab')" title="Tab">tab</button>
+      <button type="button" onclick="sendNamed('Left')" title="Left">&larr;</button>
+      <button type="button" onclick="sendNamed('Right')" title="Right">&rarr;</button>
+    </div>
   </div>
 </div>
 
 <!-- New-session modal -->
-<div class="newsess-overlay" id="newsess-overlay" role="dialog" aria-label="New Session">
+<div class="newsess-overlay" id="newsess-overlay" role="dialog" aria-modal="true" aria-label="New Session">
   <div class="newsess-box">
     <h3>New Session</h3>
     <div id="newsess-agent-row">
@@ -108,6 +115,7 @@
       <div class="hint" id="newsess-account-note"></div>
     </div>
     <div class="hint" id="newsess-hint-cc">Launches <code>claude --dangerously-skip-permissions</code> with <code>CLAUDE_CODE_DISABLE_SANDBOX=1</code> on the account you choose, in the project's directory. Kept across reboots until <code>clanker close</code>.</div>
+    <div class="hint" id="newsess-hint-shell" style="display:none">A login shell in your home directory. It has a card in Live Sessions, comes back after a reboot, and ends with End on its card.</div>
     <div class="hint" id="newsess-hint-agy" style="display:none">Launches <code>agy --dangerously-skip-permissions</code> (tool permission and artifact review: always proceed) on the project's host, in its directory there. No account: agy runs on the host's own login. Ends with <code>clanker close</code>.</div>
     <div class="newsess-actions">
       <button type="button" class="cancel" onclick="closeNewSession()">Cancel</button>
@@ -117,7 +125,7 @@
 </div>
 
 <!-- Account switch modal (lib/session_switch.py via /api/session/switch) -->
-<div class="newsess-overlay" id="acct-overlay" role="dialog" aria-label="Switch Account">
+<div class="newsess-overlay" id="acct-overlay" role="dialog" aria-modal="true" aria-label="Switch Account">
   <div class="newsess-box">
     <h3>Switch account</h3>
     <div class="hint" id="acct-current"></div>
@@ -129,38 +137,26 @@
   </div>
 </div>
 
-<!-- Tiled View Overlay -->
-<div class="tile-picker" id="tile-picker" role="dialog" aria-label="Select Tiled Sessions">
-  <div class="picker-panel">
-    <h3>Select Sessions</h3>
-    <div id="picker-list"></div>
-    <div class="picker-actions">
-      <button type="button" class="btn-secondary" onclick="closeTilePicker()">Cancel</button>
-      <button type="button" class="btn-primary" onclick="launchTiledView()">Open</button>
-    </div>
-  </div>
-</div>
-
-<div class="tiled-overlay" id="tiled-overlay" role="dialog" aria-label="Tiled View">
+<!-- Tiled View (tiled.js) -->
+<div class="tiled-overlay" id="tiled-overlay" role="dialog" aria-modal="true" aria-label="Tiled View">
   <div class="tiled-bar">
-    <h3>Tiled</h3>
-    <div class="layout-group">
-      <button type="button" class="layout-btn" data-layout="grid" onclick="setLayout('grid')">Grid</button>
-      <button type="button" class="layout-btn" data-layout="master" onclick="setLayout('master')">Master</button>
-      <button type="button" class="layout-btn" data-layout="columns" onclick="setLayout('columns')">Cols</button>
-      <button type="button" class="layout-btn" data-layout="rows" onclick="setLayout('rows')">Rows</button>
-      <button type="button" class="layout-btn" data-layout="focus" onclick="setLayout('focus')">Focus</button>
+    <button type="button" class="tiled-btn" id="tiled-back">&lsaquo; All tiles</button>
+    <h3>Tiles</h3>
+    <button type="button" class="tiled-btn" id="tiled-needs" title="Go to the next session that needs you"></button>
+    <div class="tiled-rest" id="tiled-rest" role="group" aria-label="Sessions without a tile"></div>
+    <div class="tiled-size" role="group" aria-label="Number of tiles">
+      <button type="button" class="tiled-btn" id="tiled-fewer" title="Fewer, larger tiles" aria-label="Fewer tiles">&minus;</button>
+      <span id="tiled-count"></span>
+      <button type="button" class="tiled-btn" id="tiled-more" title="More, smaller tiles" aria-label="More tiles">+</button>
     </div>
-    <div class="tiled-bar-actions">
-      <button type="button" onclick="connectAllTiles()">Connect All</button>
-      <button type="button" onclick="disconnectAllTiles()">Disconnect All</button>
-      <button type="button" class="close-btn" onclick="closeTiledView()" aria-label="Close Tiled View">&times;</button>
-    </div>
+    <button type="button" class="tiled-btn" id="tiled-follow" title="A session that starts to need you takes the place of the least important tile. Pinned tiles stay">Follow</button>
+    <button type="button" class="tiled-close" onclick="closeTiledView()" aria-label="Close Tiled View">&times;</button>
   </div>
   <div class="tiled-grid" id="tiled-grid"></div>
+  <div class="tiled-empty no-data" id="tiled-empty">No sessions to show</div>
 </div>
 
-<div class="orch-overlay" id="orch-overlay" role="dialog" aria-label="Orchestration">
+<div class="orch-overlay" id="orch-overlay" role="dialog" aria-modal="true" aria-label="Orchestration">
   <div class="orch-dialog">
     <div class="orch-bar">
       <h3>Orchestration</h3>

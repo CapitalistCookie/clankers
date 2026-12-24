@@ -116,8 +116,6 @@ def test_css_regressions():
     with open(os.path.join(_WEB, "app.css"), encoding="utf-8") as f:
         css = f.read()
 
-    # Only ONE .terminal-input-capture rule (no duplicate left: -9999px override)
-    assert len(re.findall(r"\.terminal-input-capture\s*\{", css)) == 1
     assert "left: -9999px" not in css
 
     # No global table min-width blowout — scoped to .table-wrap table

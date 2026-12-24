@@ -1,129 +1,170 @@
-"""Reader mode data source — parse a session transcript's tail into message units.
+"""Chat's data source: a session's transcript file as message units.
 
-The mobile flagship (2026-07-19): reading a Claude session on a phone via
-terminal frames is physics-limited (an app lays out its own UI at the width it
-was told; a 107-col table cannot reflow to 45 cols). The transcript JSONL is
-the ground truth, so the reader renders THAT as real HTML. This module is the
-server side: tmux session -> transcript path -> incremental tail parse.
+The transcript is the ground truth of a conversation, so the web terminal's Chat draws
+THAT as HTML (docs/MOBILE-READER.md). This module reads one file, on this machine or on an
+agy host over ssh, and turns its lines into units. Which file belongs to a session is not
+decided here: lib/serve.py asks Claude's own registry record (lib/turns.transcript_path)
+or the agy host. There is no guess: a wrong conversation is worse than none.
 
-Design constraints (bulletproof/future-proof):
-- No wyc dependency: resolution walks tmux pane cwd -> Claude Code's namespace
-  slug dir -> newest *.jsonl. watchyourclankers enriches, never gates.
-- Incremental: callers pass (path, offset); we read only appended bytes.
-  Rotation/rewrite safety: if the file shrank or changed identity, restart
-  from the tail window.
-- Fail-open parsing: unknown/malformed lines are skipped, never fatal.
-- Bounded: at most TAIL_BYTES are ever read in one call.
+- Every unit has `at`, the byte offset of its line. A page of units ends where the next
+  one starts, so paging back leaves no hole.
+- A line of any length is read to its end. One over LINE_MAX is skipped, with a unit that
+  says so; it never stops the reading.
+- An unknown or malformed line is skipped, never fatal.
+- Text that a program put into the conversation (a task notification, a compaction summary,
+  another agent's message) is a `note`, not something the person wrote.
 """
 
-import base64
+import inspect
 import json
 import os
 import re
-import shutil
-import subprocess
 
-TAIL_BYTES = 512 * 1024
-MAX_UNITS = 60
+TAIL_BYTES = 512 * 1024          # one read
+READ_BUDGET = 4 * 1024 * 1024    # one page reads at most this much, or on until it has a record
+LINE_MAX = 8 * 1024 * 1024       # a longer line is skipped, and said so
+MAX_UNITS = 100                  # records in one page
+FIND_MAX = 200                   # records one search returns
 
-# Resolve git once at import so each subprocess call skips a PATH lookup (S8).
-GIT = shutil.which("git") or "/usr/bin/git"
-
-
-def _slug(path):
-    return re.sub(r"[/.]", "-", path)
-
-
-def pane_cwd(tmux_session):
-    try:
-        out = subprocess.check_output(
-            ["tmux", "display-message", "-p", "-t", tmux_session,
-             "#{pane_current_path}"],
-            stderr=subprocess.DEVNULL, text=True, timeout=3).strip()
-        return out or None
-    except Exception:
-        return None
+# The lines that can become a unit. Most of a real transcript is other records, and some of
+# those are large: they are dropped before the JSON parser sees them.
+_SHOWN = r'"type":\s*"(?:user|assistant)"|"queued_command"|"source"\s*:'
+_NEWS = _SHOWN + r'|"operation":\s*"enqueue"'
 
 
-WYC_SNAPSHOT = "/data/clanker/watchyourclankers/last_snapshot.json"
+# ─── Reading lines (these also run on an agy host: see _remote_cmd) ───
 
-
-def _wyc_transcript(tmux_session):
-    """Exact mapping via the wyc watcher snapshot (tmux_session -> session id).
-
-    Multiple sessions can share one repo namespace, so newest-mtime alone can
-    pick a SIBLING session's transcript — wyc knows precisely which session
-    lives in which tmux session. Enrichment only: any failure returns None."""
-    try:
-        with open(WYC_SNAPSHOT) as f:
-            snap = json.load(f)
-        best = None
-        for s in snap.get("sessions", []):
-            if s.get("tmux_session") != tmux_session:
+def read_back(path, before, want, rx, chunk, budget, line_max, until=0):
+    """The last `want` lines that match `rx` and end at byte `before` (a line start; None:
+    the end of the last complete line). Reads back until it has them, or `budget` bytes, or
+    byte `until`; at least one line when there is one. {size, end, start, rows: [[at, text]]},
+    text None for a line over `line_max`. `start` is where the next older page ends."""
+    import os, re
+    rx = re.compile(rx.encode())
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        end = size if before is None else max(0, min(before, size))
+        while before is None and end > 0:          # leave out a line that is still being written
+            lo = max(0, end - chunk)
+            f.seek(lo)
+            i = f.read(end - lo).rfind(b"\n")
+            end = lo + i + 1
+            if i >= 0:
+                break
+        rows, lo, start, buf, over = [], end, end, b"", False
+        while lo > 0 and len(rows) < want and (start > until if until else (end - lo < budget or not rows)):
+            n = min(chunk, lo)
+            lo -= n
+            f.seek(lo)
+            buf = f.read(n) + buf
+            if over:                                # inside a line that is too long: find its start
+                i = buf.rfind(b"\n") + 1
+                if not i and lo > 0:
+                    buf = b""
+                    continue
+                rows.insert(0, [lo + i, None])
+                start, buf, over = lo + i, buf[:i], False
+            cut = buf.find(b"\n") + 1 if lo > 0 else 0
+            if lo > 0 and cut in (0, len(buf)):     # no line starts in here yet
+                if len(buf) > line_max:
+                    over, buf = True, b""
                 continue
-            if best is None or (s.get("updated_at") or 0) > (best.get("updated_at") or 0):
-                best = s
-        if not best:
-            return None
-        sid, cwd = best.get("id"), best.get("cwd")
-        if not sid or not cwd:
-            return None
-        for pdir in _projects_dirs():
-            p = os.path.join(pdir, _slug(cwd), f"{sid}.jsonl")
-            if os.path.exists(p):
-                return p
-    except Exception:
-        pass
-    return None
+            got, at = [], lo + cut
+            for ln in buf[cut:].split(b"\n")[:-1]:
+                if len(ln) > line_max:
+                    got.append([at, None])
+                elif rx.search(ln):
+                    got.append([at, ln.decode("utf-8", "replace")])
+                at += len(ln) + 1
+            rows[:0] = got
+            start, buf = lo + cut, buf[:cut]
+        if len(rows) > want:
+            rows = rows[-want:]
+            start = rows[0][0]
+    return {"size": size, "end": end, "start": start, "rows": rows}
 
 
-def _projects_dirs():
-    """Every account slot's transcript dir (lib/accounts.py): a session on a
-    slot other than ~/.claude writes its transcript under that slot."""
-    try:
-        import accounts
-        sl, _err = accounts.slots_or_home()
-        return [d for _slot, d in accounts.projects_dirs(sl)]
-    except Exception:
-        return [os.path.expanduser("~/.claude/projects")]
+def read_on(path, offset, rx, chunk, line_max):
+    """The lines from byte `offset` (a line start) on that match `rx`, one chunk at most, or
+    the whole of a longer line: {size, offset, more, rows}. {size, reset: True} when `offset`
+    is not a line start of this file (it was rewritten)."""
+    import os, re
+    rx, size, rows, pos = re.compile(rx.encode()), os.path.getsize(path), [], offset
+    if offset > size:
+        return {"size": size, "reset": True}
+    with open(path, "rb") as f:
+        f.seek(max(0, offset - 1))
+        if offset and f.read(1) != b"\n":
+            return {"size": size, "reset": True}
+        buf = f.read(chunk)
+        cut = buf.rfind(b"\n") + 1
+        while buf and not cut and len(buf) <= line_max:
+            add = f.read(chunk)
+            if not add:
+                break
+            buf += add
+            cut = buf.rfind(b"\n") + 1
+        if not cut and len(buf) > line_max:
+            p, i = offset + len(buf), -1
+            while i < 0:
+                add = f.read(chunk)
+                if not add:
+                    break                           # it is still being written
+                i = add.find(b"\n")
+                p += len(add) if i < 0 else i + 1
+            if i >= 0:
+                rows, pos = [[offset, None]], p
+        for ln in buf[:cut].split(b"\n")[:-1]:
+            if len(ln) > line_max:
+                rows.append([pos, None])
+            elif rx.search(ln):
+                rows.append([pos, ln.decode("utf-8", "replace")])
+            pos += len(ln) + 1
+    return {"size": size, "offset": pos, "more": offset < pos < size, "rows": rows}
 
 
-def resolve_transcript(tmux_session):
-    """tmux session -> transcript jsonl. wyc-exact first, mtime-heuristic fallback."""
-    p = _wyc_transcript(tmux_session)
-    if p:
-        return p
-    cwd = pane_cwd(tmux_session)
-    if not cwd:
-        return None
-    # Sessions launch at the git root (cd-prefix law) but a cd during work
-    # moves pane_current_path — prefer the git root's namespace when inside a repo.
-    try:
-        root = subprocess.check_output(
-            [GIT, "-C", cwd, "rev-parse", "--show-toplevel"],
-            stderr=subprocess.DEVNULL, text=True, timeout=3).strip() or cwd
-    except Exception:
-        root = cwd
-    for base in (root, cwd):
-        best, best_m = None, 0
-        for ns in (os.path.join(pdir, _slug(base)) for pdir in _projects_dirs()):
-            if not os.path.isdir(ns):
-                continue
-            try:
-                for fn in os.listdir(ns):
-                    # agent-*.jsonl are SUBAGENT transcripts — never the session's own
-                    if not fn.endswith(".jsonl") or fn.startswith("agent-"):
-                        continue
-                    p = os.path.join(ns, fn)
-                    m = os.path.getmtime(p)
-                    if m > best_m:
-                        best, best_m = p, m
-            except OSError:
-                continue
-        if best:
-            return best
-    return None
+def read_wait(path, offset, rx, chunk, line_max, state, was, wait):
+    """read_on, but it answers when there is something, or after `wait` s. `state` is the
+    file in which agy's status line keeps its own state (scripts/agy-statusline.py): `asks`
+    says whether agy holds a question open, and a value other than `was` is news too."""
+    import json, os, time
+    end = time.time() + wait
+    while True:
+        try:
+            with open(os.path.expanduser(state)) as f:
+                s = json.load(f).get("state") or {}
+            asks = bool(s.get("tool_confirmation_pending") or any(
+                x.get("status") in ("waiting", "waiting_for_approval", "needs_approval", "blocked")
+                for x in s.get("subagents") or [] if isinstance(x, dict)))
+        except (OSError, ValueError, AttributeError):
+            asks = None
+        r = read_on(path, offset, rx, chunk, line_max)
+        if r.get("reset") or r["rows"] or asks != was or time.time() >= end:
+            return dict(r, asks=asks)
+        offset = r["offset"]
+        if not r["more"]:
+            time.sleep(0.5)
 
+
+def scan(path, needles, rx, most, line_max):
+    """The newest `most` lines that match `rx` and contain one of `needles` (lower case)."""
+    import collections, os, re
+    rx, rows, at = re.compile(rx.encode()), collections.deque(maxlen=most), 0
+    with open(path, "rb") as f:
+        for ln in f:
+            if len(ln) <= line_max and rx.search(ln):
+                text = ln.decode("utf-8", "replace")
+                low = text.lower()
+                if any(n in low for n in needles):
+                    rows.append([at, text])
+            at += len(ln)
+    return {"size": at, "rows": list(rows)}
+
+
+# ─── Lines to units ───
+
+RESULT_TRUNC = 1500
+TEXT_MAX = 20000                 # a message of a person, or a note
 
 def _tool_detail(block):
     inp = block.get("input") or {}
@@ -134,8 +175,6 @@ def _tool_detail(block):
             return v.strip().splitlines()[0][:100]
     return ""
 
-
-RESULT_TRUNC = 1500
 
 _SAFE_CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _AGY_DETAIL_KEYS = (
@@ -194,6 +233,99 @@ def _strip_agy_meta_headers(text):
     return "\n".join(lines[i:]).strip()
 
 
+def _clip(text, most):
+    """{text} or, when it is longer than `most`, {text, cut: its full length}."""
+    return {"text": text} if len(text) <= most else {"text": text[:most], "cut": len(text)}
+
+
+def _note(label, text="", ts=""):
+    return {"role": "note", "ts": ts, "label": label[:160], "tools": [], **_clip(text.strip(), TEXT_MAX)}
+
+
+def _tag(name, text):
+    m = re.search(rf"<{name}(?:\s[^>]*)?>(.*?)</{name}>", text, re.S)
+    return m.group(1).strip() if m else ""
+
+
+_PEER = re.compile(r'<(?:agent-message|teammate-message|cross-session-message)\s([^>]*)>')
+_AGY_WRAP = re.compile(r"\s*<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.S)
+
+
+def _said(text, ts, d):
+    """A `user` record's text: what the person wrote (role user), or a note for text that a
+    program put there. `d` is the record: Claude marks its own text with isMeta,
+    isCompactSummary and origin.kind."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    kind = (d.get("origin") or {}).get("kind") if isinstance(d.get("origin"), dict) else None
+    if d.get("isCompactSummary"):
+        return _note("Summary of the earlier conversation", text, ts)
+    if text.startswith("<system-reminder"):
+        return _note("System reminder", _tag("system-reminder", text) or text, ts)
+    if text.startswith("[Request interrupted by user"):
+        return _note("You interrupted the agent", "", ts)
+    if text.startswith("<task-notification") or kind == "task-notification":
+        return _note("Background task: " + (_tag("summary", text) or _tag("status", text) or "news"), text, ts)
+    peer = _PEER.search(text[:600])
+    if peer or kind == "peer":
+        who = re.search(r'(?:from-name|teammate_id|from)="([^"]*)"', peer.group(1)) if peer else None
+        return _note("Message from " + (who.group(1) if who else "another agent"), text, ts)
+    if "<command-name>" in text[:400]:
+        args = _tag("command-args", text)
+        return {"role": "user", "ts": ts, "tools": [],
+                **_clip(_tag("command-name", text) + (" " + args if args else ""), TEXT_MAX)}
+    if text.startswith("<bash-input>"):
+        return {"role": "user", "ts": ts, "tools": [], **_clip("!" + _tag("bash-input", text), TEXT_MAX)}
+    if text.startswith(("<local-command-stdout", "<local-command-stderr", "<bash-stdout", "<bash-stderr")):
+        out = "\n".join(x for x in (_tag(t, text) for t in (
+            "local-command-stdout", "local-command-stderr", "bash-stdout", "bash-stderr")) if x)
+        return _note("Command output: " + out.splitlines()[0], out, ts) if out else None
+    if d.get("isMeta") or text.startswith("<local-command-caveat") or kind not in (None, "human"):
+        first = re.sub(r"<[^>]*>", "", text).strip().splitlines()
+        return _note("Added by the program: " + (first[0] if first else ""), text, ts)
+    return {"role": "user", "ts": ts, "tools": [], **_clip(text, TEXT_MAX)}
+
+
+def _unjson(v):
+    """agy writes a tool's arguments as JSON inside strings."""
+    if isinstance(v, str) and v.strip()[:1] in ('"', "[", "{"):
+        try:
+            return json.loads(v)
+        except ValueError:
+            pass
+    return v
+
+
+def _asked(questions):
+    """The questions of an AskUserQuestion / ask_question call: [{q, multi, options: [{label, desc}]}]."""
+    out = []
+    qs = _unjson(questions)
+    for q in qs if isinstance(qs, list) else []:
+        q = _unjson(q)
+        if not isinstance(q, dict):
+            q = {"question": q}
+        opts = _unjson(q.get("options"))
+        out.append({
+            "q": str(_unjson(q.get("question")) or q.get("header") or ""),
+            "multi": bool(q.get("multiSelect") or q.get("is_multi_select")),
+            "options": [{"label": str(o.get("label") or ""), "desc": str(o.get("description") or "")}
+                        if isinstance(o, dict) else {"label": str(o), "desc": ""}
+                        for o in (opts if isinstance(opts, list) else [])]})
+    return out
+
+
+def _tool(name, detail, inp):
+    """One tool line. A question and a plan are for the person, so they come whole."""
+    t = {"name": name, "detail": detail}
+    if isinstance(inp, dict):
+        if name in ("AskUserQuestion", "ask_question"):
+            t["ask"] = _asked(inp.get("questions") or ([inp] if inp.get("question") else []))
+        elif name == "ExitPlanMode" and isinstance(inp.get("plan"), str):
+            t["plan"] = inp["plan"]
+    return t
+
+
 def parse_agy_line(d):
     """Parse one decoded Antigravity CLI (agy) transcript JSON object into a reader unit dict, or None."""
     if not isinstance(d, dict):
@@ -204,9 +336,8 @@ def parse_agy_line(d):
 
     if src == "USER_EXPLICIT" and typ == "USER_INPUT":
         text = (d.get("content") or "").strip()
-        if not text:
-            return None
-        return {"role": "user", "ts": ts, "text": text[:4000], "tools": []}
+        m = _AGY_WRAP.match(text)              # agy adds the time and its settings below the request
+        return _said(m.group(1) if m else text, ts, {})
 
     if src == "MODEL" and typ == "PLANNER_RESPONSE":
         text = (d.get("content") or "").strip()
@@ -216,10 +347,7 @@ def parse_agy_line(d):
             for tc in raw_tcs:
                 if not isinstance(tc, dict):
                     continue
-                tools.append({
-                    "name": tc.get("name") or "?",
-                    "detail": _agy_tool_detail(tc),
-                })
+                tools.append(_tool(tc.get("name") or "?", _agy_tool_detail(tc), _unjson(tc.get("args"))))
         status = d.get("status")
         if status == "ERROR" and not text:
             err_msg = (d.get("error") or "").strip()
@@ -243,7 +371,7 @@ def parse_agy_line(d):
             "ts": ts,
             "text": "",
             "errors": 1 if is_err else 0,
-            "bodies": [{"ok": not is_err, "text": body[:RESULT_TRUNC]}],
+            "bodies": [{"ok": not is_err, **_clip(body, RESULT_TRUNC)}],
             "tools": [],
         }
 
@@ -254,7 +382,7 @@ def parse_agy_line(d):
             "ts": ts,
             "text": "",
             "errors": 1,
-            "bodies": [{"ok": False, "text": body[:RESULT_TRUNC]}],
+            "bodies": [{"ok": False, **_clip(body, RESULT_TRUNC)}],
             "tools": [],
         }
 
@@ -262,26 +390,26 @@ def parse_agy_line(d):
 
 
 def _result_body_text(content):
-    """Stringify one tool_result's content, bounded to RESULT_TRUNC chars.
-
-    content is a plain string or a list of blocks; text blocks contribute their
-    text, anything else (images, etc.) renders as a '[non-text result]' marker so
-    the reader still shows one line per result."""
+    """One tool result as text; a block that is not text (an image) is a placeholder."""
     if isinstance(content, str):
-        s = content
-    elif isinstance(content, list):
-        parts = []
-        for b in content:
-            if isinstance(b, dict) and b.get("type") == "text":
-                parts.append(b.get("text") or "")
-            else:
-                parts.append("[non-text result]")
-        s = "\n".join(parts)
-    elif content is None:
-        s = ""
-    else:
-        s = str(content)
-    return s[:RESULT_TRUNC]
+        return content
+    if isinstance(content, list):
+        return "\n".join((b.get("text") or "") if isinstance(b, dict) and b.get("type") == "text"
+                         else "[non-text result]" for b in content)
+    return "" if content is None else str(content)
+
+
+def _words(content):
+    """The text of a message: a string, or its text blocks; an image is a marker."""
+    if isinstance(content, str):
+        return content
+    parts = []
+    for b in content if isinstance(content, list) else []:
+        if isinstance(b, dict) and b.get("type") == "text":
+            parts.append(b.get("text") or "")
+        elif isinstance(b, dict) and b.get("type") == "image":
+            parts.append("[image]")
+    return "\n".join(x for x in parts if x)
 
 
 def _parse_line(raw):
@@ -297,7 +425,7 @@ def _parse_line(raw):
         if u is not None:
             return u
     t = d.get("type")
-    msg = d.get("message") or {}
+    msg = d.get("message") if isinstance(d.get("message"), dict) else {}
     ts = d.get("timestamp") or ""
     if t == "assistant":
         content = msg.get("content") or []
@@ -309,145 +437,156 @@ def _parse_line(raw):
                 if b.get("type") == "text" and (b.get("text") or "").strip():
                     texts.append(b["text"])
                 elif b.get("type") == "tool_use":
-                    tools.append({"name": b.get("name", "?"),
-                                  "detail": _tool_detail(b)})
+                    tools.append(_tool(b.get("name", "?"), _tool_detail(b), b.get("input")))
         if not texts and not tools:
             return None
-        return {"role": "assistant", "ts": ts,
-                "text": "\n\n".join(texts), "tools": tools}
+        out = {"role": "assistant", "ts": ts, "text": "\n\n".join(texts), "tools": tools}
+        if d.get("isApiErrorMessage"):
+            out["error"] = True
+        return out
     if t == "user":
         content = msg.get("content")
-        if isinstance(content, str):
-            text = content
-        elif isinstance(content, list):
-            # tool_result carriers are not operator prompts. Surface EVERY result
-            # (not just errors) as an expandable body: {ok, text}. The reader
-            # collapses each to one ⎿ line and expands the full text on tap.
-            results = [b for b in content if isinstance(b, dict)
-                       and b.get("type") == "tool_result"]
-            if results:
-                bodies = [{"ok": not b.get("is_error"),
-                           "text": _result_body_text(b.get("content"))}
-                          for b in results]
-                errors = sum(1 for b in results if b.get("is_error"))
-                return {"role": "result", "ts": ts, "text": "",
-                        "errors": errors, "bodies": bodies, "tools": []}
-            texts = [b.get("text", "") for b in content
-                     if isinstance(b, dict) and b.get("type") == "text"]
-            text = "\n".join(x for x in texts if x)
-        else:
-            text = ""
-        text = (text or "").strip()
-        if not text or text.startswith("<") and "system-reminder" in text[:60]:
-            return None
-        # command invocations render as XML-ish wrappers — show the command line
-        m = re.search(r"<command-name>([^<]+)</command-name>", text)
-        if m:
-            text = m.group(1)
-        return {"role": "user", "ts": ts, "text": text[:4000], "tools": []}
+        # A tool result comes in a `user` record. Each one is an expandable body: {ok, text}.
+        results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] \
+            if isinstance(content, list) else []
+        if results:
+            return {"role": "result", "ts": ts, "text": "", "tools": [],
+                    "errors": sum(1 for b in results if b.get("is_error")),
+                    "bodies": [{"ok": not b.get("is_error"),
+                                **_clip(_result_body_text(b.get("content")), RESULT_TRUNC)} for b in results]}
+        return _said(_words(content), ts, d)
+    if t == "attachment":
+        # What was sent while the agent worked: Claude takes it into the turn as an attachment
+        # and writes no `user` record for it.
+        a = d.get("attachment") if isinstance(d.get("attachment"), dict) else {}
+        return _said(_words(a.get("prompt")), ts, a) if a.get("type") == "queued_command" else None
+    if t == "queue-operation" and d.get("operation") == "enqueue":
+        u = _said(_words(d.get("content")), ts, d)
+        return dict(u, role="queued") if u and u["role"] == "user" else None
     return None
 
 
-def _parse_blob_tail(blob, size, offset, reset):
-    """Parse a raw byte chunk starting at `offset` of a `size`-byte transcript.
-
-    Shared by local `parse_tail` and remote `parse_remote_tail` so byte-offset
-    alignment, partial-line preservation, and MAX_UNITS capping are identical."""
-    if not blob:
-        return {"units": [], "offset": offset, "start": offset,
-                "size": size, "reset": reset}
-    new_offset = offset + len(blob)
-    raw_lines = blob.split(b"\n")
-    start = offset
-    if reset and offset > 0 and raw_lines:
-        # first line is a partial record; the real window starts after it
-        start = offset + len(raw_lines[0]) + 1
-        raw_lines = raw_lines[1:]
-    if raw_lines and not blob.endswith(b"\n"):
-        # last record still being written — don't consume it
-        new_offset -= len(raw_lines[-1])
-        raw_lines = raw_lines[:-1]
-    units = []
-    for raw_line in raw_lines:
-        line = raw_line.decode("utf-8", errors="replace").strip()
-        if not line:
-            continue
-        u = _parse_line(line)
+def _units(rows):
+    out = []
+    for at, raw in rows:
+        u = _note("A very large item, not shown") if raw is None else _parse_line(raw)
         if u:
-            units.append(u)
-    if len(units) > MAX_UNITS:
-        units = units[-MAX_UNITS:]
-    return {"units": units, "offset": new_offset, "start": start,
-            "size": size, "reset": reset}
+            u["at"] = at
+            out.append(u)
+    return out
 
 
-def _parse_blob_window(blob, chunk_start):
-    """Parse a raw byte chunk ending at `before` starting at `chunk_start`.
+# ─── Pages: the same three on a local file (`read` = the functions above) and over ssh ───
 
-    Shared by local `parse_window` and remote `parse_remote_window`."""
-    if not blob:
-        return {"units": [], "start": chunk_start, "at_start": chunk_start == 0}
-    raw_lines = blob.split(b"\n")
-    start = chunk_start
-    if chunk_start > 0 and raw_lines:
-        start = chunk_start + len(raw_lines[0]) + 1
-        raw_lines = raw_lines[1:]
-    units = []
-    for raw_line in raw_lines:
-        line = raw_line.decode("utf-8", errors="replace").strip()
-        if not line:
-            continue
-        u = _parse_line(line)
-        if u:
-            units.append(u)
-    return {"units": units, "start": start, "at_start": chunk_start == 0}
+def _local(path):
+    fns = {"back": read_back, "on": read_on, "scan": scan}
+    return lambda fn, *a: fns[fn](path, *a)
+
+
+def _tail(read, offset):
+    if isinstance(offset, int) and offset >= 0:
+        r = read("on", offset, _NEWS, TAIL_BYTES, LINE_MAX)
+        if not r.get("reset"):
+            return news(r)
+    w = _window(read, None)
+    return {"units": w["units"], "offset": w["end"], "start": w["start"], "size": w["size"], "reset": True}
+
+
+def news(r):
+    """The answer to read_on's result."""
+    return {"units": _units(r["rows"]), "offset": r["offset"], "start": r["offset"], "size": r["size"],
+            "reset": False, "more": r["more"]}
+
+
+def _window(read, before, until=0):
+    end = None
+    while True:
+        r = read("back", before, 20 * MAX_UNITS if until else MAX_UNITS, _SHOWN, TAIL_BYTES,
+                 READ_BUDGET, LINE_MAX, until)
+        end = r["end"] if end is None else end
+        units = _units(r["rows"])
+        if units or r["start"] <= 0:
+            return {"units": units, "start": r["start"], "at_start": r["start"] <= 0,
+                    "end": end, "size": r["size"]}
+        before = r["start"]                        # only thinking and the like: go on back
+
+
+def _shown_text(u):
+    parts = [u.get("label") or "", u.get("text") or ""]
+    for t in u.get("tools") or []:
+        parts += [t["name"], t["detail"], t.get("plan") or ""]
+        for a in t.get("ask") or []:
+            parts += [a["q"], *(o["label"] + "\n" + o["desc"] for o in a["options"])]
+    parts += [b["text"] for b in u.get("bodies") or []]
+    return "\n".join(p for p in parts if p)
+
+
+def _find(read, term):
+    """Where the conversation says `term`: {hits: [{at, role, ts, text}], more}, oldest first."""
+    term = (term or "").strip().lower()
+    if not term:
+        return {"hits": [], "more": False}
+    needles = sorted({json.dumps(term, ensure_ascii=a)[1:-1] for a in (True, False)})
+    r = read("scan", needles, _SHOWN, FIND_MAX, LINE_MAX)
+    hits = []
+    for u in _units(r["rows"]):
+        text = _shown_text(u)
+        i = text.lower().find(term)
+        if i >= 0:
+            hits.append({"at": u["at"], "role": u["role"], "ts": u["ts"],
+                         "text": " ".join(text[max(0, i - 40):i + len(term) + 60].split())})
+    return {"hits": hits, "more": len(r["rows"]) >= FIND_MAX}
+
+
+_NO_TAIL = {"units": [], "offset": 0, "start": 0, "size": 0, "reset": True}
+_NO_WINDOW = {"units": [], "start": 0, "at_start": True}
 
 
 def parse_tail(path, offset=None):
-    """Read appended content from `path` starting at byte `offset`.
-
-    Returns {units, offset, start, size, reset} — reset=True when the caller's
-    offset was unusable (rotation/rewrite/first call) and the tail window was
-    used. `start` = byte offset of the first COMPLETE line in the window (the
-    cursor for backward pagination via parse_window)."""
+    """What `path` got since byte `offset`: {units, offset, start, size, reset, more}. Without
+    a usable offset (the first call, a rewritten file): the newest page, reset True, and
+    `start`, the cursor for parse_window."""
     try:
-        size = os.path.getsize(path)
+        return _tail(_local(path), offset)
     except OSError:
-        return {"units": [], "offset": 0, "start": 0, "size": 0, "reset": True}
-    reset = False
-    if offset is None or offset < 0 or offset > size:
-        reset = True
-        offset = max(0, size - TAIL_BYTES)
-    with open(path, "rb") as f:
-        f.seek(offset)
-        blob = f.read(TAIL_BYTES if reset else min(size - offset, TAIL_BYTES))
-    return _parse_blob_tail(blob, size, offset, reset)
+        return dict(_NO_TAIL)
 
 
-def parse_window(path, before):
-    """Backward pagination: parse the window of complete records ENDING at
-    byte `before` (which must be a line start — the `start` of a previously
-    returned window). Returns {units, start, at_start} where `start` is this
-    window's first-complete-line offset and at_start=True at byte 0.
-
-    Full-session scrollback (operator, 2026-07-19): the tail window shows the
-    recent conversation; scrolling to the top pages back window by window to
-    the session's very first message."""
+def parse_window(path, before, until=0):
+    """The page of older units that ends at byte `before` (the `start` of the page after it):
+    {units, start, at_start}. With `until`: all back to that byte, within 20 pages."""
     try:
-        size = os.path.getsize(path)
+        w = _window(_local(path), max(0, before), until)
+        return {k: w[k] for k in ("units", "start", "at_start")}
     except OSError:
-        return {"units": [], "start": 0, "at_start": True}
-    before = max(0, min(before, size))
-    if before == 0:
-        return {"units": [], "start": 0, "at_start": True}
-    chunk_start = max(0, before - TAIL_BYTES)
-    with open(path, "rb") as f:
-        f.seek(chunk_start)
-        blob = f.read(before - chunk_start)
-    return _parse_blob_window(blob, chunk_start)
+        return dict(_NO_WINDOW)
 
 
-# ─── Remote bounded agy transcript reader (over remote.run ControlMaster) ───
+def find(path, term):
+    try:
+        return _find(_local(path), term)
+    except OSError:
+        return {"hits": [], "more": False}
+
+
+def status_rows(frame, most=3):
+    """The rows of a screen that Chat's closed live panel shows: the first ones under the
+    last ruled line (the agent's own status lines), or else the last ones."""
+    rows = [r for r in _LINK.sub("", frame).split("\n") if _SGR.sub("", r).strip()]
+    for i in range(len(rows) - 1, -1, -1):
+        if _RULE.match(_SGR.sub("", rows[i])):
+            if i + 1 < len(rows):
+                return "\n".join(rows[i + 1:i + 1 + most])
+            break
+    return "\n".join(rows[-most:])
+
+
+_SGR = re.compile(r"\x1b\[[0-9;:]*m")
+_LINK = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")     # a terminal link: its text stays
+_RULE = re.compile(r"\s*[─━═]{10}")
+
+
+# ─── The same on an agy host, over ssh (remote.run, one ControlMaster) ───
 
 _REMOTE_RESOLVE_PY = """
 import json, os, sys
@@ -467,48 +606,17 @@ if fb:
         print(p)
 """.strip()
 
-_REMOTE_READ_PY = """
-import base64, json, os, sys
+_REMOTE_READ_PY = "\n\n".join(map(inspect.getsource, (read_back, read_on, read_wait, scan))) + """
+
+import json, os, sys
 req = json.loads(sys.argv[1])
 path = os.path.realpath(os.path.expanduser(req["path"]))
-if not path.endswith(".jsonl") or not os.path.isfile(path):
-    print(json.dumps({"missing": True}))
-    sys.exit(0)
-size = os.path.getsize(path)
-tail_bytes = int(req["tail_bytes"])
-mode = req["mode"]
-if mode == "tail":
-    off = req.get("offset")
-    reset = off is None or off < 0 or off > size
-    if reset:
-        off = max(0, size - tail_bytes)
-    n = tail_bytes if reset else min(size - off, tail_bytes)
-    with open(path, "rb") as fh:
-        fh.seek(off)
-        blob = fh.read(n)
-    print(json.dumps({
-        "size": size,
-        "offset": off,
-        "start": off,
-        "reset": reset,
-        "blob_b64": base64.b64encode(blob).decode("ascii"),
-    }))
+if path.endswith(".jsonl") and os.path.isfile(path):
+    fn = {"back": read_back, "on": read_on, "wait": read_wait, "scan": scan}[req["fn"]]
+    print(json.dumps(fn(path, *req["args"])))
 else:
-    before = max(0, min(int(req["before"]), size))
-    if before == 0:
-        print(json.dumps({"size": size, "start": 0, "at_start": True, "blob_b64": ""}))
-        sys.exit(0)
-    chunk_start = max(0, before - tail_bytes)
-    with open(path, "rb") as fh:
-        fh.seek(chunk_start)
-        blob = fh.read(before - chunk_start)
-    print(json.dumps({
-        "size": size,
-        "start": chunk_start,
-        "at_start": chunk_start == 0,
-        "blob_b64": base64.b64encode(blob).decode("ascii"),
-    }))
-""".strip()
+    print(json.dumps({"missing": True}))
+"""
 
 
 def _is_safe_cid(cid):
@@ -571,79 +679,55 @@ def resolve_remote_agy_transcript(host, user, cid=None, fallback_path=None):
     return resolved if _is_safe_remote_path(resolved) else None
 
 
+def _remote_cmd(path, fn, args):
+    import remote
+    req = json.dumps({"path": path, "fn": fn, "args": args})
+    return f"python3 -c {remote.q(_REMOTE_READ_PY)} {remote.q(req)}"
+
+
+def remote_wait_cmd(path, offset, pane, was, wait):
+    """The command that answers when the file grows past `offset`, when the agy in tmux pane
+    `pane` starts or stops asking (`was`: what it did before), or after `wait` s. `news(json
+    of its output)` is the answer, unless that says `reset` or `missing`."""
+    state = f"~/.cache/agy-state/{re.sub('[^0-9]', '', str(pane or '')) or 'none'}.json"
+    return _remote_cmd(path, "wait", [offset, _NEWS, TAIL_BYTES, LINE_MAX, state, was, wait])
+
+
+def _over_ssh(host, user, path):
+    import remote
+
+    def read(fn, *args):
+        p = remote.run(host, _remote_cmd(path, fn, args), user=user, timeout=15)
+        r = json.loads(p.stdout) if p.returncode == 0 else None
+        if not isinstance(r, dict) or r.get("missing"):
+            raise OSError("no transcript")
+        return r
+    return read
+
+
+def _remotely(host, user, path, fn, none):
+    host = _resolve_host(host)
+    if not host or not _is_safe_remote_path(path):
+        return dict(none)
+    try:
+        return fn(_over_ssh(host, user, path))
+    except Exception:                              # unreachable, gone, not JSON
+        return dict(none)
+
+
 def parse_remote_tail(host, user, remote_path, offset=None):
-    """Bounded incremental tail read of a remote transcript via SSH ControlMaster.
-
-    Returns the exact same dict shape as `parse_tail`: {units, offset, start, size, reset}."""
-    empty = {"units": [], "offset": 0, "start": 0, "size": 0, "reset": True}
-    if not _is_safe_remote_path(remote_path):
-        return empty
-    host_obj = _resolve_host(host)
-    if not host_obj:
-        return empty
-    import remote
-    payload = json.dumps({
-        "mode": "tail",
-        "path": remote_path,
-        "offset": offset,
-        "tail_bytes": TAIL_BYTES,
-    })
-    cmd = f"python3 -c {remote.q(_REMOTE_READ_PY)} {remote.q(payload)}"
-    try:
-        p = remote.run(host_obj, cmd, user=user, timeout=8)
-    except Exception:
-        return empty
-    if p.returncode != 0:
-        return empty
-    try:
-        resp = json.loads((p.stdout or "").strip())
-    except (json.JSONDecodeError, ValueError):
-        return empty
-    if not isinstance(resp, dict) or resp.get("missing"):
-        return empty
-    try:
-        blob = base64.b64decode(resp.get("blob_b64") or "")
-        size = int(resp.get("size") or 0)
-        off = int(resp.get("offset") or 0)
-        reset = bool(resp.get("reset", True))
-    except (ValueError, TypeError):
-        return empty
-    return _parse_blob_tail(blob, size, off, reset)
+    """parse_tail for a transcript on `host`."""
+    return _remotely(host, user, remote_path, lambda read: _tail(read, offset), _NO_TAIL)
 
 
-def parse_remote_window(host, user, remote_path, before):
-    """Bounded backward pagination of a remote transcript via SSH ControlMaster.
+def parse_remote_window(host, user, remote_path, before, until=0):
+    """parse_window for a transcript on `host`."""
+    if before is None or before <= 0:
+        return dict(_NO_WINDOW)
+    w = _remotely(host, user, remote_path, lambda read: _window(read, int(before), until), _NO_WINDOW)
+    return {k: w[k] for k in ("units", "start", "at_start")}
 
-    Returns the exact same dict shape as `parse_window`: {units, start, at_start}."""
-    empty = {"units": [], "start": 0, "at_start": True}
-    if before is None or before <= 0 or not _is_safe_remote_path(remote_path):
-        return empty
-    host_obj = _resolve_host(host)
-    if not host_obj:
-        return empty
-    import remote
-    payload = json.dumps({
-        "mode": "window",
-        "path": remote_path,
-        "before": int(before),
-        "tail_bytes": TAIL_BYTES,
-    })
-    cmd = f"python3 -c {remote.q(_REMOTE_READ_PY)} {remote.q(payload)}"
-    try:
-        p = remote.run(host_obj, cmd, user=user, timeout=8)
-    except Exception:
-        return empty
-    if p.returncode != 0:
-        return empty
-    try:
-        resp = json.loads((p.stdout or "").strip())
-    except (json.JSONDecodeError, ValueError):
-        return empty
-    if not isinstance(resp, dict) or resp.get("missing"):
-        return empty
-    try:
-        blob = base64.b64decode(resp.get("blob_b64") or "")
-        chunk_start = int(resp.get("start", resp.get("chunk_start", 0)) or 0)
-    except (ValueError, TypeError):
-        return empty
-    return _parse_blob_window(blob, chunk_start)
+
+def find_remote(host, user, remote_path, term):
+    """find for a transcript on `host`."""
+    return _remotely(host, user, remote_path, lambda read: _find(read, term), {"hits": [], "more": False})

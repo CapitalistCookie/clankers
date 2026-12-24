@@ -57,6 +57,10 @@ def _pane(pid, command="claude", title="✳ Claude Code"):
             "pane_pid": pid + 1, "title": title, "target": f"sess{pid}:0.0"}
 
 
+def _state(pane, registry):
+    return serve.record_state(serve.registry_record(pane, registry))
+
+
 @pytest.mark.parametrize("status,state", [
     ("busy", "working"), ("shell", "working"), ("idle", "waiting"), ("waiting", "waiting"),
 ])
@@ -64,7 +68,7 @@ def test_every_registry_status_maps_to_a_state(registry_dir, status, state):
     _write(registry_dir, 4242, status=status)
     reg = serve.read_session_registry()
     assert [r["pane_id"] for r in reg] == ["%4242"]
-    assert serve.detect_session_state(_pane(4242), reg) == state
+    assert _state(_pane(4242), reg) == state
 
 
 def test_title_is_no_longer_consulted(registry_dir):
@@ -73,21 +77,20 @@ def test_title_is_no_longer_consulted(registry_dir):
     _write(registry_dir, 4242, status="idle")
     _write(registry_dir, 4343, status="busy")
     reg = serve.read_session_registry()
-    assert serve.detect_session_state(_pane(4242, title="⠐ spinning"), reg) == "waiting"
-    assert serve.detect_session_state(_pane(4343, title="✳ static"), reg) == "working"
+    assert _state(_pane(4242, title="⠐ spinning"), reg) == "waiting"
+    assert _state(_pane(4343, title="✳ static"), reg) == "working"
 
 
 def test_dead_and_reused_pids_are_dropped(registry_dir):
     _write(registry_dir, 4242, status="busy", procStart="not-the-live-ticks")  # pid reused
     _write(registry_dir, 5555, status="busy")                                   # not running
     assert serve.read_session_registry() == []
-    assert serve.detect_session_state(_pane(4242), []) == "waiting"
+    assert _state(_pane(4242), []) == "waiting"
 
 
-def test_non_claude_pane_is_idle_and_unrecorded_claude_pane_is_at_rest(registry_dir):
+def test_unrecorded_claude_pane_is_at_rest(registry_dir):
     reg = serve.read_session_registry()
-    assert serve.detect_session_state(_pane(1, command="bash"), reg) == "idle"
-    assert serve.detect_session_state(_pane(1), reg) == "waiting"
+    assert _state(_pane(1), reg) == "waiting"
 
 
 def test_malformed_records_and_missing_dir_never_raise(registry_dir, monkeypatch):
@@ -100,17 +103,17 @@ def test_malformed_records_and_missing_dir_never_raise(registry_dir, monkeypatch
     assert len(reg) == 1 and reg[0]["pane_id"] is None
     monkeypatch.setenv("CLANKER_CLAUDE_SESSIONS_DIR", str(registry_dir / "nope"))
     assert serve.read_session_registry() == []
-    assert serve.detect_session_state(_pane(4242)) == "waiting"   # registry=None path
+    assert _state(_pane(4242), serve.read_session_registry()) == "waiting"   # registry=None path
 
 
 def test_pid_fallback_when_record_has_no_tmux_ref(registry_dir, monkeypatch):
     _write(registry_dir, 4242, status="busy", tmux=None)
     monkeypatch.setattr(serve.claude_registry, "proc_children", lambda pid: [4242] if pid == 100 else [])
     pane = {"session": "s", "command": "claude", "pane_id": "%77", "pane_pid": 100}
-    assert serve.detect_session_state(pane, serve.read_session_registry()) == "working"
+    assert _state(pane, serve.read_session_registry()) == "working"
     # the REPL exec'd in place: the pane pid IS the REPL pid
     pane = {"session": "s", "command": "claude", "pane_id": "%77", "pane_pid": 4242}
-    assert serve.detect_session_state(pane, serve.read_session_registry()) == "working"
+    assert _state(pane, serve.read_session_registry()) == "working"
 
 
 def test_sessions_dir_is_resolved_at_call_time(monkeypatch, tmp_path):
@@ -119,17 +122,6 @@ def test_sessions_dir_is_resolved_at_call_time(monkeypatch, tmp_path):
     assert serve._sessions_dir() == str(tmp_path / "sessions")
     monkeypatch.delenv("CLAUDE_CONFIG_DIR")
     assert serve._sessions_dir() == os.path.expanduser("~/.claude/sessions")
-
-
-def test_waiting_for_upgrades_a_plain_tail_to_a_decision_ping():
-    tail = "⏺ Done.\n\n❯ \n"
-    title, prio, tags, body = serve._craft_notification("s", tail, waiting_for="input needed")
-    assert title == "s: decision needed" and prio == "max" and "input needed" in body
-    # without Claude's reason the same tail is a plain finished ping
-    assert serve._craft_notification("s", tail)[0] == "s finished — your turn"
-    # a dialog visible in the tail keeps its own (more specific) detail
-    dialog = "│ Do you want to proceed?\n│ ❯ 1. Yes\n│   2. No\n"
-    assert "proceed" in serve._craft_notification("s", dialog, waiting_for="permission")[3]
 
 
 def test_registry_loss_alerts_once_after_grace_and_recovers(registry_dir):
@@ -171,7 +163,7 @@ def test_registry_loss_needs_a_real_fleet(registry_dir):
 def test_unknown_status_is_working_never_waiting(registry_dir):
     """A Claude Code vocabulary change must not silence the notifier again."""
     _write(registry_dir, 4242, status="streaming")
-    assert serve.detect_session_state(_pane(4242), serve.read_session_registry()) == "working"
+    assert _state(_pane(4242), serve.read_session_registry()) == "working"
 
 
 def test_vocabulary_drift_alerts_once_per_window(registry_dir):
@@ -221,8 +213,7 @@ def test_claude_exe_is_a_claude_pane(monkeypatch):
     assert [p["command"] for p in panes] == ["claude", "claude", "bash"]
     # …and so it reaches every downstream claude-pane test, not just the listing
     assert serve.registry_coverage(panes, []) == (0, 2)
-    assert serve.detect_session_state(panes[1], []) == "waiting"
-    assert serve.detect_session_state(panes[2], []) == "idle"
+    assert _state(panes[1], []) == "waiting"
 
 
 def test_background_jobs_are_listed_although_they_own_no_pane(registry_dir):
@@ -351,3 +342,56 @@ def test_a_job_name_cannot_carry_markup_into_the_card():
     assert "'" not in serve._safe_label("it's \"quoted\" \\ and <b>bold</b>")
     assert serve._safe_label("x" * 200) == "x" * 60
     assert serve._safe_label(None) == ""
+
+
+# ── Bare shells that clanker started have a card (F31, 2026-12-23) ──
+
+def _shell_fleet(monkeypatch, tmp_path):
+    """tmux: a kept bare shell, one that runs a program, a mapped project session at its
+    shell, a session clanker never started, and a kept shell in which Claude now runs."""
+    import tmux_manager
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    def p(name, cmd, n):
+        return {"session": name, "window": 0, "pane": 0, "target": f"{name}:0.0", "title": "", "command": cmd,
+                "width": 80, "height": 24, "attached": False, "pane_id": f"%{n}", "pane_pid": n}
+    monkeypatch.setattr(serve, "list_panes", lambda: [
+        p("sh-1", "bash", 1), p("sh-1", "bash", 2), p("builds", "make", 3), p("proj-cc", "bash", 4),
+        p("mine", "bash", 5), p("sh-claude", "claude", 6)])
+    monkeypatch.setattr(tmux_manager, "startup_entries", lambda: {
+        "sh-1": str(tmp_path), "builds": str(tmp_path), "proj-cc": str(proj), "sh-claude": str(tmp_path)})
+    monkeypatch.setattr(serve, "_project_name", lambda cwd: "proj" if cwd == str(proj) else None)
+    monkeypatch.setattr(serve, "capture_pane_tail", lambda t, lines=5: "one\n\x1b[1mlast\x1b[0m line\n\n")
+
+
+def test_only_the_shells_that_clanker_started_have_a_card(registry_dir, monkeypatch, tmp_path):
+    _shell_fleet(monkeypatch, tmp_path)
+    cards = {}
+    for s in serve._collect_local_status()[0]:
+        assert s["session"] not in cards
+        cards[s["session"]] = s
+    assert sorted(cards) == ["builds", "sh-1", "sh-claude"]
+    assert (cards["sh-1"]["agent"], cards["sh-1"]["state"], cards["sh-1"]["preview"]) == ("shell", "idle", "last line")
+    assert (cards["builds"]["state"], cards["builds"]["preview"]) == ("working", "runs make: last line")
+    assert cards["sh-claude"]["command"] == "claude"
+
+
+def test_only_a_bare_shell_can_be_ended_from_the_page(registry_dir, monkeypatch, tmp_path):
+    import asyncio
+    import session_flow
+    _shell_fleet(monkeypatch, tmp_path)
+    closed = []
+    monkeypatch.setattr(session_flow, "close", lambda n, **k: (closed.append((n, k["force"])), (0, "closed"))[1])
+
+    class Req(dict):
+        def __init__(self, **body):
+            self.body = body
+
+        async def json(self):
+            return self.body
+    async def ask(**body):
+        return (await serve.handle_session_close(Req(**body))).status
+    async def main():
+        return [await ask(session=n) for n in ("sh-1", "proj-cc", "mine", "sh-claude", "")] + [await ask(session="builds", force=True)]
+    assert asyncio.run(main()) == [200, 409, 409, 409, 409, 200]
+    assert closed == [("sh-1", False), ("builds", True)]

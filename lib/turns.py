@@ -35,8 +35,17 @@ LIMIT_RX = re.compile(
 _CODE_FENCE = re.compile(r"```.*?(```|\Z)", re.S)
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
 _URL = re.compile(r"https?://\S+")
+_MD_LINK = re.compile(r"\[([^\]\n]+)\]\([^)\s]*\)")
 _TRAIL = re.compile(r"[\s*_~)\]\"'”’»]+$")
 QUESTION_LINES = 4               # a question to the person sits in the closing lines
+
+
+def _prose(text):
+    """`text` without code blocks and URLs; inline code keeps its words (they name what a
+    question is about) but not the marks that would end a sentence."""
+    t = _CODE_FENCE.sub(" ", text or "")
+    t = _INLINE_CODE.sub(lambda m: re.sub(r"[?!:]|\.(?!\w)", "", m.group(0)[1:-1]), t)
+    return _URL.sub(" ", _MD_LINK.sub(r"\1", t))
 
 
 def asks(text):
@@ -45,7 +54,7 @@ def asks(text):
     (a report may quote a question higher up)."""
     if not text:
         return None
-    t = _URL.sub(" ", _INLINE_CODE.sub("x", _CODE_FENCE.sub(" ", text)))
+    t = _prose(text)
     lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
     for ln in reversed(lines[-QUESTION_LINES:]):
         s = _TRAIL.sub("", ln)
@@ -55,6 +64,44 @@ def asks(text):
             q = m.group(1).strip(" -*>#")
             return q[:200]
     return None
+
+
+# What a message says when it needs the person but does not end on a question. Read from
+# 1,788 real wake messages of 2026-12-21..23 (docs/NOTIFY.md).
+_SENTENCE = re.compile(r"[^.!?\n]+(?:\.(?=\w)[^.!?\n]*)*(?:[.!?]+|\n|\Z)")
+_TO_YOU = re.compile(
+    r"\b(may|can|shall|should|could) (i|we)\b|\b(do|did|would|will|could|can|are|have) you\b|\b(yes or no)\b"
+    r"|\b(want|like) me to\b|\b(may|can|should|shall|could) (it|they|the|this|that|these|someone|our|its|two|gpu)\b.*\?"
+    r"|\b(which|what|when|where|how|who)\b.*\b(you|your|i|we)\b.*\?", re.I)
+_NEEDS = re.compile(
+    r"\b(wait(s|ing)?|blocked|hangs?|depends?) (for|on) (you\b|your (answer|approval|decision|go|ok|reply|yes|call|input|choice|word|sign))"
+    r"|\bneed(s|ed)? (you to|from you|you for|your (answers?|approval|decisions?|ok|yes|word|go|two|usage|call|input|choice))\b|\b(need|needs|needed) from you\b|\bstill needs? you\b"
+    r"|\byour (approval|answer|decision|ok|go-ahead|permission|sign-?in)\b[^.\n]*\b(is|are) (still )?(open|missing|needed|pending|required)\b"
+    r"|\byour (call|decision):|\b(decision|question)s? for you\b|\byour call\b|\bonly you can\b|\b(two|three|one|some|a few|\d+) (quick )?(things?|decisions?|questions?) (from|for) you\b"
+    r"|\b(one|two|three|\d+) decisions? (is|are)? ?(waiting|open|needed)\b"
+    r"|(?:^|[:,;] |\b(?:or|just|please|and) )(reply|answer|say|type) (with )?[\"\u201c']|\byou(?:'ll| will)? (need|have) to\b|\bplease (approve|answer|decide|confirm|choose|pick|sign|log|reply|tell)\b"
+    r"|\b(then )?tell me (it's done|when (you|it)|which one)", re.I)
+_NOT_NEEDED = re.compile(r"^no\b|\b(nothing|no one|nobody|no longer|not|never|none|without|don't|doesn't|didn't|isn't|aren't|won't|no need)\b", re.I)
+
+
+def needs_you(text):
+    """The sentence of `text` that asks the person for something, anywhere in it, or
+    None: a question put to them ("Shall I move it?" in the middle of a report), or a
+    statement that the work waits for them ("Waiting on you: approve GC-003"). "Nothing
+    is waiting on you" is none, and so is a heading that asks itself ("Was it us?")."""
+    t = _prose(text)
+    t = re.sub(r"\*\*|__", "", re.sub(r"[\"\u201c][^\"\u201d\n]{0,3}\?[\"\u201d]", " ", t))
+    found = None
+    for m in _SENTENCE.finditer(t):
+        s = m.group(0).strip(" \t\n-*>#|")
+        if not s:
+            continue
+        if s.endswith("?"):
+            if _TO_YOU.search(s) or _NEEDS.search(s):
+                found = s
+        elif _NEEDS.search(s) and not _NOT_NEEDED.search(s):
+            found = s
+    return found[-200:] if found else None
 
 
 def last_line(text):
@@ -128,7 +175,10 @@ def _text_of(entry):
 
 
 def claude_turn(entries):
-    """(state, detail) of a Claude transcript's last turn (entries in file order)."""
+    """(state, detail) of a Claude transcript's last turn (entries in file order). A command
+    that Claude Code itself ran (/model, /effort: <local-command-stdout> follows it) is no
+    message to Claude: what was said before it counts."""
+    local = False
     for i in range(len(entries) - 1, -1, -1):
         e = entries[i]
         t = e.get("type")
@@ -140,7 +190,14 @@ def claude_turn(entries):
                 return classify_text(None, interrupted=True)
             if isinstance(c, list) and c and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
                 continue                 # a tool's result: the turn went on after it
-            if txt and txt.strip():
+            head = (txt or "").lstrip()
+            if head.startswith("<local-command-stdout"):
+                local = True
+                continue
+            if local and head.startswith("<command-name>"):
+                local = False
+                continue
+            if head:
                 return "waiting", "your message has no reply yet"
             continue
         if t != "assistant":
@@ -188,13 +245,19 @@ def pending_dialog(rec):
         entries = _tail_entries(p)
     except (OSError, ValueError):
         return None
+    done = set()                         # tool calls that have a result: their dialog is over
     for e in reversed(entries):
-        if e.get("type") != "assistant":
-            continue
         c = (e.get("message") or {}).get("content")
-        uses = [b for b in (c if isinstance(c, list) else []) if isinstance(b, dict) and b.get("type") == "tool_use"]
+        blocks = [b for b in (c if isinstance(c, list) else []) if isinstance(b, dict)]
+        done.update(b.get("tool_use_id") for b in blocks if b.get("type") == "tool_result")
+        if e.get("type") != "assistant" or e.get("isSidechain"):
+            continue
+        uses = [b for b in blocks if b.get("type") == "tool_use"]
         if not uses:
             continue
+        uses = [b for b in uses if not b.get("id") or b["id"] not in done]
+        if not uses:
+            return None                  # not written yet, or a subagent asks
         b = uses[-1]
         name, inp = b.get("name") or "tool", b.get("input") or {}
         if name == "AskUserQuestion":

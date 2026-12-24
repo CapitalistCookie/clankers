@@ -120,3 +120,40 @@ def test_agy_turn():
 ])
 def test_agy_turn_rich_dict(info, want):
     assert turns.agy_turn(info) == want
+
+
+# Real wake messages of 2026-12-21..23 (names changed): what needs the person, and what only sounds so.
+@pytest.mark.parametrize("text, want", [
+    ("Done.\n\n**Waiting on you:** \"approve GC-005\".", 'Waiting on you: "approve GC-005".'),
+    ("GC-002 and GC-003 are still waiting for your approval.", "GC-002 and GC-003 are still waiting for your approval."),
+    ("**Shall I move `l4-b` to a CPU machine?** It would be the first real one.\n\nThe rest runs.",
+     "Shall I move l4-b to a CPU machine?"),
+    ("The link still needs [your approval](https://x.example/a?b=1).", "The link still needs your approval."),
+    ("**Your decision: should remote PCs also use the login?** The other session asks the same.",
+     "Your decision: should remote PCs also use the login?"),
+    ("I still need your usage cap for this week before I start.", "I still need your usage cap for this week before I start."),
+    ("If you agree with all three, just say \"go\".\n\nBuilds run.", 'If you agree with all three, just say "go".'),
+    ("The tests run. Nothing is waiting on you.", None),
+    ("No prompts are waiting for you.", None),
+    ("Nothing needs you right now. Next I'll check the results.", None),
+    ("**Was it us?** We've been compiling on and off, so probably in part.", None),
+    ("The page now says \"Market closed\" while it trades.", None),
+    ("The bottom edge of most \"?\" buttons was covered.", None),
+    ("The agent still runs its last test.", None),
+    (None, None),
+])
+def test_needs_you_finds_the_sentence_that_asks(text, want):
+    assert turns.needs_you(text) == want
+
+
+def test_a_local_command_after_the_last_answer_is_no_message_without_a_reply():
+    # /model and /effort in six live sessions of 2026-12-24: all of them said "needs you"
+    def user(text, **kw):
+        return {"type": "user", "message": {"role": "user", "content": text}, **kw}
+    said = {"type": "assistant", "message": {"content": [{"type": "text", "text": "All green."}]}}
+    model = [user("<local-command-caveat>x", isMeta=True), user("<command-name>/model</command-name>"),
+             user("<local-command-stdout>Set model</local-command-stdout>")]
+    assert turns.claude_turn([said, *model, *model]) == turns.claude_turn([said]) == ("done", "All green.")
+    no_reply = ("waiting", "your message has no reply yet")
+    assert turns.claude_turn([said, user("go on"), *model]) == no_reply
+    assert turns.claude_turn([said, user("<command-name>/review</command-name>")]) == no_reply     # a prompt command

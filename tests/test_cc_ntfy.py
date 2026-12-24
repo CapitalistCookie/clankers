@@ -1,29 +1,13 @@
-"""Lifecycle tests for local Claude Code (`cc`) ntfy notifications, in the pattern of
-tests/test_agy_ntfy.py (operator, 2026-12-22: "make it bullet proof and make it
-perfect like agy").
+"""The notifier of local Claude Code (`cc`) sessions, end to end: real transcript lines and
+registry records on disk -> lib/turnwatch.py -> the ledger -> a fake phone.
 
-Covers `_monitor_cc_step(...)`, the deterministic state machine of one tick over the
-local fleet, `_cc_rows(...)`, `_monitor_local_snapshot()` and `_monitor_tick(...)`:
-  - behaviour moved out of `monitor_sessions` unchanged:
-      * restart seeding (no stale spam on dashboard restart)
-      * working -> idle 12s debounce + once-per-episode + re-arm
-      * unwritten-turn flush hold up to `NOTIFY_FLUSH_SECS` (45s)
-      * in-place rename rekeying (keeps the episode, no false vanish)
-      * mid-work vanish alert (single and aggregated)
-      * fan-out ping (once per working episode, screen read at most every 30s)
-      * parked trust-dialog aggregate
-      * registry-loss and vocabulary watches
-      * mute, missing topic, cooldown, burst aggregate and retry through the gate
-  - the differences from agy closed on 2026-12-22:
-      1. a failed tmux read freezes the state (it is not an empty fleet)
-      2. two claude panes in one tmux session reduce to the most urgent one
-      3. mid-idle escalation: a dialog that opens with no working tick in between
-      4. urgency: decision / error / limit ping at once, no 12s debounce
-      5. a fault in one session, or in one half (cc / agy), leaves the rest running
+Operator, 2026-12-23: "find the bullet proof implementation". 41 pings had gone out for
+about 1118 finished turns in 48 h, because a turn end was inferred from the registry's
+status, which stays `shell` while a background command runs and `busy` while an agent
+does. The record shapes below are copied from Claude Code 2.1.354.
 
-No tmux, no live registry, no network: screens, transcripts and the phone are fakes.
+`CcNotifier.tick` runs whole, with its thread and a fake clock. No tmux, no network.
 """
-
 import asyncio
 import json
 import logging
@@ -32,14 +16,15 @@ import subprocess
 import sys
 import tempfile
 import types
+from datetime import datetime, timezone
 
 import pytest
 
 _OLD_DATA = os.environ.get("CLANKER_DATA")
 os.environ["CLANKER_DATA"] = tempfile.mkdtemp(prefix="clk-ccntfy-test-")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
+import pingledger  # noqa: E402
 import serve  # noqa: E402
-import turns  # noqa: E402
 from pings import PingGate  # noqa: E402
 
 if _OLD_DATA is None:
@@ -47,12 +32,9 @@ if _OLD_DATA is None:
 else:
     os.environ["CLANKER_DATA"] = _OLD_DATA
 
-_REAL_CLAUDE_REST = turns.claude_rest
-_REAL_PENDING_DIALOG = turns.pending_dialog
-
-FINISHED = "{} finished — your turn"
 AGENTS_SCREEN = "⏺ Task(Audit the hooks)\n⏺ Task(Audit the tests)\n· 3 agents running"
 TRUST_SCREEN = "Quick safety check: Is this a project you created or one you trust?\n❯ 1. Yes, I trust this folder"
+T0 = 1_798_000_000.0                      # the ledger is made at T0; a test's times are offsets
 
 
 def _unit(sid, status="busy", pane_id="%1", at=1000, window=0, pane=0, **rec_fields):
@@ -72,13 +54,94 @@ def _tmux_line(sid, pane_id="%1", cmd="claude", window=0, pane=0):
     return "\t".join([sid, str(window), str(pane), "title", cmd, "120", "40", "0", pane_id, "0"])
 
 
+class Session:
+    """One Claude session: its registry record, and its transcript written line by line."""
+    n = 0
+
+    def __init__(self, ns, name, pane=True, **fields):
+        Session.n += 1
+        self.ns, self.name, self.k = ns, name, 0
+        self.sid = f"{Session.n:08x}-0000-4000-8000-000000000000"
+        self.pane_id = f"%{Session.n}" if pane else None
+        self.rec = {"pid": 7000 + Session.n, "sessionId": self.sid, "cwd": "/srv/app", "name": name,
+                    "kind": "interactive" if pane else "bg", "entrypoint": "cli", "status": "idle",
+                    "statusUpdatedAt": T0 * 1000, "sessions_dir": str(ns.cfg / "sessions"),
+                    "pane_id": self.pane_id, "tmux_session": name if pane else None, **fields}
+        self.path = ns.cfg / "projects" / "-srv-app" / f"{self.sid}.jsonl"
+        self.path.touch()
+        ns.sessions.append(self)
+
+    def status(self, status, at, **kw):
+        self.rec.update(status=status, statusUpdatedAt=(T0 + at) * 1000, **kw)
+        return self
+
+    def line(self, at, **e):
+        self.k += 1
+        stamp = datetime.fromtimestamp(T0 + at, timezone.utc).isoformat().replace("+00:00", "Z")
+        with open(self.path, "a") as f:
+            f.write(json.dumps({"isSidechain": False, "uuid": f"{self.sid}:{self.k}", "timestamp": stamp,
+                                "sessionId": self.sid, **e}, separators=(",", ":")) + "\n")
+        return self
+
+    # what starts or feeds a turn
+    def human(self, at, text="do it"):
+        self.rec["promptedAt"] = (T0 + at) * 1000
+        return self.line(at, type="user", promptSource="typed", origin={"kind": "human"},
+                         message={"role": "user", "content": text})
+
+    def human_mid_turn(self, at, text="and also this"):
+        self.rec["promptedAt"] = (T0 + at) * 1000
+        return self.line(at, type="attachment", attachment={
+            "type": "queued_command", "prompt": text, "commandMode": "prompt", "humanTurn": True,
+            "origin": {"kind": "human"}})
+
+    def task(self, at, task="b1", status="completed"):
+        return self.line(at, type="user", promptSource="system", origin={"kind": "task-notification"}, message={
+            "role": "user", "content": f"<task-notification>\n<task-id>{task}</task-id>\n<status>{status}</status>"
+                                       "\n</task-notification>"})
+
+    def peer(self, at):
+        return self.line(at, type="user", isMeta=True, promptSource="system", origin={"kind": "peer"}, message={
+            "role": "user", "content": "Another Claude session sent a message:\n<agent-message from=\"x\">hi"})
+
+    # what the session does
+    def background(self, at, task="b1"):
+        self.tool(at, "Bash", {"command": "sleep 90", "run_in_background": True})
+        return self.line(at + 0.1, type="user", toolUseResult={"backgroundTaskId": task}, message={
+            "role": "user", "content": [{"type": "tool_result", "tool_use_id": f"tu{self.k}",
+                                         "content": f"Command running in background with ID: {task}"}]})
+
+    def tool(self, at, name, inp):
+        return self.line(at, type="assistant", message={"id": f"msg_{self.sid[:8]}_{self.k}", "stop_reason": "tool_use",
+                         "content": [{"type": "tool_use", "id": f"tu{self.k + 1}", "name": name, "input": inp}]})
+
+    def say(self, at, text, end=True, agents=None, **kw):
+        """The last message of a turn: thinking and text are two lines with one id."""
+        mid = f"msg_{self.sid[:8]}_{self.k}"
+        self.line(at, type="assistant", message={"id": mid, "stop_reason": "end_turn",
+                                                 "content": [{"type": "thinking", "thinking": ""}]})
+        self.line(at, type="assistant", message={"id": mid, "stop_reason": "end_turn",
+                                                 "content": [{"type": "text", "text": text}]}, **kw)
+        return self.over(at + 0.4, agents) if end else self
+
+    def over(self, at, agents=None):
+        self.line(at, type="system", subtype="stop_hook_summary", hookCount=2)
+        return self.line(at, type="system", subtype="turn_duration", durationMs=1000,
+                         **({"pendingBackgroundAgentCount": agents} if agents else {}))
+
+    def api_error(self, at, text, code):
+        return self.line(at, type="assistant", isApiErrorMessage=True, error=code, message={
+            "id": f"syn{self.k}", "model": "<synthetic>", "stop_reason": "stop_sequence",
+            "content": [{"type": "text", "text": text}]})
+
+
 @pytest.fixture
-def cc(monkeypatch):
-    """A cc notifier with a fake phone (.posted), screens, transcripts and alerts."""
-    ns = types.SimpleNamespace(
-        posted=[], deliver=True, screens={}, captures=[], rest={}, dialogs={}, alerts=[],
-        tmux=[], registry=[], agy=([], [], []), faults={},
-    )
+def cc(monkeypatch, tmp_path):
+    """A notifier with a fake phone (.posted), screens, tmux and registry."""
+    ns = types.SimpleNamespace(posted=[], deliver=True, screens={}, captures=[], alerts=[], sessions=[],
+                               units=[], tmux=None, agy=([], [], []), cfg=tmp_path / "cfg")
+    (ns.cfg / "sessions").mkdir(parents=True)
+    (ns.cfg / "projects" / "-srv-app").mkdir(parents=True)
 
     async def fake_post(http, title, priority, tags, body, now, muted_until):
         ns.posted.append((title, priority, tags, body))
@@ -91,187 +154,550 @@ def cc(monkeypatch):
     def fake_check_output(cmd, **kw):
         if isinstance(ns.tmux, Exception):
             raise ns.tmux
-        return "\n".join(ns.tmux)
+        lines = ns.tmux if ns.tmux is not None else [
+            _tmux_line(p["session"], p["pane_id"], window=p["window"], pane=p["pane"]) for p, _r in ns.units
+        ] + [_tmux_line(s.name, s.pane_id) for s in ns.sessions if s.pane_id]
+        return "\n".join(lines)
 
     async def fake_agy_snapshot(max_age=4.0):
         if isinstance(ns.agy, Exception):
             raise ns.agy
         return ns.agy
 
+    def registry(sessions_dir=None):
+        return [json.loads(json.dumps(s.rec)) for s in ns.sessions] + [r for _p, r in ns.units if r]
+
     monkeypatch.setattr(serve, "NTFY_TOPIC", "test-topic")
-    monkeypatch.setattr(serve, "NOTIFY_COOLDOWN_SECS", 0)
+    monkeypatch.setattr(serve, "FLEET_WATCH_SECS", 0)       # tmux at every tick
     monkeypatch.setattr(serve, "_post_ntfy", fake_post)
     monkeypatch.delenv("CLANKER_NTFY_MUTE", raising=False)
     monkeypatch.delenv("CLANKER_AGY_NTFY_MUTE", raising=False)
     monkeypatch.setattr(serve, "capture_pane_tail", fake_capture)
-    monkeypatch.setattr(turns, "claude_rest", lambda rec: ns.rest.get(rec.get("pane_id"), ("done", "All green.")))
-    monkeypatch.setattr(turns, "pending_dialog", lambda rec: ns.dialogs.get(rec.get("pane_id")))
     monkeypatch.setattr(serve, "_sessions_dirs_label", lambda: "test-sessions")
     monkeypatch.setattr(serve, "_raise_alert", lambda **kw: ns.alerts.append(kw))
     monkeypatch.setattr(serve, "_renamed_to", lambda name, live=None: name)
     monkeypatch.setattr(serve.subprocess, "check_output", fake_check_output)
-    monkeypatch.setattr(serve, "read_session_registry", lambda sessions_dir=None: list(ns.registry))
+    monkeypatch.setattr(serve, "read_session_registry", registry)
     monkeypatch.setattr(serve, "_agy_snapshot", fake_agy_snapshot)
-    ns.state = serve._new_cc_monitor_state()
-    ns.agy_state = serve._new_agy_monitor_state()
-    ns.gate = PingGate()
-
-    def step(now, *units):
-        """One cc tick over the given (pane, record) units."""
-        panes = [u[0] for u in units]
-        registry = [u[1] for u in units if u[1] is not None]
-        return asyncio.run(serve._monitor_cc_step(panes, registry, now, ns.state, ns.gate, None, 0.0))
-
-    def tick(now):
-        """One whole notifier tick (snapshot, cc, agy, the gate's due pings) at clock `now`."""
-        return asyncio.run(serve._monitor_tick(
-            ns.state, ns.agy_state, ns.gate, None, 0.0, ns.faults, clock=lambda: now))
-
-    ns.step, ns.tick = step, tick
+    ns.registry = registry
+    ns.session = lambda name, **kw: Session(ns, name, **kw)
     ns.titles = lambda: [p[0] for p in ns.posted]
+    ns.db = str(tmp_path / "pings.db")
+
+    def start(at=0.0):
+        ns.notifier = serve.CcNotifier(pingledger.Ledger(ns.db, now=T0 + at))
+
+    def tick(at):
+        asyncio.run(ns.notifier.tick(None, clock=lambda: T0 + at))
+
+    def until(a, b, step=3.0):
+        while a <= b:
+            tick(a)
+            a += step
+
+    def step(at, *units):
+        ns.units = list(units)
+        tick(at)
+
+    def row(key_like="%"):
+        return [dict(r) for r in ns.notifier.ledger.db.execute(
+            "SELECT * FROM turns WHERE key LIKE ? ORDER BY t_end", (key_like,))]
+
+    ns.start, ns.tick, ns.until, ns.step, ns.rows = start, tick, until, step, row
+    start()
     return ns
 
 
-# ── Behaviour moved out of monitor_sessions, unchanged ──────────────────────
+# ── The operator's message is answered: always one ping ─────────────────────
 
-def test_restart_seeding_never_spams_sessions_already_at_rest(cc):
-    fleet = [
-        _unit("s-idle", "idle", "%1"),
-        _unit("s-dialog", "waiting", "%2", waitingFor="question"),
-        _unit("s-norecord", None, "%3"),
-    ]
-    cc.step(100.0, *fleet)
-    cc.step(200.0, *fleet)
+def test_a_turn_that_ends_with_a_background_command_running_pings(cc):
+    # the cause of 2026-12-23: status `shell` counted as working
+    s = cc.session("a1").status("busy", 1).human(1).background(3)
+    cc.tick(4)
+    assert cc.posted == []
+    s.say(5, "Started it.").status("shell", 5)
+    cc.tick(6)
+    assert cc.posted == [("a1 answered — work goes on", "default", "speech_balloon", "Started it.")]
+    cc.until(9, 90)
+    assert len(cc.posted) == 1                              # once, however long the command runs
+    s.status("busy", 95).task(95).say(97, "It is over.").status("idle", 97)
+    cc.until(98, 120)
+    assert cc.posted[1:] == [("a1 finished — your turn", "default", "robot", "It is over.")]
+
+
+def test_a_turn_that_ends_with_an_agent_running_pings(cc):
+    # the other half of it: with an agent, the status never leaves `busy`
+    s = cc.session("a1").status("busy", 1).human(1)
+    s.say(5, "Agent started.", agents=1)
+    cc.tick(6)
+    assert cc.titles() == ["a1 answered — work goes on"]
+
+
+def test_a_plain_finish_pings_on_the_next_tick(cc):
+    cc.session("a1").human(1).say(5, "All green.").status("idle", 5)
+    cc.tick(6)
+    assert cc.posted == [("a1 finished — your turn", "default", "robot", "All green.")]
+
+
+def test_a_question_carries_its_text_and_high_priority(cc):
+    cc.session("q1").human(1).say(5, "Checks pass.\n**Shall I deploy `v0.7`?** It takes a minute.")
+    cc.tick(6)
+    assert cc.posted == [("q1: asks you", "high", "question", "Shall I deploy v0.7?")]
+
+
+def test_the_card_asks_too_while_other_work_goes_on(cc, monkeypatch):
+    monkeypatch.setenv("CLANKER_DATA", os.path.dirname(cc.db))
+    cards = lambda: {c["session"]: (c["state"], c["substate"], c["detail"])
+                     for c in serve._collect_local_status()[0] if c["session"] in ("q1", "q2", "w1")}
+    monkeypatch.setattr(serve.claude_registry, "read_all", lambda *a: cc.registry())
+    monkeypatch.setattr(serve, "account_fields", lambda *a, **k: {})
+    q = cc.session("q1").status("busy", 1).human(1).background(3).say(5, "Built. Shall I deploy it?").status("shell", 5)
+    cc.session("q2", pane=False).status("busy", 1).human(1).say(5, "Which one do you want?", agents=1)
+    cc.session("w1").status("busy", 1).human(1).background(3).say(5, "Started it.").status("shell", 5)
+    cc.tick(6)
+    asks = ("waiting", "question", "Shall I deploy it?")
+    monkeypatch.setattr(serve, "paneless_sessions", lambda reg, matched, annotate: [
+        {"session": r["name"], "state": serve.record_state(r), "substate": "", "detail": "", **annotate(r)}
+        for r in reg if not r.get("pane_id")])
+    assert cards() == {"q1": asks, "q2": ("waiting", "question", "Which one do you want?"), "w1": ("working", "", "")}
+    q.human(20, "yes").status("busy", 20)                   # answered: it works again, on the next tick
+    cc.tick(21)
+    assert cards()["q1"] == ("working", "", "")
+
+
+def test_a_session_without_a_pane_tells_why_it_rests(cc):
+    done = cc.session("bg", pane=False).human(1).say(5, "All green.").status("idle", 5)
+    asks = cc.session("bg2", pane=False).human(1).say(5, "Shall I deploy it?").status("idle", 5)
+    busy = cc.session("bg3", pane=False).status("busy", 1)
+    assert serve._paneless_rest(done.rec) == {"state": "done", "substate": "", "detail": "All green.", "preview": "All green."}
+    assert (serve._paneless_rest(asks.rec)["state"], serve._paneless_rest(asks.rec)["substate"]) == ("waiting", "question")
+    assert serve._paneless_rest(busy.rec) == {}
+
+
+def test_a_tap_on_a_ping_opens_its_session(cc, monkeypatch):
+    links = []
+
+    async def send(http, title, prio, tags, body, now, muted_until, agent="cc", click=None):
+        links.append((title, click))
+        return True, muted_until
+
+    monkeypatch.setattr(serve, "_send_ntfy", send)
+    monkeypatch.setattr(serve, "BASE_URL", "https://dash.example/")
+    cc.session("a 1").human(1).say(5, "Done.").status("idle", 5)
+    b = cc.session("in the background", pane=False).human(1).say(5, "Done too.").status("idle", 5)
+    cc.tick(6)
+    assert sorted(c for _t, c in links) == ["https://dash.example/#s=a%201", f"https://dash.example/#s=bg-{b.sid[:8]}"]
+    links.clear()
+    for i in range(5):
+        cc.session(f"m{i}").human(11).say(15, "Done.").status("idle", 15)
+    cc.tick(16)
+    assert links == [("5 sessions need you", "https://dash.example/")]
+
+
+def test_the_link_goes_out_as_ntfys_click_header(monkeypatch):
+    seen = []
+
+    class Http:
+        def post(self, url, data=None, headers=None, timeout=None):
+            seen.append(headers)
+            return self
+        async def __aenter__(self):
+            return types.SimpleNamespace(status=200)
+        async def __aexit__(self, *a):
+            return False
+
+    async def token():
+        return ""
+
+    monkeypatch.setattr(serve, "_get_ntfy_token", token)
+    monkeypatch.delenv("CLANKER_NTFY_MUTE", raising=False)
+    for click in ("https://dash.example/#s=a", None):
+        assert asyncio.run(serve._send_ntfy(Http(), "t", "high", "x", "b", 0, 0, click=click))[0]
+    assert seen[0]["Click"] == "https://dash.example/#s=a" and "Click" not in seen[1]
+
+
+def test_the_same_answer_twice_is_two_pings(cc):
+    # the old gate dropped the second one for 4 h as a duplicate
+    s = cc.session("a1").human(1).say(5, "Done.")
+    cc.tick(6)
+    s.human(10).say(12, "Done.")
+    cc.tick(13)
+    assert cc.titles() == ["a1 finished — your turn"] * 2
+
+
+def test_a_claude_bg_session_and_one_outside_tmux_ping(cc):
+    cc.session("night build <x>", pane=False).human(1).say(5, "Built.")
+    cc.tick(6)
+    assert cc.titles() == ["night build x finished — your turn"]
+
+
+def test_a_message_given_to_a_running_turn_makes_it_the_operators(cc):
+    cc.session("a1").status("shell", 1).task(1).human_mid_turn(3).say(5, "Added that too.").status("shell", 5)
+    cc.tick(6)
+    assert cc.titles() == ["a1 answered — work goes on"]
+
+
+def test_no_ping_when_the_operator_has_written_again(cc):
+    s = cc.session("a1").human(1).say(5, "First.", end=False)
+    s.human(6, "wait, also this")                           # queued: the next turn starts at once
+    cc.tick(7)
+    assert cc.posted == [] and [r["status"] for r in cc.rows()] == ["skip"]
+    s.say(9, "Both done.")
+    cc.tick(10)
+    assert [p[3] for p in cc.posted] == ["Both done."]
+
+
+def test_an_interrupted_turn_is_silent(cc):
+    s = cc.session("a1").human(1).tool(2, "Bash", {"command": "x"})
+    s.line(4, type="user", message={"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]})
+    s.status("idle", 4)
+    cc.until(5, 60)
     assert cc.posted == []
 
 
-def test_working_to_idle_debounces_12s_and_rearms(cc):
-    cc.step(100.0, _unit("a1", "busy"))
-    cc.rest["%1"] = ("done", "build ok")
-    cc.step(105.0, _unit("a1", "idle", at=2000))
-    cc.step(116.0, _unit("a1", "idle", at=2000))            # still under 12s
+def test_a_local_command_is_no_turn_of_the_operator(cc):
+    s = cc.session("a1").status("shell", 1)
+    s.line(1, type="user", message={"role": "user", "content": "<command-name>/model</command-name>"})
+    s.line(1, type="user", message={"role": "user", "content": "<local-command-stdout>Set model</local-command-stdout>"})
+    s.task(5).say(6, "Still running.").status("shell", 6)
+    cc.until(7, 40)
     assert cc.posted == []
-    cc.step(117.0, _unit("a1", "idle", at=2000))            # crosses 12s: fires once
-    assert cc.posted == [(FINISHED.format("a1"), "default", "robot", "build ok")]
-    cc.step(140.0, _unit("a1", "idle", at=2000))
+
+
+# ── Dialogs, errors, limits ─────────────────────────────────────────────────
+
+def test_a_dialog_pings_at_once_with_its_question(cc):
+    s = cc.session("d1").human(1).tool(3, "AskUserQuestion", {"questions": [{"question": "Red or blue?"}]})
+    s.status("waiting", 3, waitingFor="input needed")
+    cc.tick(4)
+    assert cc.posted == [("d1: decision needed", "max", "warning", "Red or blue?")]
+    cc.until(7, 60)
     assert len(cc.posted) == 1
-    # works again (a background shell counts as working), finishes a second turn: re-armed
-    cc.step(150.0, _unit("a1", "shell", at=3000))
-    cc.rest["%1"] = ("done", "deploy ok")
-    cc.step(155.0, _unit("a1", "idle", at=4000))
-    cc.step(168.0, _unit("a1", "idle", at=4000))
-    assert len(cc.posted) == 2 and cc.posted[1][3] == "deploy ok"
+    s.status("waiting", 61)                                 # answered, and the next one opened between two ticks
+    cc.tick(62)
+    assert len(cc.posted) == 2
 
 
-def test_a_brief_pause_between_tool_calls_never_pings(cc):
-    cc.step(100.0, _unit("a1", "busy"))
-    cc.step(105.0, _unit("a1", "idle", at=2000))
-    cc.step(110.0, _unit("a1", "busy", at=3000))            # back to work inside the debounce
-    cc.step(120.0, _unit("a1", "busy", at=3000))
-    cc.step(140.0, _unit("a1", "busy", at=3000))
+def test_a_dialog_whose_text_is_not_written_yet_waits_4_seconds_at_most(cc):
+    s = cc.session("d1").human(1).status("waiting", 3, waitingFor="permission prompt")
+    cc.tick(4)
+    assert cc.posted == []
+    cc.tick(8)
+    assert cc.posted == [("d1: decision needed", "max", "warning", "waiting for: permission prompt")]
+
+
+def test_an_api_error_and_a_usage_limit_ping(cc):
+    cc.session("e1").human(1).api_error(3, "API Error: 529 overloaded", "server_error").over(3)
+    cc.session("l1").status("idle", 3).task(1).api_error(3, "You've hit your weekly limit · resets 12am (UTC)", "rate_limit").over(3)
+    cc.tick(4)
+    assert sorted(cc.posted) == [
+        ("e1: erroring", "high", "rotating_light", "API Error: 529 overloaded"),
+        ("l1: usage limit hit", "default", "hourglass_flowing_sand", "You've hit your weekly limit · resets 12am (UTC)")]
+
+
+def test_the_same_limit_at_every_wake_pings_once(cc):
+    s = cc.session("l1").status("shell", 1)
+    for at in (1, 20, 40):
+        s.task(at).api_error(at + 1, "You've hit your weekly limit · resets 12am (UTC)", "rate_limit").over(at + 1)
+        cc.tick(at + 2)
+    assert len(cc.posted) == 1
+
+
+# ── Wakes: silence, unless the operator is needed or all is over ────────────
+
+def test_wakes_that_go_on_by_themselves_are_silent(cc):
+    s = cc.session("w1").status("shell", 1)
+    for at in range(10, 200, 20):
+        s.status("busy", at).task(at).say(at + 2, "The next part runs. Nothing is waiting on you.").status("shell", at + 2)
+        cc.until(at + 3, at + 18)
+    assert cc.posted == [] and {r["reason"] for r in cc.rows()} == {"it goes on by itself"}
+
+
+def test_a_wake_that_needs_the_operator_pings_once_per_question(cc):
+    s = cc.session("w1").status("busy", 1)
+    said = ["The tests run.\n\n**Waiting on you:** \"approve GC-005\".", "One more part is done. GC-005 still needs your approval.",
+            "May I move the 62 GB disk to the SSD?\n\nThe rest goes on."]
+    for i, text in enumerate(said):
+        s.peer(10 * i + 1).say(10 * i + 3, text, agents=2)
+        cc.tick(10 * i + 4)
+    assert [p[3] for p in cc.posted] == ['Waiting on you: "approve GC-005".', "May I move the 62 GB disk to the SSD?"]
+    s.human(50, "no").say(52, "Fine.", agents=2)
+    s.peer(60).say(62, "GC-005 still needs your approval.", agents=2)     # they wrote since: ask again
+    cc.until(53, 63, 10)
+    assert cc.titles()[-1] == "w1: asks you"
+
+
+def test_the_end_of_all_work_waits_until_it_is_the_end(cc):
+    s = cc.session("w1").status("busy", 1).task(1).say(3, "Part one is in.").status("idle", 3)
+    cc.tick(5)
+    s.status("busy", 8).task(8, "b2").say(10, "All parts are in.").status("idle", 10)
+    cc.until(11, 40)
+    assert [p[3] for p in cc.posted] == ["All parts are in."]
+
+
+def test_a_peers_message_to_a_session_at_rest_is_silent(cc):
+    cc.session("p1").peer(1).say(3, "Told them.").status("idle", 3)
+    cc.until(4, 40)
     assert cc.posted == []
 
 
-def test_a_question_in_the_last_message_is_asks_you(cc):
-    cc.step(100.0, _unit("q1", "busy"))
-    cc.rest["%1"] = ("waiting", "Should I push the branch?")
-    cc.step(105.0, _unit("q1", "idle", at=2000))
-    cc.step(118.0, _unit("q1", "idle", at=2000))
-    assert cc.posted == [("q1: asks you", "high", "question", "Should I push the branch?")]
-
-
-def test_an_unwritten_turn_holds_the_ping_until_it_is_written_or_45s(cc):
-    cc.step(100.0, _unit("f1", "busy", "%1"), _unit("f2", "busy", "%2"))
-    cc.rest["%1"] = cc.rest["%2"] = ("waiting", "your message has no reply yet")
-    idle = [_unit("f1", "idle", "%1", at=2000), _unit("f2", "idle", "%2", at=2000)]
-    cc.step(110.0, *idle)
-    cc.step(130.0, *idle)                                   # past 12s, still held
+def test_a_stop_hook_that_sends_the_turn_back_is_not_an_end(cc):
+    s = cc.session("h1").human(1).say(3, "Done, I think.", end=False)
+    s.line(4, type="user", isMeta=True, message={"role": "user", "content": "Stop hook feedback:\nno evidence"})
+    cc.tick(5)
     assert cc.posted == []
-    cc.rest["%1"] = ("waiting", "Approve deploy?")          # f1's transcript is flushed
-    cc.step(135.0, *idle)
-    assert cc.posted == [("f1: asks you", "high", "question", "Approve deploy?")]
-    cc.step(110.0 + serve.NOTIFY_FLUSH_SECS, *idle)         # f2: the hold ends, the ping is never lost
-    assert len(cc.posted) == 2 and cc.posted[1][0] == FINISHED.format("f2")
+    s.say(9, "Done, 12 passed.")
+    cc.tick(10)
+    assert [p[3] for p in cc.posted] == ["Done, 12 passed."]
 
 
-def test_the_hold_reads_the_real_transcript(cc, monkeypatch, tmp_path):
-    # no fake classifier: the registry record points at a transcript on disk
-    monkeypatch.setattr(turns, "claude_rest", _REAL_CLAUDE_REST)
-    sdir, proj = tmp_path / "sessions", tmp_path / "projects" / "-srv-app"
-    sdir.mkdir()
-    proj.mkdir(parents=True)
-    log_path = proj / "sid-1.jsonl"
-
-    def entry(kind, content):
-        with open(log_path, "a") as f:
-            f.write(json.dumps({"type": kind, "message": {"content": content}}) + "\n")
-
-    entry("user", "run the deploy checks")
-    fields = {"sessionId": "sid-1", "sessions_dir": str(sdir), "cwd": "/srv/app"}
-    cc.step(100.0, _unit("t1", "busy", **fields))
-    cc.step(105.0, _unit("t1", "idle", at=2000, **fields))
-    cc.step(120.0, _unit("t1", "idle", at=2000, **fields))  # past 12s: the reply is not written yet
+def test_a_turn_without_the_turn_duration_line_still_pings(cc):
+    # Claude Code has a setting for that line, and its format is not ours
+    cc.session("n1").human(1).say(3, "Done.", end=False).status("idle", 3)
+    cc.until(4, 21)
     assert cc.posted == []
-    entry("assistant", [{"type": "text", "text": "Checks pass.\nShall I deploy to production?"}])
-    cc.step(125.0, _unit("t1", "idle", at=2000, **fields))
-    assert cc.posted == [("t1: asks you", "high", "question", "Shall I deploy to production?")]
+    cc.tick(24)
+    assert cc.titles() == ["n1 finished — your turn"]
 
 
-def test_a_rename_in_place_rekeys_without_a_false_vanish(cc, monkeypatch):
-    cc.step(100.0, _unit("old-cc", "busy"))
-    monkeypatch.setattr(serve, "_renamed_to",
-                        lambda name, live=None: "new-cc" if name == "old-cc" else name)
-    cc.rest["%1"] = ("done", "renamed done")
-    cc.step(105.0, _unit("new-cc", "idle", at=2000))
-    assert cc.posted == []                                  # no "vanished mid-work"
-    cc.step(120.0, _unit("new-cc", "idle", at=2000))        # the episode went on under the new name
-    assert cc.posted == [(FINISHED.format("new-cc"), "default", "robot", "renamed done")]
-    assert "old-cc" not in cc.state["prev_state"]
+# ── Nothing is lost: restart, outage, odd data ──────────────────────────────
+
+def test_a_restart_catches_up_and_repeats_nothing(cc):
+    a, b = cc.session("a1").human(1).say(3, "Before."), cc.session("b1").human(1)
+    cc.tick(4)
+    assert cc.titles() == ["a1 finished — your turn"]
+    b.say(20, "Finished while the dashboard was down.")     # nobody looks
+    d = cc.session("d1").human(18).tool(22, "Bash", {"command": "rm x", "description": "Remove x"})
+    d.status("waiting", 22, waitingFor="permission prompt")
+    cc.start()
+    cc.until(60, 80)
+    assert sorted(p[3] for p in cc.posted) == ["Bash: Remove x", "Before.", "Finished while the dashboard was down."]
+
+
+def test_the_wait_of_a_wake_survives_a_restart(cc):
+    s = cc.session("a1").task(1).say(3, "All over.").status("idle", 3)
+    cc.tick(5)                                              # settling
+    cc.start()
+    cc.until(30, 40)
+    assert [p[3] for p in cc.posted] == ["All over."] and s
+
+
+def test_a_session_that_ends_with_its_last_turn_still_pings(cc):
+    s = cc.session("a1", pane=False).human(1)
+    cc.tick(2)
+    s.say(3, "Last words.")
+    cc.sessions.clear()                                     # the process is gone before the next look
+    cc.tick(5)
+    assert [p[3] for p in cc.posted] == ["Last words."]
+
+
+def test_old_turns_are_not_news(cc):
+    s = cc.session("a1").human(-500).say(-400, "Yesterday.").status("idle", -400)
+    cc.until(1, 40)
+    assert cc.posted == [] and cc.rows() == []
+    s.human(50).say(52, "Today.")
+    cc.tick(53)
+    assert [p[3] for p in cc.posted] == ["Today."]
+
+
+def test_an_outage_delays_pings_and_loses_none(cc):
+    cc.deliver = False
+    s = cc.session("a1").human(1).say(3, "Done.")
+    cc.until(4, 600, 10)
+    assert len(cc.posted) > 10                              # no last try
+    cc.posted.clear()
+    cc.start()                                              # and a restart in the middle of it
+    cc.deliver = True
+    cc.until(640, 660, 10)
+    assert cc.titles() == ["a1 finished — your turn"]
+    assert cc.rows()[0]["status"] == "sent" and s
+
+
+def test_an_undelivered_ping_is_dropped_once_the_operator_wrote(cc):
+    cc.deliver = False
+    s = cc.session("a1").human(1).say(3, "Done.")
+    cc.tick(4)
+    s.human(10, "next")
+    cc.tick(11)
+    cc.deliver, cc.posted[:] = True, []
+    cc.tick(60)
+    assert cc.posted == [] and cc.rows()[0]["status"] == "dropped"
+
+
+def test_many_at_once_are_one_ping(cc):
+    for i in range(6):
+        cc.session(f"m{i}").human(1).say(3, f"done {i}")
+    cc.tick(4)
+    assert cc.titles() == ["6 sessions need you"] and "m5 finished — your turn: done 5" in cc.posted[0][3]
+    assert [r["status"] for r in cc.rows()] == ["sent"] * 6
+
+
+def test_a_line_that_is_still_being_written_waits(cc):
+    s = cc.session("a1").human(1)
+    s.say(3, "Done.", end=False)
+    whole = s.path.read_text()
+    s.path.write_text(whole[:-20])
+    cc.tick(4)
+    s.path.write_text(whole)
+    s.over(5)
+    cc.tick(6)
+    assert [p[3] for p in cc.posted] == ["Done."]
+
+
+def test_odd_lines_and_a_broken_session_do_not_stop_the_rest(cc, monkeypatch, caplog):
+    bad, good = cc.session("bad").human(1), cc.session("good").human(1)
+    with open(good.path, "a") as f:
+        f.write('{"type":"user"\n["type":"user"]\n"\"type\":\"user\""\n')
+    good.line(2, type="assistant", message={"id": "x", "content": 5})
+    real = serve.ccpings.Watcher._session
+    monkeypatch.setattr(serve.ccpings.Watcher, "_session", lambda self, p, sid, name, *a, **k:
+                        1 / 0 if name == "bad" and cc.broken else real(self, p, sid, name, *a, **k))
+    cc.broken = True
+    bad.say(3, "From bad.")
+    good.say(3, "From good.")
+    with caplog.at_level(logging.WARNING, logger="clanker.serve"):
+        cc.until(4, 12)
+    assert [p[3] for p in cc.posted] == ["From good."]
+    assert len([r for r in caplog.records if "turns of bad" in r.getMessage() and r.exc_info]) == 1
+    cc.broken = False                                       # the fault clears: nothing was lost
+    cc.tick(20)
+    assert [p[3] for p in cc.posted] == ["From good.", "From bad."]
+
+
+def test_a_claude_p_run_does_not_ping(cc):
+    cc.session("probe", pane=False, entrypoint="sdk-cli").human(1).say(3, "ok")
+    cc.until(4, 40)
+    assert cc.posted == []
+
+
+def test_the_operators_mute_and_a_missing_topic(cc, monkeypatch):
+    monkeypatch.setenv("CLANKER_NTFY_MUTE", "your turn|fanned out")
+    s = cc.session("m1").human(1).say(3, "Done.")
+    cc.tick(4)
+    s.human(10).say(12, "Ship it?")
+    cc.tick(13)
+    assert cc.titles() == ["m1: asks you"]
+    monkeypatch.setattr(serve, "NTFY_TOPIC", "")
+    s.human(20).say(22, "Ship that?")
+    cc.tick(23)
+    assert len(cc.posted) == 1 and [r["status"] for r in cc.rows()] == ["dropped", "sent", "dropped"]
+
+
+# ── The watchdog ────────────────────────────────────────────────────────────
+
+def _watch(cc, at):
+    told, alerts, gone = [], [], []
+    import turns
+    new = pingledger.watch(cc.notifier.ledger, cc.registry(), T0 + at, turns.transcript_path,
+                           lambda t, b: told.append(b) or True, lambda *a, **k: alerts.append(a), gone.append)
+    return new, told, alerts, gone
+
+
+def test_the_watchdog_is_silent_while_all_is_well(cc):
+    cc.session("a1").human(1).say(3, "Done.").status("idle", 3)
+    cc.session("w1").human(1).task(5).say(7, "Goes on.").status("shell", 7)
+    cc.until(4, 400, 20)
+    assert _watch(cc, 401) == ([], [], [], ["pings-missed"])
+
+
+def test_the_watchdog_finds_a_turn_that_the_notifier_did_not_see(cc, monkeypatch):
+    monkeypatch.setattr(serve.ccpings.turnwatch, "feed", lambda st, e: [])         # blind: the format changed
+    s = cc.session("a1").human(1).say(3, "Done.").status("idle", 3)
+    w = cc.session("w1").status("busy", 1).task(1).say(3, "Shall I?", agents=1)     # its status tells nothing
+    os.utime(s.path, (T0 + 3, T0 + 3))
+    os.utime(w.path, (T0 + 3, T0 + 3))
+    cc.until(4, 200, 20)
+    new, told, alerts, _ = _watch(cc, 201)
+    assert [n[1] for n in new] == ["a1", "w1"] and "a1: answered you" in told[0]
+    assert alerts[0][:2] == ("pings-missed", "critical")
+    new, told, alerts, _ = _watch(cc, 261)
+    assert new == [] and told == [] and alerts              # told once; the alert stays
+
+
+def test_the_watchdog_finds_a_dead_notifier_and_an_undelivered_ping(cc):
+    cc.deliver = False
+    cc.session("a1").human(1).say(3, "Done.").status("idle", 3)
+    cc.tick(4)
+    assert _watch(cc, 100)[0] == []
+    new = _watch(cc, 400)[0]
+    assert [(n[1], n[2].split(" for ")[0]) for n in new] == [
+        ("notifier", "the notifier has not run"), ("a1", '"a1 finished — your turn" is not delivered after 1 tries')]
+
+
+def test_alert_check_runs_the_watchdog_from_outside(monkeypatch, tmp_path):
+    import alerts
+    import claude_registry
+    monkeypatch.setenv("CLANKER_DATA", str(tmp_path))
+    monkeypatch.setattr(alerts, "ALERTS_DIR", str(tmp_path / "alerts"))
+    monkeypatch.setattr(claude_registry, "read_all", lambda sl=None: [])
+    sent = []
+    monkeypatch.setattr(alerts, "_ntfy", lambda t, b, **k: sent.append(t) or True)
+    assert alerts.check_pings() == [] and not os.path.exists(tmp_path / "pings.db")   # no notifier here
+    pingledger.Ledger(now=T0).close()
+    assert [m[1] for m in alerts.check_pings(now=T0 + 1000)] == ["notifier"]
+    assert sent == ["clanker: a ping was missed"] and os.path.exists(tmp_path / "alerts" / "pings-missed.json")
+
+
+# ── The fleet watch: what no transcript tells ───────────────────────────────
+
+def test_a_rename_in_place_makes_no_false_vanish_and_pings_under_the_new_name(cc, monkeypatch):
+    s = cc.session("old-cc").status("busy", 1).human(1)
+    cc.tick(2)
+    monkeypatch.setattr(serve, "_renamed_to", lambda name, live=None: "new-cc" if name == "old-cc" else name)
+    s.name = "new-cc"                                       # tmux says so; the record keeps the old name
+    s.say(5, "Renamed and done.").status("idle", 5)
+    cc.tick(6)
+    assert cc.titles() == ["new-cc finished — your turn"]
+
+
+def test_tmux_is_asked_less_often_than_the_transcripts(cc, monkeypatch):
+    monkeypatch.setattr(serve, "FLEET_WATCH_SECS", 6)
+    reads, real = [], serve._monitor_local_snapshot
+    monkeypatch.setattr(serve, "_monitor_local_snapshot", lambda: reads.append(1) or real())
+    s = cc.session("a1").human(1)
+    cc.tick(2)
+    s.say(4, "Done.")
+    cc.tick(5)
+    assert cc.titles() == ["a1 finished — your turn"] and len(reads) == 1
+    cc.tick(8)
+    assert len(reads) == 2
 
 
 def test_a_session_that_vanishes_mid_work_alerts_single_and_aggregate(cc):
-    cc.step(100.0, _unit("crash", "busy", "%1"), _unit("resting", "idle", "%2"))
+    cc.step(100.0, _unit("crash", "busy", "%901"), _unit("resting", "idle", "%902"))
     cc.step(105.0)
     assert cc.posted == [("crash vanished mid-work", "high", "skull",
                           "tmux pane(s) disappeared while working: crash")]
-    cc.step(200.0, _unit("w1", "busy", "%1"), _unit("w2", "shell", "%2"))
+    cc.step(200.0, _unit("w1", "busy", "%901"), _unit("w2", "shell", "%902"))
     cc.step(205.0)
     assert cc.posted[1][0] == "2 sessions vanished mid-work"
     assert "w1" in cc.posted[1][3] and "w2" in cc.posted[1][3]
-    assert cc.state["prev_state"] == {} and cc.state["waiting_since"] == {}
+    assert cc.notifier.state["prev_state"] == {}
 
 
-def test_fan_out_pings_once_per_working_episode(cc):
-    cc.step(100.0, _unit("fan", "idle"))                    # seeded at rest
-    cc.screens["fan:0.0"] = AGENTS_SCREEN
-    cc.step(110.0, _unit("fan", "busy", at=2000))
+def test_fan_out_pings_once_per_working_episode_and_not_after_a_restart(cc):
+    cc.screens["fan:0.0"] = cc.screens["boot:0.0"] = AGENTS_SCREEN
+    boot = _unit("boot", "busy", "%902")
+    cc.step(100.0, _unit("fan", "idle", "%901"), boot)
+    cc.step(110.0, _unit("fan", "busy", "%901"), boot)
     assert cc.posted == [("fan: 3 agent(s) fanned out", "low", "gear", "⏺ Task(Audit the tests)")]
-    cc.step(115.0, _unit("fan", "busy", at=2000))
-    cc.step(145.0, _unit("fan", "busy", at=2000))
-    assert len(cc.posted) == 1                              # once per episode
-    cc.step(150.0, _unit("fan", "idle", at=3000))
-    cc.step(165.0, _unit("fan", "idle", at=3000))
-    assert cc.titles()[1] == FINISHED.format("fan")
-    cc.step(170.0, _unit("fan", "busy", at=4000))           # a new working episode fans out again
-    assert cc.titles()[2] == "fan: 3 agent(s) fanned out"
+    cc.step(145.0, _unit("fan", "busy", "%901"), boot)
+    assert len(cc.posted) == 1 and cc.captures == ["fan:0.0"]
+    cc.step(150.0, _unit("fan", "idle", "%901"), boot)
+    cc.step(170.0, _unit("fan", "busy", "%901"), boot)
+    assert cc.titles() == ["fan: 3 agent(s) fanned out"] * 2
 
 
-def test_fan_out_reads_the_screen_at_most_every_30s_and_not_after_a_restart(cc):
-    cc.screens["boot:0.0"] = AGENTS_SCREEN
-    cc.step(100.0, _unit("boot", "busy"))                   # first seen working: its fan-out is old news
-    cc.step(140.0, _unit("boot", "busy"))
+def test_a_muted_fan_out_costs_no_screen_read(cc, monkeypatch):
+    monkeypatch.setenv("CLANKER_NTFY_MUTE", "fanned out")
+    cc.screens["fan:0.0"] = AGENTS_SCREEN
+    cc.step(100.0, _unit("fan", "idle", "%901"))
+    cc.step(110.0, _unit("fan", "busy", "%901"))
     assert cc.posted == [] and cc.captures == []
-    cc.step(200.0, _unit("slow", "idle", "%2"))
-    cc.captures.clear()
-    for now in (210.0, 215.0, 220.0, 235.0):                # working, no agents on screen
-        cc.step(now, _unit("slow", "busy", "%2", at=2000))
-    assert cc.captures == ["slow:0.0"]                      # one read in 30s
-    cc.step(241.0, _unit("slow", "busy", "%2", at=2000))
-    assert cc.captures == ["slow:0.0"] * 2
 
 
 def test_parked_trust_dialog_panes_aggregate_into_one_ping(cc):
-    fleet = [_unit("p1", None, "%1"), _unit("p2", None, "%2")]
+    fleet = [_unit("p1", None, "%901"), _unit("p2", None, "%902")]
     cc.step(100.0, *fleet)                                  # claude panes without a record, not parked
     cc.screens["p1:0.0"] = cc.screens["p2:0.0"] = TRUST_SCREEN
     cc.step(131.0, *fleet)                                  # the next screen check (30s) sees the dialog
@@ -284,111 +710,26 @@ def test_parked_trust_dialog_panes_aggregate_into_one_ping(cc):
     assert "clanker tmux accept-trust" in body and "p1, p2" in body
     cc.step(300.0, *fleet)
     assert len(cc.posted) == 1                              # once
-    # a record appears (trust accepted): no longer parked
-    cc.step(305.0, _unit("p1", "busy", "%1"), _unit("p2", None, "%2"))
-    assert cc.state["parked"] == {"p2"}
+    cc.step(305.0, _unit("p1", "busy", "%901"), _unit("p2", None, "%902"))
+    assert cc.notifier.state["parked"] == {"p2"}            # a record appears: no longer parked
 
 
-def test_a_pane_already_parked_at_a_restart_is_not_pinged(cc):
-    cc.screens["p1:0.0"] = TRUST_SCREEN
-    cc.step(100.0, _unit("p1", None))
-    cc.step(100.0 + serve.PARKED_AGGREGATE_SECS + 60, _unit("p1", None))
-    assert cc.posted == [] and cc.state["parked"] == {"p1"}
-
-
-def test_the_registry_and_vocabulary_watches_run_in_the_step(cc):
-    fleet = [_unit("n1", None, "%1"), _unit("n2", None, "%2"), _unit("n3", None, "%3")]
+def test_the_registry_and_vocabulary_watches_run_in_the_tick(cc, monkeypatch, caplog):
+    fleet = [_unit("n1", None, "%901"), _unit("n2", None, "%902"), _unit("n3", None, "%903")]
     cc.step(100.0, *fleet)
     cc.step(100.0 + serve.REGISTRY_LOSS_GRACE_SECS + 1, *fleet)
     assert [a["alert_id"] for a in cc.alerts] == ["session-state-source-lost"]
-    # an unknown status value: alerted, and treated as working, never as at rest
-    cc.step(300.0, _unit("v1", "compacting", "%4"))
+    cc.step(300.0, _unit("v1", "compacting", "%904"))
     assert cc.alerts[-1]["alert_id"] == "session-state-vocabulary-drift"
-    assert cc.state["prev_state"]["v1"] == "working"
-    cc.step(305.0, _unit("v1", "idle", "%4", at=2000))
-    cc.step(320.0, _unit("v1", "idle", "%4", at=2000))
-    assert cc.titles() == [FINISHED.format("v1")]           # it still pings when it settles
+    # a watch that raises is logged, and the pings go on
+    monkeypatch.setattr(serve, "_registry_watch", lambda *a, **k: 1 / 0)
+    cc.session("s1").human(301).say(303, "Fine.")
+    with caplog.at_level(logging.WARNING, logger="clanker.serve"):
+        cc.step(304.0)
+    assert "s1 finished — your turn" in cc.titles() and any(r.exc_info for r in caplog.records)
 
 
-def test_the_operators_mute_is_honoured_by_title(cc, monkeypatch):
-    # the planned setting: only fan-outs are muted, a finished turn is delivered
-    monkeypatch.setenv("CLANKER_NTFY_MUTE", "fanned out")
-    cc.step(100.0, _unit("m1", "idle"))
-    cc.screens["m1:0.0"] = AGENTS_SCREEN
-    cc.step(110.0, _unit("m1", "busy", at=2000))
-    cc.step(150.0, _unit("m1", "idle", at=3000))
-    cc.step(165.0, _unit("m1", "idle", at=3000))
-    assert cc.titles() == [FINISHED.format("m1")]
-    # the setting of 2026-11-18: finished turns are muted too, a dialog still gets through
-    monkeypatch.setenv("CLANKER_NTFY_MUTE", "your turn|fanned out")
-    cc.step(170.0, _unit("m1", "busy", at=4000))
-    cc.rest["%1"] = ("done", "another turn")
-    cc.step(175.0, _unit("m1", "idle", at=5000))
-    cc.step(190.0, _unit("m1", "idle", at=5000))
-    assert len(cc.posted) == 1
-    cc.step(195.0, _unit("m1", "busy", at=6000))
-    cc.dialogs["%1"] = "Ship it?"
-    cc.step(200.0, _unit("m1", "waiting", at=7000, waitingFor="question"))
-    cc.step(215.0, _unit("m1", "waiting", at=7000, waitingFor="question"))
-    assert cc.titles()[1:] == ["m1: decision needed"]
-
-
-def test_without_a_topic_nothing_is_sent_and_the_episode_still_closes(cc, monkeypatch):
-    monkeypatch.setattr(serve, "NTFY_TOPIC", "")
-    cc.step(100.0, _unit("n1", "busy"))
-    cc.step(105.0, _unit("n1", "idle", at=2000))
-    cc.step(120.0, _unit("n1", "idle", at=2000))
-    cc.step(125.0)
-    assert cc.posted == [] and cc.captures == []
-
-
-def test_the_cooldown_holds_a_second_finished_ping_but_not_a_dialog(cc, monkeypatch):
-    monkeypatch.setattr(serve, "NOTIFY_COOLDOWN_SECS", 600)
-    cc.step(1000.0, _unit("c1", "busy"))
-    cc.step(1005.0, _unit("c1", "idle", at=2000))
-    cc.step(1020.0, _unit("c1", "idle", at=2000))
-    assert len(cc.posted) == 1
-    cc.step(1030.0, _unit("c1", "busy", at=3000))
-    cc.rest["%1"] = ("done", "second turn")
-    cc.step(1035.0, _unit("c1", "idle", at=4000))
-    cc.step(1050.0, _unit("c1", "idle", at=4000))
-    assert len(cc.posted) == 1                              # inside the cooldown
-    cc.step(1055.0, _unit("c1", "busy", at=5000))
-    cc.dialogs["%1"] = "Delete the branch?"
-    cc.step(1060.0, _unit("c1", "waiting", at=6000, waitingFor="question"))
-    cc.step(1075.0, _unit("c1", "waiting", at=6000, waitingFor="question"))
-    assert cc.titles()[1:] == ["c1: decision needed"]       # as agy: urgency is not throttled
-
-
-def test_a_burst_goes_out_as_one_aggregate_and_a_failed_ping_is_retried(cc):
-    names = [f"b{i}" for i in range(6)]
-    cc.tmux = [_tmux_line(n, f"%{i + 1}") for i, n in enumerate(names)]
-    cc.registry = [_unit(n, "busy", f"%{i + 1}")[1] for i, n in enumerate(names)]
-    cc.tick(100.0)
-    for i, n in enumerate(names):
-        cc.rest[f"%{i + 1}"] = ("done", f"{n} done")
-    cc.registry = [_unit(n, "idle", f"%{i + 1}", at=2000)[1] for i, n in enumerate(names)]
-    cc.tick(105.0)
-    cc.tick(118.0)
-    assert cc.titles() == [FINISHED.format(n) for n in names[:4]]      # the burst cap
-    cc.tick(118.0 + cc.gate.window_s)
-    assert cc.posted[4][0] == "2 sessions need you" and "b4: b4 done" in cc.posted[4][3]
-    assert set(cc.state["last_ping"]) == set(names)
-    # a delivery that fails is tried again by the tick's due pass
-    cc.tmux, cc.posted[:] = [_tmux_line("r1", "%9")], []
-    cc.registry = [_unit("r1", "busy", "%9")[1]]
-    cc.tick(1000.0)
-    cc.registry = [_unit("r1", "idle", "%9", at=3000)[1]]
-    cc.tick(1005.0)
-    cc.deliver = False
-    cc.tick(1018.0)
-    assert cc.titles() == [FINISHED.format("r1")] and "r1" not in cc.state["last_ping"]
-    cc.deliver = True
-    cc.tick(1018.0 + cc.gate.retry_after_s)
-    assert cc.titles() == [FINISHED.format("r1")] * 2 and cc.state["last_ping"]["r1"] == 1048.0
-
-
-# ── 1. A failed tmux read is not an empty fleet ─────────────────────────────
+# ── A failed tmux read is not an empty fleet ────────────────────────────────
 
 TMUX_CMD = ["tmux", "list-panes", "-a"]
 
@@ -419,44 +760,18 @@ def test_list_panes_other_callers_still_get_a_list(cc):
         assert serve.list_panes() == []
 
 
-def test_a_failed_tmux_read_freezes_the_state_and_loses_no_ping(cc):
-    cc.tmux = [_tmux_line("work", "%1"), _tmux_line("rest", "%2")]
-    cc.registry = [_unit("work", "busy", "%1")[1], _unit("rest", "idle", "%2")[1]]
-    cc.tick(100.0)
+def test_a_failed_tmux_read_freezes_the_fleet_and_holds_up_no_ping(cc):
+    s = cc.session("work").status("busy", 1).human(1)
+    cc.tick(2)
     cc.tmux = subprocess.TimeoutExpired(TMUX_CMD, 5)
-    cc.tick(105.0)
-    cc.tick(110.0)
-    assert cc.posted == []                                  # no false "vanished mid-work"
-    assert cc.state["prev_state"] == {"work": "working", "rest": "waiting"}
-    # tmux answers again; the session that was working has finished meanwhile
-    cc.tmux = [_tmux_line("work", "%1"), _tmux_line("rest", "%2")]
-    cc.rest["%1"] = ("done", "finished during the outage")
-    cc.registry = [_unit("work", "idle", "%1", at=2000)[1], _unit("rest", "idle", "%2")[1]]
-    cc.tick(115.0)
-    cc.tick(128.0)
-    assert cc.posted == [(FINISHED.format("work"), "default", "robot", "finished during the outage")]
-
-
-def test_a_frozen_step_keeps_a_running_debounce(cc):
-    cc.step(100.0, _unit("d1", "busy"))
-    cc.step(105.0, _unit("d1", "idle", at=2000))
-    asyncio.run(serve._monitor_cc_step(None, [], 110.0, cc.state, cc.gate, None, 0.0))
-    assert cc.state["waiting_since"] == {"d1": 105.0} and cc.posted == []
-    cc.step(117.0, _unit("d1", "idle", at=2000))
-    assert cc.titles() == [FINISHED.format("d1")]
-
-
-def test_no_tmux_server_is_a_true_empty_fleet(cc):
-    cc.tmux = [_tmux_line("w1", "%1"), _tmux_line("w2", "%2")]
-    cc.registry = [_unit("w1", "busy", "%1")[1], _unit("w2", "busy", "%2")[1]]
-    cc.tick(100.0)
+    s.say(5, "Finished during the outage.").status("idle", 5)
+    cc.tick(6)
+    assert cc.titles() == ["work finished — your turn"]     # no "vanished mid-work"; the turn needs no tmux
+    assert cc.notifier.state["prev_state"] == {"work": "working"}
     cc.tmux = subprocess.CalledProcessError(1, TMUX_CMD, stderr="no server running on /tmp/tmux-1000/default\n")
-    cc.registry = []
-    cc.tick(105.0)
-    assert cc.titles() == ["2 sessions vanished mid-work"]  # the freeze never hides a dead tmux
+    cc.tick(9)
+    assert cc.titles()[1:] == ["work vanished mid-work"]    # the freeze never hides a dead tmux
 
-
-# ── 2. Two claude panes in one tmux session ─────────────────────────────────
 
 def test_cc_rows_reduce_a_session_to_its_most_urgent_pane():
     def rows(*units):
@@ -466,9 +781,9 @@ def test_cc_rows_reduce_a_session_to_its_most_urgent_pane():
     assert [(r["name"], r["state"], r["pane"]["pane_id"]) for r in one] == [("solo", "waiting", "%1")]
     # a dialog outranks a working pane, which outranks a pane at rest, which outranks no record
     r = rows(_unit("duo", "busy", "%1"), _unit("duo", "waiting", "%2", pane=1), _unit("duo", "idle", "%3", pane=2))
-    assert len(r) == 1 and (r[0]["state"], r[0]["pane"]["pane_id"], r[0]["dialog"]) == ("waiting", "%2", True)
+    assert len(r) == 1 and (r[0]["state"], r[0]["pane"]["pane_id"]) == ("waiting", "%2")
     r = rows(_unit("duo", "idle", "%1"), _unit("duo", "shell", "%2", pane=1), _unit("duo", None, "%3", pane=2))
-    assert (r[0]["state"], r[0]["pane"]["pane_id"], r[0]["dialog"]) == ("working", "%2", False)
+    assert (r[0]["state"], r[0]["pane"]["pane_id"]) == ("working", "%2")
     r = rows(_unit("duo", None, "%1"), _unit("duo", "idle", "%2", pane=1))
     assert (r[0]["state"], r[0]["pane"]["pane_id"]) == ("waiting", "%2")
     # all at rest: the pane whose status changed last speaks for the session
@@ -479,208 +794,53 @@ def test_cc_rows_reduce_a_session_to_its_most_urgent_pane():
     assert [x["state"] for x in r] == ["working"] * 3
 
 
-@pytest.mark.parametrize("order", ["working-first", "dialog-first"])
-def test_a_dialog_in_one_pane_is_not_hidden_by_a_working_sibling(cc, order):
-    def fleet(second):
-        units = [_unit("duo", "busy", "%1"), second]
-        return units if order == "working-first" else units[::-1]
+# ── cc and agy side by side ─────────────────────────────────────────────────
 
-    cc.step(100.0, *fleet(_unit("duo", "busy", "%2", pane=1)))
-    cc.dialogs["%2"] = "Overwrite the config?"
-    dialog = _unit("duo", "waiting", "%2", at=2000, pane=1, waitingFor="question")
-    for now in (105.0, 110.0, 115.0, 120.0, 125.0):
-        cc.step(now, *fleet(dialog))
-    assert cc.posted == [("duo: decision needed", "max", "warning", "Overwrite the config?")]
+def test_cc_agy_and_the_watchdog_run_side_by_side(cc, monkeypatch):
+    """An agy host that does not answer, or a part that raises, holds up no cc ping."""
+    async def hang(max_age=4.0):
+        await asyncio.sleep(3600)
 
+    class Once(serve.CcNotifier):
+        def __init__(self):
+            super().__init__(cc.notifier.ledger)
 
-def test_a_session_works_while_any_pane_works_and_vanishes_mid_work(cc):
-    fleet = [_unit("duo", "busy", "%1"), _unit("duo", "idle", "%2", pane=1)]
-    cc.step(100.0, *fleet)
-    cc.step(105.0, *fleet)
-    assert cc.state["prev_state"] == {"duo": "working"}
-    cc.step(110.0)
-    assert cc.titles() == ["duo vanished mid-work"]
+    monkeypatch.setattr(serve, "_agy_snapshot", hang)
+    monkeypatch.setattr(serve, "CcNotifier", Once)
+    monkeypatch.setattr(serve, "NOTIFY_TICK_SECS", 0.01)
+    s = cc.session("s1")
+    s.human(1).say(3, "Merged.")
 
+    async def go():
+        t = asyncio.create_task(serve.monitor_sessions(None))
+        for _ in range(500):
+            if cc.posted:
+                break
+            await asyncio.sleep(0.01)
+        t.cancel()
 
-def test_two_panes_ping_once_for_the_pane_that_settled_last(cc):
-    cc.rest["%1"], cc.rest["%2"] = ("done", "old news from pane one"), ("done", "pane two just finished")
-    resting = _unit("duo", "idle", "%1", at=1000)
-    cc.step(100.0, resting, _unit("duo", "busy", "%2", pane=1))
-    for now in (105.0, 110.0, 115.0, 120.0):                # one pane works on: the session works
-        cc.step(now, resting, _unit("duo", "busy", "%2", pane=1))
-    assert cc.posted == []
-    done = _unit("duo", "idle", "%2", at=9000, pane=1)
-    cc.step(200.0, resting, done)
-    cc.step(205.0, resting, done)
-    assert cc.posted == []                                  # the debounce starts when the last pane rests
-    cc.step(212.0, resting, done)
-    cc.step(230.0, resting, done)
-    assert cc.posted == [(FINISHED.format("duo"), "default", "robot", "pane two just finished")]
+    asyncio.run(go())
+    assert cc.titles() == ["s1 finished — your turn"]
 
 
-# ── 3. Mid-idle escalation ──────────────────────────────────────────────────
+def test_agy_pings_and_retries_through_its_own_tick(cc):
+    row = {"name": "p-agy", "state": "working", "substate": "", "detail": "", "agents": 0,
+           "agy": 1, "host": "agyhost", "turn_unwritten": False}
+    state, gate, faults = serve._new_agy_monitor_state(), PingGate(), {}
 
-def test_a_dialog_that_opens_at_rest_pings_with_no_working_tick_between(cc):
-    cc.step(100.0, _unit("s1", "idle", at=1000))            # seeded at rest on restart
-    assert cc.posted == []
-    cc.dialogs["%1"] = "Apply the migration?"
-    cc.step(105.0, _unit("s1", "waiting", at=2000, waitingFor="question"))
-    assert cc.posted == [("s1: decision needed", "max", "warning", "Apply the migration?")]
-    cc.step(110.0, _unit("s1", "waiting", at=2000, waitingFor="question"))
-    cc.step(140.0, _unit("s1", "waiting", at=2000, waitingFor="question"))
-    assert len(cc.posted) == 1                              # the same dialog pings once
+    def tick(at, **kw):
+        cc.agy = ([dict(row, **kw)], [], [])
+        asyncio.run(serve._agy_tick(state, gate, None, 0.0, faults, clock=lambda: at))
 
-
-def test_a_second_dialog_between_two_polls_pings_again(cc):
-    cc.step(100.0, _unit("s1", "busy"))
-    cc.dialogs["%1"] = "Deploy to production?"
-    cc.step(105.0, _unit("s1", "waiting", at=2000, waitingFor="question"))
-    assert cc.titles() == ["s1: decision needed"]
-    # dialog A answered and dialog B opened inside one 5s poll: the status reads
-    # "waiting" on both ticks, the registry's statusUpdatedAt tells them apart
-    cc.dialogs["%1"] = "Restart the service too?"
-    cc.step(110.0, _unit("s1", "waiting", at=3000, waitingFor="question"))
-    assert [p[3] for p in cc.posted] == ["Deploy to production?", "Restart the service too?"]
-    cc.step(115.0, _unit("s1", "waiting", at=3000, waitingFor="question"))
-    assert len(cc.posted) == 2
+    tick(100.0)
+    cc.deliver = False
+    tick(105.0, state="decision", detail="run_command: make deploy")
+    cc.deliver = True
+    tick(105.0 + gate.retry_after_s, state="decision", detail="run_command: make deploy")
+    assert cc.titles() == ["p-agy: decision needed"] * 2
 
 
-def test_a_dialog_already_open_at_a_restart_is_seeded_then_a_new_one_pings(cc):
-    cc.dialogs["%1"] = "Old question?"
-    cc.step(100.0, _unit("s1", "waiting", at=1000, waitingFor="question"))
-    cc.step(130.0, _unit("s1", "waiting", at=1000, waitingFor="question"))
-    assert cc.posted == []
-    cc.dialogs["%1"] = "New question?"
-    cc.step(135.0, _unit("s1", "waiting", at=2000, waitingFor="question"))
-    assert [p[3] for p in cc.posted] == ["New question?"]
-
-
-def test_a_reopened_dialog_with_the_same_text_is_a_duplicate(cc):
-    cc.step(100.0, _unit("s1", "busy"))
-    cc.dialogs["%1"] = "Bash: Restart ntfy"
-    cc.step(105.0, _unit("s1", "waiting", at=2000, waitingFor="permission"))
-    cc.step(110.0, _unit("s1", "waiting", at=3000, waitingFor="permission"))   # a new episode, the same words
-    assert len(cc.posted) == 1                              # the gate's 4h dedupe (lib/pings.py)
-
-
-def test_a_turn_too_short_to_see_does_not_ping_finished(cc):
-    # idle -> busy -> idle inside one poll: statusUpdatedAt changes, no working tick is
-    # seen. Not pinged today and not pinged now (pinging it is a proposal, not built).
-    cc.step(100.0, _unit("s1", "idle", at=1000))
-    cc.step(105.0, _unit("s1", "idle", at=2000))
-    cc.step(130.0, _unit("s1", "idle", at=2000))
-    assert cc.posted == []
-
-
-# ── 4. Urgency: decision / error / limit ping at once ───────────────────────
-
-def test_working_to_a_dialog_pings_on_the_same_tick(cc):
-    cc.step(100.0, _unit("d1", "busy"))
-    cc.dialogs["%1"] = "Bash: git push --force"
-    cc.step(101.0, _unit("d1", "waiting", at=2000, waitingFor="permission"))
-    assert cc.posted == [("d1: decision needed", "max", "warning", "Bash: git push --force")]
-
-
-def test_an_api_error_and_a_usage_limit_ping_at_once(cc):
-    cc.step(100.0, _unit("e1", "busy", "%1"), _unit("l1", "busy", "%2"), _unit("ok", "busy", "%3"))
-    cc.rest["%1"] = ("error", "API Error: 529 overloaded")
-    cc.rest["%2"] = ("limit", "You've hit your weekly limit · resets 12am (UTC)")
-    cc.step(101.0, _unit("e1", "idle", "%1", at=2000), _unit("l1", "idle", "%2", at=2000),
-            _unit("ok", "idle", "%3", at=2000))
-    assert cc.posted == [
-        ("e1: erroring", "high", "rotating_light", "API Error: 529 overloaded"),
-        ("l1: usage limit hit", "default", "hourglass_flowing_sand",
-         "You've hit your weekly limit · resets 12am (UTC)"),
-    ]                                                       # the plain finish still waits its 12s
-    cc.step(113.0, _unit("e1", "idle", "%1", at=2000), _unit("l1", "idle", "%2", at=2000),
-            _unit("ok", "idle", "%3", at=2000))
-    assert cc.titles()[2:] == [FINISHED.format("ok")]
-
-
-def test_an_error_written_late_pings_as_soon_as_the_transcript_has_it(cc):
-    cc.step(100.0, _unit("e1", "busy"))
-    cc.rest["%1"] = ("waiting", "your message has no reply yet")     # idle, the error entry not flushed
-    cc.step(101.0, _unit("e1", "idle", at=2000))
-    assert cc.posted == []
-    cc.rest["%1"] = ("error", "API Error: 500")
-    cc.step(106.0, _unit("e1", "idle", at=2000))
-    assert cc.titles() == ["e1: erroring"]
-
-
-def test_a_screen_that_only_mentions_a_limit_is_not_urgent(cc):
-    # 2026-11-30: the pane's wording also matches prose; only the transcript makes it urgent
-    cc.screens["p1:0.0"] = "The weekly limit resets at 3am, so the batch waits."
-    cc.step(100.0, _unit("p1", "busy"))
-    cc.step(101.0, _unit("p1", "idle", at=2000))
-    assert cc.posted == []
-    cc.step(114.0, _unit("p1", "idle", at=2000))
-    assert cc.titles() == [FINISHED.format("p1")]
-
-
-# ── 5. One fault never takes the others down ────────────────────────────────
-
-def test_a_session_that_raises_does_not_stop_the_others(cc, monkeypatch, caplog):
-    real_ping = serve._session_ping
-
-    def flaky_ping(sid, tail, rec):
-        if sid == "bad" and cc.rest.get("boom"):
-            raise RuntimeError("classifier exploded")
-        return real_ping(sid, tail, rec)
-
-    monkeypatch.setattr(serve, "_session_ping", flaky_ping)
-    cc.rest["boom"] = True
-    cc.step(100.0, _unit("bad", "busy", "%1"), _unit("good", "busy", "%2"))
-    idle = [_unit("bad", "idle", "%1", at=2000), _unit("good", "idle", "%2", at=2000)]
-    cc.step(105.0, *idle)
-    with caplog.at_level(logging.WARNING, logger="clanker.serve"):
-        cc.step(118.0, *idle)
-        assert cc.titles() == [FINISHED.format("good")]     # the later session still pings
-        for now in (123.0, 128.0, 133.0):
-            cc.step(now, *idle)
-        faults = [r for r in caplog.records if "bad" in r.getMessage() and r.exc_info]
-        assert len(faults) == 1                             # never silent, one traceback a minute
-        cc.step(118.0 + 61, *idle)
-        assert len([r for r in caplog.records if "bad" in r.getMessage() and r.exc_info]) == 2
-    cc.rest["boom"] = False                                 # the fault clears: its ping was not lost
-    cc.step(190.0, *idle)
-    assert cc.titles() == [FINISHED.format("good"), FINISHED.format("bad")]
-
-
-def test_a_broken_watch_does_not_stop_the_sessions(cc, monkeypatch, caplog):
-    monkeypatch.setattr(serve, "_registry_watch", lambda *a, **k: 1 / 0)
-    monkeypatch.setattr(serve, "_vocab_watch", lambda *a, **k: 1 / 0)
-    with caplog.at_level(logging.WARNING, logger="clanker.serve"):
-        cc.step(100.0, _unit("s1", "busy"))
-        cc.step(105.0, _unit("s1", "idle", at=2000))
-        cc.step(118.0, _unit("s1", "idle", at=2000))
-    assert cc.titles() == [FINISHED.format("s1")]
-    assert any(r.exc_info for r in caplog.records)
-
-
-def test_a_cc_fault_does_not_stop_agy_and_an_agy_fault_does_not_stop_cc(cc, monkeypatch, caplog):
-    agy_row = {"name": "p-agy", "state": "working", "substate": "", "detail": "", "agents": 0,
-               "agy": 1, "host": "agyhost", "turn_unwritten": False}
-    cc.agy = ([agy_row], [], [])
-    cc.tmux = [_tmux_line("s1", "%1")]
-    cc.registry = [_unit("s1", "busy", "%1")[1]]
-    cc.tick(100.0)
-    # the cc half raises on every tick: agy's decision still reaches the phone
-    real_cc_step = serve._monitor_cc_step
-
-    async def broken_cc_step(*a, **k):
-        raise RuntimeError("cc half is broken")
-
-    monkeypatch.setattr(serve, "_monitor_cc_step", broken_cc_step)
-    cc.agy = ([dict(agy_row, state="decision", detail="run_command: make deploy")], [], [])
-    with caplog.at_level(logging.WARNING, logger="clanker.serve"):
-        cc.tick(105.0)
-        cc.tick(110.0)
-    assert cc.titles() == ["p-agy: decision needed"]
-    assert len([r for r in caplog.records if r.exc_info]) == 1          # logged, at a limited rate
-    # the agy half raises: the cc session's dialog still reaches the phone
-    monkeypatch.setattr(serve, "_monitor_cc_step", real_cc_step)
-    cc.agy = RuntimeError("agy snapshot is broken")
-    cc.dialogs["%1"] = "Merge to main?"
-    cc.registry = [_unit("s1", "waiting", "%1", at=2000, waitingFor="question")[1]]
-    cc.tick(200.0)
-    assert cc.titles() == ["p-agy: decision needed", "s1: decision needed"]
+def test_cc_and_agy_pings_have_the_same_priority():
+    for what, state, sub in (("finished", "done", ""), ("question", "waiting", "question"), ("error", "error", "")):
+        agy = serve._craft_agy_notification({"name": "p", "state": state, "substate": sub, "detail": "x?"[:1 + (sub != "")]})
+        assert serve.ccpings.TITLES[what][1] == agy[1]

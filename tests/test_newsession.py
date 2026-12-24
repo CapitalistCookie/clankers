@@ -571,3 +571,14 @@ def test_work_clanker_never_resolves_to_clanker_41_end_to_end(tmp_path):
     assert any(ln.startswith("new-session -d -s clanker-cc ") for ln in lines)
     assert not [ln for ln in lines if ln.startswith("RESOLVED") and ln.endswith(" clanker-41")]
     assert alive.read_text().split() == ["clanker-41", "clanker-cc"]
+
+
+def test_a_tmux_that_does_not_answer_is_an_error_and_no_traceback(monkeypatch, tmp_path):
+    """2026-12-23, load 126: `open cc <agy session>` closed the agy session, then died with
+    a TimeoutExpired traceback because tmux took more than 10 s."""
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+    monkeypatch.setattr(newsession, "ensure_default_shell", lambda *a, **k: None)
+    monkeypatch.setattr(newsession.subprocess, "run", slow)
+    r, healed = newsession.tmux_new_session("probe", str(tmp_path))
+    assert r.returncode != 0 and "did not answer" in r.stderr and healed is None

@@ -197,6 +197,27 @@ def _ntfy(title, message, priority="high", tags="warning"):
         return False
 
 
+def check_pings(now=None):
+    """The ping watchdog (lib/pingledger.py): every finished turn of a Claude session has
+    a row, every due ping is delivered, the notifier runs. What is missing is one alert
+    and one ping. The dashboard runs it once a minute, `alert check` (cron) from outside,
+    so a dead dashboard is noticed too. Returns what is newly missed; [] when no notifier
+    ever ran here."""
+    import time
+    import claude_registry
+    import pingledger
+    import turns
+    if not os.path.exists(pingledger.path()):
+        return []
+    ledger = pingledger.Ledger()
+    try:
+        return pingledger.watch(ledger, claude_registry.read_all(), now or time.time(), turns.transcript_path,
+                                _ntfy, _create_alert,
+                                lambda i: os.path.exists(os.path.join(ALERTS_DIR, f"{i}.json")) and _dismiss_alert(i))
+    finally:
+        ledger.close()
+
+
 def _escalate_ignored(days=3):
     """P12 (audit §7): a warning ignored N days must get LOUDER, not quieter —
     the unpushed-commits warning sat active 3 days, visible only inside the
@@ -406,6 +427,12 @@ def handle_alert(action, alert_id=None, message=None, cron=False, json_output=Fa
     """Handle alert subcommands."""
     if action == "check":
         results = _run_health_checks()
+        try:
+            missed = check_pings()
+            results["pings"] = ({"status": "critical", "details": [f"{n}: {w}" for _k, n, w in missed]} if missed
+                                else {"status": "ok"})
+        except Exception as e:
+            results["pings"] = {"status": "error", "details": f"the ping watchdog failed: {e}"}
         esc = _escalate_ignored()
         if esc:
             results["escalations"] = {"status": "warning", "details": esc}

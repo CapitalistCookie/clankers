@@ -156,7 +156,10 @@ def add_session(name, project_path=None, account=None):
         print(f"Tmux session '{name}' already exists — leaving as-is, registering for boot")
     else:
         from newsession import tmux_new_session
-        _r, healed = tmux_new_session(name, project_path)   # login shell guaranteed
+        r, healed = tmux_new_session(name, project_path)    # login shell guaranteed
+        if r.returncode != 0:
+            print(f"tmux session '{name}' not created: {(r.stderr or '').strip()[:200]}", file=sys.stderr)
+            return False
         print(f"Created tmux session: {name} → {project_path} (plain shell)"
               + (f" (healed tmux default-shell: was {healed})" if healed else ""))
         if account:

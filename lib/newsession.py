@@ -108,18 +108,22 @@ def server_env():
             and not (k.startswith("CLAUDE_CODE_") and any(x in k for x in _SESSION_ENV_PARTS))}
 
 
-def tmux_new_session(name, cwd, cols=220, rows=50, timeout=10):
+def tmux_new_session(name, cwd, cols=220, rows=50, timeout=45):
     """`tmux new-session -d` that lands in the login shell whichever way the
     server came to be: a running server has its default-shell healed first,
     and a server this call starts inherits SHELL pinned to the login shell (a
     clanker run from a polluted pane must not breed a polluted server).
-    Returns (CompletedProcess, healed_from_or_None)."""
+    Returns (CompletedProcess, healed_from_or_None); a tmux that does not answer in
+    `timeout` s is a failed result, not a traceback (at a box load of 126 it took more
+    than 10 s on 2026-12-23, after `open cc <agy session>` had closed the agy one)."""
     shell = login_shell()
     healed = ensure_default_shell(shell, timeout=timeout)
     env = {**server_env(), "SHELL": shell}
-    r = subprocess.run(["tmux", "new-session", "-d", "-s", name, "-c", cwd,
-                        "-x", str(cols), "-y", str(rows)],
-                       capture_output=True, text=True, timeout=timeout, env=env)
+    argv = ["tmux", "new-session", "-d", "-s", name, "-c", cwd, "-x", str(cols), "-y", str(rows)]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        r = subprocess.CompletedProcess(argv, 124, "", f"tmux did not answer in {timeout} s (is the box overloaded?)")
     return r, healed
 
 

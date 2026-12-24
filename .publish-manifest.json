@@ -20,6 +20,7 @@
   "docs/ECC-feature-mining.md",
   "docs/HANDOFF-audit-followup-2026-07-22.md",
   "docs/MOBILE-READER.md",
+  "docs/NOTIFY.md",
   "docs/PLATFORM_INDEPENDENCE.md",
   "docs/SESSION-ACCOUNTS.md",
   "docs/UNIFIED-SESSIONS.md",
@@ -68,6 +69,7 @@
   "lib/audit_configs.py",
   "lib/autonomy.py",
   "lib/briefing.py",
+  "lib/ccpings.py",
   "lib/claude_registry.py",
   "lib/cleanup.py",
   "lib/context.py",
@@ -103,6 +105,7 @@
   "lib/orch/router.py",
   "lib/orch/spawn.py",
   "lib/orch/store.py",
+  "lib/pingledger.py",
   "lib/pings.py",
   "lib/plugins.py",
   "lib/pricing.py",
@@ -125,6 +128,7 @@
   "lib/sysmon_sampler.py",
   "lib/tmux_manager.py",
   "lib/turns.py",
+  "lib/turnwatch.py",
   "lib/vendor/LICENSES.md",
   "lib/vendor/addon-fit.min.js",
   "lib/vendor/addon-web-links.min.js",
@@ -230,6 +234,7 @@
   "tests/test_propose.py",
   "tests/test_publishcmd.py",
   "tests/test_reader.py",
+  "tests/test_reader_js.py",
   "tests/test_rm_prompt_gate.py",
   "tests/test_schedules.py",
   "tests/test_serve_state.py",
@@ -254,5 +259,5 @@
   "tools/archive-transcripts.sh",
   "tools/hooktax.sh"
  ],
- "source_commit": "95812f1"
+ "source_commit": "955a732"
 }

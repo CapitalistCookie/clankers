@@ -30,7 +30,6 @@ import os
 import re
 import sys
 import time
-import uuid
 
 import remote
 
@@ -89,9 +88,10 @@ _RICH_TURN_KEYS = ("status", "error_msg", "pending_tool", "ask_question", "pendi
 #    compacts `subagents` to concise summaries (up to 50 entries, prioritizing active
 #    waiting/running subagents, role[:80], plus running_count/waiting_count), and prints
 #    `<mtime>\t<compact_json>` in the _MARK section.
-# 2. Prints _TMARK, then for every pane where agent_state is idle/error OR
+# 2. Prints _TMARK, then for every pane where agent_state is idle/error/tool_use OR
 #    tool_confirmation_pending is true, reads the bounded 256 KiB tail of its
-#    transcript.jsonl and emits one rich JSON line per pane.
+#    transcript.jsonl and emits one rich JSON line per pane (tool_use: only for an
+#    open question form).
 _TURN_PY = r"""
 import glob, json, os
 
@@ -231,6 +231,8 @@ def read_turn(pane, s):
             if src == "SYSTEM" and typ != "ERROR_MESSAGE":
                 continue
             if typ == "USER_INPUT" or src == "USER_EXPLICIT":
+                if str(e.get("content") or "").replace("<USER_REQUEST>", "").split()[:1] == ["/compact"]:
+                    continue                # agy's own command, no message to the model
                 if not seen_planner and not seen_error and not seen_tool_result:
                     pending_user = True
                 break
@@ -293,7 +295,7 @@ for f in sorted(glob.glob(H + "/.cache/agy-state/*.json")):
         print(str(int(st_info.st_mtime)) + "\t" + json.dumps(d, separators=(",", ":")))
         s = d.get("state") or {}
         if isinstance(s, dict) and d.get("pane"):
-            if s.get("agent_state") in ("idle", "error") or s.get("tool_confirmation_pending"):
+            if s.get("agent_state") in ("idle", "error", "tool_use") or s.get("tool_confirmation_pending"):
                 turns_todo.append((d.get("pane"), s))
     except Exception:
         pass
@@ -301,7 +303,12 @@ for f in sorted(glob.glob(H + "/.cache/agy-state/*.json")):
 print("@@clanker-agy-turns@@")
 for pane, s in turns_todo:
     try:
-        print(json.dumps(read_turn(pane, s), separators=(",", ":")))
+        turn = read_turn(pane, s)
+        # an open question form: tool_use without tool_confirmation_pending (agy 1.6.3);
+        # any other running tool says nothing here
+        if s.get("agent_state") == "tool_use" and not s.get("tool_confirmation_pending") and not turn["ask_question"]:
+            continue
+        print(json.dumps(turn, separators=(",", ":")))
     except Exception:
         pass
 """
@@ -614,6 +621,9 @@ def rows(now=None, reads=None):
                     row["waiting_subagents"].append(wr)
             turn = (r.get("turns") or {}).get(p["pane_id"], False)
             turn_dict = turn if isinstance(turn, dict) else None
+            if (state == "working" and payload.get("agent_state") == "tool_use"
+                    and turn_dict and turn_dict.get("ask_question")):
+                state = "decision"          # its question form holds the session
             detail, substate = "", ""
             pane_unwritten = False
             if state == "waiting":
@@ -1065,28 +1075,6 @@ def attach_argv(host_name, name, user=None):
     h = remote.hosts()[host_name]
     # -u: UTF-8 even when the ssh session's locale says otherwise (agy draws box glyphs)
     return remote.ssh_argv(h, user, tty=True) + [f"tmux -u attach-session -t {remote.q('=' + name)}"]
-
-
-def attach_grouped_argv(host_name, name, user=None, group_session=None):
-    """ssh -t argv that attaches via a temporary remote grouped tmux session
-    (`clanker-web-<8hex>`) with `window-size largest` so a narrow WebUI client
-    does not shrink a desktop SSH client, cleaning up the grouped session on
-    exit. Falls back to direct attach if grouped session creation fails."""
-    h = remote.hosts()[host_name]
-    grp = group_session or f"clanker-web-{uuid.uuid4().hex[:8]}"
-    qt = remote.q("=" + name)
-    qtw = remote.q("=" + name + ":")
-    qg = remote.q(grp)
-    script = (
-        f"g={qg}; "
-        f"tmux has-session -t {qt} || exit 1; "
-        f"tmux set-option -t {qtw} window-size largest 2>/dev/null || true; "
-        f"if tmux -u new-session -d -t {qt} -s \"$g\" 2>/dev/null; then "
-        f"trap 'tmux kill-session -t \"=$g\" 2>/dev/null || true' EXIT HUP INT TERM; "
-        f"tmux -u attach-session -t \"=$g\"; "
-        f"else tmux -u attach-session -t {qt}; fi"
-    )
-    return remote.ssh_argv(h, user, tty=True) + [script]
 
 
 def attach(name, reads=None):

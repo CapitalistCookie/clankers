@@ -27,6 +27,7 @@ import pytest
 
 _WEB = os.path.join(os.path.dirname(__file__), "..", "lib", "web")
 _LIVE = os.path.abspath(os.path.join(_WEB, "live.js"))
+_UTILS = os.path.abspath(os.path.join(_WEB, "utils.js"))
 _WATCH = os.path.abspath(os.path.join(_WEB, "livewatch.js"))
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None,
@@ -75,7 +76,9 @@ function makeEl(id) {
 }
 
 const els = {};
-const store = {};
+const store = {}, session = {};
+let touch = true;            // what (pointer: coarse) answers
+const winHandlers = {};
 const sent = [];           // every frame the code handed to the socket
 
 class FakeSocket {
@@ -91,6 +94,7 @@ class FakeSocket {
     sent.push(JSON.parse(s));
   }
   close() { this.readyState = 3; }
+  drop(code, reason) { this.readyState = 3; if (this.onclose) this.onclose({ code, reason: reason || '' }); }
   addEventListener() {}
   deliver(obj) { if (this.onmessage) this.onmessage({ data: JSON.stringify(obj) }); }
 }
@@ -111,9 +115,19 @@ const sandbox = {
     setItem: (k, v) => { store[k] = String(v); },
     removeItem: (k) => { delete store[k]; },
   },
+  sessionStorage: {
+    getItem: (k) => (k in session ? session[k] : null),
+    setItem: (k, v) => { session[k] = String(v); },
+  },
+  history: {
+    state: null, length: 1,
+    pushState(st, t, url) { this.length++; this.replaceState(st, t, url); },
+    replaceState(st, t, url) { this.state = st; sandbox.location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; },
+  },
   navigator: { vibrate: () => {}, userAgent: 'node', maxTouchPoints: 0 },
-  location: { protocol: 'https:', host: 'example.invalid', href: 'https://example.invalid/' },
-  matchMedia: () => ({ matches: true, addEventListener() {}, addListener() {} }),
+  location: { protocol: 'https:', host: 'example.invalid', href: 'https://example.invalid/',
+              hash: '', pathname: '/', search: '' },
+  matchMedia: (q) => ({ matches: q.includes('coarse') ? touch : q.includes('fine') ? !touch : true, addEventListener() {}, addListener() {} }),
   document: {
     hidden: false,
     body: makeEl('body'),
@@ -127,7 +141,7 @@ const sandbox = {
   },
   visualViewport: { offsetTop: 0, offsetLeft: 0, width: 400, height: 800,
                     addEventListener() {} },
-  addEventListener: () => {},           // window.*: pageshow, resize, keydown…
+  addEventListener: (ev, fn) => { (winHandlers[ev] = winHandlers[ev] || []).push(fn); },
   removeEventListener: () => {},
   scrollTo: () => {}, getComputedStyle: () => ({}),
   innerWidth: 400, innerHeight: 800, devicePixelRatio: 2,
@@ -137,6 +151,7 @@ sandbox.self = sandbox;
 sandbox.globalThis = sandbox;
 
 vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(%(utils)s, 'utf8'), sandbox, { filename: 'utils.js' });
 vm.runInContext(fs.readFileSync(%(watch)s, 'utf8'), sandbox, { filename: 'livewatch.js' });
 vm.runInContext(fs.readFileSync(%(live)s, 'utf8'), sandbox, { filename: 'live.js' });
 
@@ -145,8 +160,10 @@ vm.runInContext(fs.readFileSync(%(live)s, 'utf8'), sandbox, { filename: 'live.js
 vm.runInContext(`
   globalThis.__t = {
     composeSend, sendText, wsKey, connectView, closeTerminal, _ackSweep,
-    setMode: (m) => { liveMode = m; liveName = 'sess'; },
-    ackSupported: () => viewAckSupported,
+    composeRetry, setTerminalMode, openFromUrl, status: (s) => { _lastStatusSessions = s; updateTermState(); },
+    open: (n, m) => { liveMode = m || 'view'; liveName = n; _loadBox(); connectView(n); },
+    leave: _teardownActiveSession,
+    name: () => liveName, ended: () => liveEnded, repeat: () => reconnectTimer,
     uplinkPending: () => (uplink ? uplink.pending() : -1),
     ACK_TIMEOUT_MS,
   };
@@ -157,17 +174,18 @@ const el = (id) => sandbox.document.getElementById(id);
 const results = [];
 function check(name, cond) { results.push({ name, ok: !!cond }); }
 function reset() { sent.length = 0; }
-// Bring a session up exactly as openTerminal would, then hand it the server's
-// meta frame so ack support is negotiated rather than assumed.
-function connect(ackSupported) {
-  T.setMode('view');
-  T.connectView('sess');
+function connect(name) {
+  T.open(name || 'sess');
   const ws = FakeSocket.last;
-  ws.deliver(ackSupported === false ? { type: 'meta', tui: true }
-                                    : { type: 'meta', tui: true, ack: true });
+  ws.onopen(); ws.deliver({ type: 'meta', tui: true, ack: true });
   reset();
   return ws;
 }
+const box = () => el('compose-input');
+const type = (v) => { box().value = v; box().dispatch('input'); };
+const note = () => (el('compose-note').classList.contains('show') ? el('compose-note-text').textContent : '');
+const enter = (more) => { let stopped = false; box().dispatch('keydown', Object.assign({ key: 'Enter', preventDefault() { stopped = true; } }, more)); return stopped; };
+const later = (ms, fn) => { const now = Date.now; Date.now = () => now() + ms; try { fn(); } finally { Date.now = now; } };
 """
 
 _REPORT = """
@@ -178,7 +196,7 @@ process.exit(failed.length ? 1 : 0);
 
 
 def _run_js(body):
-    src = (_HARNESS % {"watch": json.dumps(_WATCH), "live": json.dumps(_LIVE)})
+    src = (_HARNESS % {"utils": json.dumps(_UTILS), "watch": json.dumps(_WATCH), "live": json.dumps(_LIVE)})
     src += body + _REPORT
     with tempfile.NamedTemporaryFile("w", suffix="-livejs-test.js",
                                      delete=False) as f:
@@ -205,148 +223,223 @@ def test_live_js_loads_and_wires_the_compose_bar():
     check('send button has a click handler', (btn._handlers.click || []).length === 1);
     const inp = el('compose-input');
     check('input has a keydown handler', (inp._handlers.keydown || []).length === 1);
-    """)
-    assert out["total"] == 3
-
-
-def test_message_is_sent_as_text_then_enter_with_receipts():
-    out = _run_js("""
-    const ws = connect(true);
-    el('compose-input').value = 'hello world';
-    check('send reports success', T.composeSend() === true);
-    check('two frames on the wire', sent.length === 2);
-    check('literal text first', sent[0].type === 'keys' && sent[0].data === 'hello world');
-    check('then the submit', sent[1].type === 'key' && sent[1].data === 'Enter');
-    check('both carry receipts', typeof sent[0].seq === 'number' && typeof sent[1].seq === 'number');
-    check('receipts are distinct', sent[0].seq !== sent[1].seq);
-    check('box cleared once it left the browser', el('compose-input').value === '');
-    check('both round trips outstanding', T.uplinkPending() === 2);
-    ws.deliver({ type: 'ack', seq: sent[0].seq, ok: true });
-    ws.deliver({ type: 'ack', seq: sent[1].seq, ok: true });
-    check('acks settle them', T.uplinkPending() === 0);
-    check('no failure shown', el('compose-note').classList.contains('show') === false);
-    """)
-    assert out["total"] == 10
-
-
-def test_closed_socket_keeps_the_message_instead_of_eating_it():
-    """THE regression test. Before the fix this path cleared the box, pushed the
-    text into history and sent nothing — the exact reported symptom."""
-    out = _run_js("""
-    const ws = connect(true);
-    ws.readyState = 3;                       // CLOSED under the operator
-    el('compose-input').value = 'do not lose me';
-    check('send reports failure', T.composeSend() === false);
-    check('nothing was written to a dead socket', sent.length === 0);
-    check('the message is still in the box', el('compose-input').value === 'do not lose me');
-    check('and the failure is visible', el('compose-note').classList.contains('show') === true);
-    check('with a reason', /not sent/.test(el('compose-note').textContent));
-    """)
-    assert out["total"] == 5
-
-
-def test_connecting_socket_is_not_mistaken_for_a_live_one():
-    """A socket mid-handshake reports CONNECTING, not OPEN. Sends must fail
-    loudly rather than vanish into a socket that cannot carry them yet."""
-    out = _run_js("""
-    const ws = connect(true);
-    ws.readyState = 0;                       // CONNECTING
-    el('compose-input').value = 'early';
-    check('send fails', T.composeSend() === false);
-    check('nothing sent', sent.length === 0);
-    check('text preserved', el('compose-input').value === 'early');
-    """)
-    assert out["total"] == 3
-
-
-def test_server_nack_puts_the_message_back():
-    """The server ran send-keys and it FAILED. The operator must get their text
-    back, not a silent success."""
-    out = _run_js("""
-    const ws = connect(true);
-    el('compose-input').value = 'rejected message';
-    T.composeSend();
-    check('box cleared optimistically', el('compose-input').value === '');
-    ws.deliver({ type: 'ack', seq: sent[0].seq, ok: false, err: "can't find pane" });
-    check('text restored on nack', el('compose-input').value === 'rejected message');
-    check('failure surfaced', el('compose-note').classList.contains('show') === true);
-    check("reason carried through", /not sent/.test(el('compose-note').textContent));
+    check('Retry and the end button too', el('compose-retry')._handlers.click.length === 1 && el('terminal-end-btn')._handlers.click.length === 1);
     """)
     assert out["total"] == 4
 
 
-def test_silence_restores_the_message_and_rebuilds_the_socket():
-    """No ack at all — the shape of a half-open uplink, where readyState stays
-    OPEN forever and the downstream keeps streaming. Nothing else in the client
-    can see this."""
-    out = _run_js("""
-    const ws = connect(true);
-    el('compose-input').value = 'swallowed by the tunnel';
+def test_enter_on_a_touch_keyboard_is_a_new_line_and_only_the_button_sends():
+    """The operator, 2026-12-23. A phone reports Enter as 'Enter', as 'Unidentified' (229), or
+    only as an input event: whatever it is, the browser puts the new line in and nothing goes out."""
+    _run_js("""
+    connect();
+    type('one');
+    for (const e of [{}, { key: 'Unidentified', keyCode: 229 }, { isComposing: true }, { shiftKey: true }, { ctrlKey: true }])
+      check('left to the browser ' + JSON.stringify(e), enter(e) === false);
+    check('nothing sent', sent.length === 0);
+    type('one\\ntwo\\n');
+    el('compose-send').click();
+    check('the button sends one message', sent.length === 1 && sent[0].type === 'message' && sent[0].data === 'one\\ntwo');
+
+    touch = false; reset();
+    type('desk');
+    check('desktop, Shift+Enter: a new line', enter({ shiftKey: true }) === false && sent.length === 0);
+    check('desktop, Enter that ends a composition', enter({ isComposing: true }) === false && enter({ keyCode: 229 }) === false && sent.length === 0);
+    check('desktop, Enter sends', enter() === true && sent.length === 1 && sent[0].data === 'desk');
+    """)
+
+
+def test_a_message_is_one_frame_with_one_verdict():
+    _run_js("""
+    const ws = connect();
+    type('hello world');
+    check('sent', T.composeSend() === true);
+    check('one frame with a receipt', sent.length === 1 && sent[0].type === 'message' && sent[0].data === 'hello world' && typeof sent[0].seq === 'number');
+    check('box cleared once it left the browser', box().value === '');
+    check('one round trip outstanding', T.uplinkPending() === 1);
+    ws.deliver({ type: 'ack', seq: sent[0].seq, ok: true });
+    check('the ack settles it', T.uplinkPending() === 0 && note() === '');
+    reset(); T.composeSend();
+    check('the button on an empty box is the Enter key', sent.length === 1 && sent[0].type === 'key' && sent[0].data === 'Enter');
+    """)
+
+
+def test_a_message_that_cannot_leave_stays_in_the_box():
+    """THE regression of 2026-09-10: it cleared the box and sent nothing. readyState and
+    bufferedAmount are the two signals: closed, still connecting, or queued and not draining."""
+    _run_js("""
+    for (const [what, spoil] of [['closed', ws => { ws.readyState = 3; }], ['connecting', ws => { ws.readyState = 0; }],
+                                 ['stalled', ws => { ws.bufferedAmount = 4 * 1024 * 1024; }]]) {
+      const ws = connect(what);
+      spoil(ws); type('do not lose me');
+      check(what + ': reported', T.composeSend() === false);
+      check(what + ': nothing sent', sent.length === 0);
+      check(what + ': the text is still there', box().value === 'do not lose me');
+      check(what + ': and why', note() === 'Not sent: no connection.');
+    }
+    const ws = connect('closed');
+    check('the verdict is still there in its session', note() !== '');
+    T.composeRetry();
+    check('Retry sends it', sent.length === 1 && sent[0].data === 'do not lose me' && box().value === '' && note() === '');
+    """)
+
+
+def test_a_refused_message_comes_back_with_the_reason():
+    _run_js("""
+    const ws = connect();
+    type('rejected'); T.composeSend(); type('the next one');
+    ws.deliver({ type: 'ack', seq: sent[0].seq, ok: false, err: "can't find pane" });
+    check('the reason', note() === "Not sent: can't find pane.");
+    check('what was typed since is not overwritten', box().value === 'the next one');
+    reset(); T.composeRetry();
+    check('Retry sends the message, not the draft', sent[0].data === 'rejected' && box().value === 'the next one');
+    ws.deliver({ type: 'ack', seq: sent[0].seq, ok: false, maybe: true, err: 'timed out' });
+    check('perhaps it arrived: no false claim', /^Not confirmed/.test(note()));
+    """)
+
+
+def test_silence_is_judged_once_and_a_late_answer_takes_it_back():
+    """No ack: a half-open uplink, where readyState stays OPEN and the frames keep coming."""
+    _run_js("""
+    const ws = connect();
+    type('swallowed'); T.composeSend(); const seq = sent[0].seq;
+    T._ackSweep();
+    check('not judged while in flight', box().value === '' && note() === '');
+    later(T.ACK_TIMEOUT_MS + 1000, () => T._ackSweep());
+    check('the message comes back', box().value === 'swallowed' && /^Not confirmed/.test(note()));
+    check('over a new socket', FakeSocket.last !== ws);
+    ws.deliver({ type: 'ack', seq, ok: true });
+    check('it had arrived after all', box().value === '' && note() === '');
+    ws.deliver({ type: 'ack', seq, ok: true });
+    check('once', box().value === '' && note() === '');
+    """)
+
+
+def test_send_and_close_at_once_is_no_failure():
+    _run_js("""
+    const ws = connect('a');
+    type('bye'); T.composeSend(); const seq = sent[0].seq;
+    T.leave();
+    check('the socket stays for the answer', ws.readyState === 1);
+    ws.deliver({ type: 'ack', seq, ok: true });
+    check('then it closes', ws.readyState === 3);
+    connect('a');
+    check('no false alarm', box().value === '' && note() === '');
+
+    const w2 = connect('b');
+    type('lost'); T.composeSend(); T.leave(); w2.drop(1006);
+    connect('c');
+    check('another session shows nothing of it', box().value === '' && note() === '');
+    connect('b');
+    check('its own does', box().value === 'lost' && /^Not confirmed/.test(note()));
+    """)
+
+
+def test_every_session_has_its_own_draft():
+    _run_js("""
+    connect('a'); type('for a');
+    connect('b');
+    check('b is empty', box().value === '');
+    type('for b'); T.leave(); connect('a');
+    check('a kept its own', box().value === 'for a');
+    check('kept over a reload', JSON.stringify(JSON.parse(session.clanker_drafts)) === '{"a":"for a","b":"for b"}');
     T.composeSend();
-    check('two round trips in flight', T.uplinkPending() === 2);
-    T._ackSweep();
-    check('not judged while plausibly in flight', el('compose-input').value === '');
-    // Let both round trips age past ACK_TIMEOUT_MS without an answer.
-    const realNow = Date.now;
-    Date.now = () => realNow() + T.ACK_TIMEOUT_MS + 1000;
-    T._ackSweep();
-    Date.now = realNow;
-    check('the message comes back', el('compose-input').value === 'swallowed by the tunnel');
-    check('and the operator is told', el('compose-note').classList.contains('show') === true);
-    check('a dead uplink rebuilds the socket', FakeSocket.last !== ws);
+    check('a sent draft is gone', JSON.stringify(JSON.parse(session.clanker_drafts)) === '{"b":"for b"}');
     """)
-    assert out["total"] == 5
 
 
-def test_stalled_send_buffer_fails_loudly():
-    """bufferedAmount is the one signal a half-open socket cannot fake: bytes
-    queued in the browser that the socket never drains. readyState says OPEN
-    the whole time."""
-    out = _run_js("""
-    const ws = connect(true);
-    ws.bufferedAmount = 4 * 1024 * 1024;     // queued and not draining
-    el('compose-input').value = 'backed up';
-    check('send fails', T.composeSend() === false);
-    check('nothing queued on top', sent.length === 0);
-    check('text preserved', el('compose-input').value === 'backed up');
+def test_why_the_socket_closed_decides_what_the_page_does():
+    _run_js("""
+    const shown = () => el('terminal-end').classList.contains('show') && el('terminal-end-text').textContent;
+    let ws = connect('a');
+    ws.drop(1006);
+    check('a broken link: connect again', T.repeat() !== null && !T.ended() && !shown());
+
+    T.leave(); ws = connect('b'); let n = FakeSocket.last;
+    ws.drop(4404, 'This session has ended');
+    check('gone: it says so and stops', shown() === 'This session has ended.' && T.repeat() === null);
+    check('nothing to type into', el('terminal-overlay').classList.contains('no-input'));
+    check('no new socket', FakeSocket.last === n);
+
+    T.leave(); check('the next session starts clean', !shown());
+    ws = connect('c'); ws.drop(4409, 'too many');
+    check('refused: the reason', shown() === 'Not opened: too many');
+    el('terminal-end-btn').click();
+    check('Try again connects', !shown() && FakeSocket.last !== ws);
+    T.leave();
     """)
-    assert out["total"] == 3
 
 
-def test_old_server_without_receipts_still_works():
-    """Forward/backward skew: a server that does not advertise ack support must
-    not have every send reported as lost. Fire-and-forget, exactly as before."""
-    out = _run_js("""
-    const ws = connect(false);
-    check('capability not assumed', T.ackSupported() === false);
-    el('compose-input').value = 'legacy path';
-    check('send succeeds', T.composeSend() === true);
-    check('two frames sent', sent.length === 2);
-    check('no receipts attached', sent[0].seq === undefined && sent[1].seq === undefined);
-    check('nothing is tracked', T.uplinkPending() === 0);
-    const realNow = Date.now;
-    Date.now = () => realNow() + 600000;
-    T._ackSweep();
-    Date.now = realNow;
-    check('and nothing is ever falsely reported lost',
-          el('compose-note').classList.contains('show') === false);
-    check('box stays cleared', el('compose-input').value === '');
+def test_the_arrows_repeat_while_held_and_never_run_ahead():
+    _run_js("""
+    const ws = connect();
+    const timers = []; const realSet = sandbox.setTimeout, realClear = sandbox.clearTimeout;
+    sandbox.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+    sandbox.clearTimeout = (id) => { if (id) timers[id - 1].fn = null; };
+    const tick = () => { const t = timers[timers.length - 1]; if (t && t.fn) { const f = t.fn; t.fn = null; f(); return true; } return false; };
+    const answer = () => sent.forEach(f => ws.deliver({ type: 'ack', seq: f.seq, ok: true }));
+    const up = el('key-up');
+    up.dispatch('pointerdown', {});
+    check('one at once', sent.length === 1 && sent[0].type === 'key' && sent[0].data === 'Up');
+    for (let i = 0; i < 10; i++) tick();
+    check('no answer: at most 3 on the way', sent.length === 3);
+    answer(); tick();
+    check('answered: it goes on', sent.length === 4);
+    up.dispatch('pointerup', {});
+    check('and stops with the finger', tick() === false && sent.length === 4);
+    el('key-down').dispatch('pointerdown', { button: 2 });
+    check('not with the right button', sent.length === 4);
+    sandbox.setTimeout = realSet; sandbox.clearTimeout = realClear;
     """)
-    assert out["total"] == 7
 
 
-def test_scroll_paging_is_not_tracked():
-    """closeTerminal fires 16 page-downs and then closes the socket. Tracking
-    those would report 16 losses on every single close."""
-    out = _run_js("""
-    connect(true);
-    T.wsKey('Enter');                        // a real key IS tracked
-    check('user keys are tracked', T.uplinkPending() === 1);
-    const before = T.uplinkPending();
+_ASKS = "[{ session: 'q', agent: 'agy', command: 'agy', state: 'waiting', substate: 'decision', target: 'q' }]"
+
+
+def test_a_message_never_answers_a_question_of_agy_by_accident():
+    """Real agy 1.6.3, 2026-12-23: text + Enter while it asked "Allow creation of this file?"
+    allowed it. Claude queues such a message, so it is not held back."""
+    _run_js("""
+    const asks = %s, idle = asks.map(s => Object.assign({}, s, { state: 'done', substate: '' }));
+    const button = () => el('compose-retry').textContent;
+    connect('q'); T.status(asks); type('no, wait');
+    el('compose-send').click();
+    check('held back, and the text stays', sent.length === 0 && box().value === 'no, wait' && /^agy asks something/.test(note()));
+    touch = false; enter(); touch = true;
+    check('Enter on a desktop too', sent.length === 0);
+    check('the arrows answer', T.wsKey('Down') && sent.length === 1); reset();
+    type('no, really');
+    check('the way out', button() === 'Type anyway');
+    el('compose-retry').click();
+    check('sends what is in the box now', sent.length === 1 && sent[0].type === 'message' && sent[0].data === 'no, really' && note() === '');
+    FakeSocket.last.deliver({ type: 'ack', seq: sent[0].seq, ok: false, err: 'x' }); reset();
+    check('it failed: Retry', button() === 'Retry');
+    el('compose-retry').click();
+    check('Retry is held back as well', sent.length === 0 && button() === 'Type anyway');
+    T.status(idle);
+    check('answered: the verdict from before is back', button() === 'Retry' && note() === 'Not sent: x.');
+    el('compose-retry').click();
+    check('and goes', sent.length === 1 && sent[0].data === 'no, really'); reset();
+
+    T.status(asks); type(''); el('compose-send').click();
+    check('the empty box is the Enter key: it picks what the arrows chose', sent.length === 1 && sent[0].data === 'Enter'); reset();
+    T.status([Object.assign({}, asks[0], { agent: 'cc' })]); type('for Claude'); el('compose-send').click();
+    check('Claude is not held back', sent.length === 1 && sent[0].data === 'for Claude'); reset();
+
+    T.leave(); T.status(idle); T.open('q', 'reader'); FakeSocket.last.onopen(); reset();
+    sandbox.readerAsks = () => true; type('hm'); el('compose-send').click();
+    check('Chat knows of a question that the status does not show', sent.length === 0 && button() === 'Type anyway');
+    """ % _ASKS)
+
+
+def test_teardown_leaves_nothing_outstanding():
+    _run_js("""
+    connect();
+    T.wsKey('Enter');
+    check('a key is tracked', T.uplinkPending() === 1);
     T.closeTerminal();
     check('teardown leaves nothing outstanding', T.uplinkPending() === -1);
     """)
-    assert out["total"] == 2
 
 
 def test_a_pane_less_session_is_listed_and_opens_by_its_id():
@@ -502,11 +595,14 @@ function makeEl(id, tag) {
     getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 100 }; },
     scrollIntoView() {}, closest(sel) { return sel === '.xterm' && this._inXterm ? this : null; },
   };
+  el.contains = (n) => { for (let x = n; x; x = x.parentNode) if (x === el) return true; return false; };
   return el;
 }
 
 const els = {};
-const store = {};
+const store = {}, session = {};
+let touch = true;            // what (pointer: coarse) answers
+const winHandlers = {};
 const sent = [];
 const docHandlers = {};
 let notifPermCalls = 0;
@@ -525,6 +621,7 @@ class FakeSocket {
     sent.push(JSON.parse(s));
   }
   close() { this.readyState = 3; }
+  drop(code, reason) { this.readyState = 3; if (this.onclose) this.onclose({ code, reason: reason || '' }); }
   addEventListener() {}
   deliver(obj) { if (this.onmessage) this.onmessage({ data: typeof obj === 'string' ? obj : JSON.stringify(obj) }); }
 }
@@ -550,9 +647,19 @@ const sandbox = {
     setItem: (k, v) => { store[k] = String(v); },
     removeItem: (k) => { delete store[k]; },
   },
+  sessionStorage: {
+    getItem: (k) => (k in session ? session[k] : null),
+    setItem: (k, v) => { session[k] = String(v); },
+  },
+  history: {
+    state: null, length: 1,
+    pushState(st, t, url) { this.length++; this.replaceState(st, t, url); },
+    replaceState(st, t, url) { this.state = st; sandbox.location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; },
+  },
   navigator: { vibrate: () => {}, userAgent: 'node', maxTouchPoints: 0 },
-  location: { protocol: 'https:', host: 'example.invalid', href: 'https://example.invalid/' },
-  matchMedia: (q) => ({ matches: q.includes('max-width'), addEventListener() {}, addListener() {} }),
+  location: { protocol: 'https:', host: 'example.invalid', href: 'https://example.invalid/',
+              hash: '', pathname: '/', search: '' },
+  matchMedia: (q) => ({ matches: q.includes('coarse') ? touch : q.includes('fine') ? !touch : q.includes('max-width'), addEventListener() {}, addListener() {} }),
   document: {
     hidden: false,
     activeElement: null,
@@ -569,7 +676,7 @@ const sandbox = {
     removeEventListener: () => {},
   },
   visualViewport: { offsetTop: 0, offsetLeft: 0, width: 390, height: 844, addEventListener() {} },
-  addEventListener: () => {},
+  addEventListener: (ev, fn) => { (winHandlers[ev] = winHandlers[ev] || []).push(fn); },
   removeEventListener: () => {},
   scrollTo: () => {}, getComputedStyle: () => ({}),
   innerWidth: 390, innerHeight: 844, devicePixelRatio: 2,
@@ -591,15 +698,16 @@ vm.runInContext(`
     setLiveTerm: (t) => { liveTerm = t; },
     connectPty, connectView, openTerminal, closeTerminal, composeSend, wsScrollKey, viewScroll,
     createLineScroller,
-    setTerminalMode, toggleMobileMode, setLiveFilter, setLiveSearch, setLiveGroup,
+    setTerminalMode, setLiveFilter, setLiveSearch, setLiveGroup,
     renderLiveSessions, toggleBrowserNotifications,
     setLastSessions: (s) => { _lastStatusSessions = s; },
-    ackSupported: () => viewAckSupported,
+    box: () => updateBox(),
   };
 `, sandbox);
 const S = sandbox.__s;
 const el = (id) => sandbox.document.getElementById(id);
-const dispatchKey = (key) => (docHandlers.keydown || []).forEach(fn => fn({ key, preventDefault() {}, stopPropagation() {} }));
+const dispatchKey = (key) => (docHandlers.keydown || []).forEach(fn => fn({ key, target: sandbox.document.activeElement || sandbox.document.body, preventDefault() {}, stopPropagation() {} }));
+const popstate = (st, hash) => { sandbox.history.state = st; sandbox.location.hash = hash; winHandlers.popstate.forEach(f => f({ state: st })); };
 const results = [];
 function check(name, cond) { results.push({ name, ok: !!cond }); }
 (async () => {
@@ -619,7 +727,7 @@ function check(name, cond) { results.push({ name, ok: !!cond }); }
 
 
 def test_agy_cards_and_mobile_reader_parity():
-    """agy sessions show host/model/ctx/subagents chips and open in Reader mode on mobile (not forced to PTY!)."""
+    """agy sessions show host/model/ctx/subagents chips and open in Chat."""
     out = _run_full_js("""
     const sessions = [
       {
@@ -642,10 +750,9 @@ def test_agy_cards_and_mobile_reader_parity():
     check('subagent count badge rendered', html.includes('2 subagents'));
     check('decision chip rendered', html.includes('decision'));
 
-    // Mobile default is Reader — agy MUST open in Reader mode (NOT forced to PTY!)
     S.openTerminal('e3n-agy');
-    check('agy opens in Reader mode on mobile', S.getLiveMode() === 'reader');
-    check('reader connected /ws/view for agy', FakeSocket.last.url.includes('/ws/view/e3n-agy'));
+    check('agy opens in Chat', S.getLiveMode() === 'reader');
+    check('over /ws/view', FakeSocket.last.url.includes('/ws/view/e3n-agy'));
     S.closeTerminal();
     """)
     assert out["total"] == 8
@@ -713,60 +820,44 @@ def test_escape_modal_stack_and_reader_search_and_xterm_guard():
     check('4th Escape closes Reader search WITHOUT closing terminal',
           !sandbox.isReaderSearchOpen() && el('terminal-overlay').classList.contains('open'));
 
-    // Focus inside xterm -> Escape must NOT close terminal!
+    dispatchKey('Escape');
+    check('Escape never closes a session', el('terminal-overlay').classList.contains('open'));
+
+    // In Terminal it belongs to the program; xterm sends its own, so there it is not sent twice.
+    S.setTerminalMode('terminal'); FakeSocket.last.onopen(); sent.length = 0;
+    dispatchKey('Escape');
+    check('Terminal: to the program', sent.length === 1 && sent[0].data === 'Escape' && el('terminal-overlay').classList.contains('open'));
     const xtermInput = sandbox.document.createElement('textarea');
-    xtermInput.classList.add('xterm-helper-textarea');
+    xtermInput.classList.add('xterm-helper-textarea'); xtermInput._inXterm = true;
     sandbox.document.activeElement = xtermInput;
     dispatchKey('Escape');
-    check('Escape while xterm focused keeps terminal open', el('terminal-overlay').classList.contains('open'));
-
-    // Blur xterm -> Escape now closes terminal and clears overlay-open
-    sandbox.document.activeElement = null;
-    dispatchKey('Escape');
-    check('Escape after blur closes terminal', !el('terminal-overlay').classList.contains('open'));
+    check('not twice from xterm', sent.length === 1);
+    S.closeTerminal();
     check('overlay-open cleared after all closed', !sandbox.document.body.classList.contains('overlay-open'));
     """)
-    assert out["total"] == 8
+    assert out["total"] == 9
 
 
-def test_tiled_grid_2x2_focus_strip_no_leak_and_hover_filter():
-    """Grid layout chooses 2x2 for 4 panes, Focus layout never leaks .focus-strip,
-    dead tiles are pruned, and ?1003h hover spam is filtered."""
+def test_hover_motion_is_throttled():
+    """?1003h hover spam (button 35) is thinned; clicks and the wheel pass."""
     out = _run_full_js("""
-    const d4 = sandbox.computeGridDims(4);
-    check('4 panes choose 2x2 grid (not 3x2)', d4.cols === 2 && d4.rows === 2);
-    const d6 = sandbox.computeGridDims(6);
-    check('6 panes choose 3x2 grid', d6.cols === 3 && d6.rows === 2);
-
-    // Populate tiled-grid with 4 tiles and run applyLayout('focus') 5 times
-    const grid = el('tiled-grid');
-    for (let i = 0; i < 4; i++) {
-      const t = sandbox.document.createElement('div');
-      t.classList.add('tile');
-      t.id = 'tile-s' + i;
-      t.dataset.session = 's' + i;
-      grid.appendChild(t);
-    }
-    for (let k = 0; k < 5; k++) sandbox.applyLayout('focus');
-    const strips = grid.querySelectorAll('.focus-strip');
-    check('repeated focus layout has exactly 1 .focus-strip (no leak)', strips.length === 1);
-    check('all 4 tiles preserved across focus layouts', grid.querySelectorAll('.tile').length === 4);
-
-    // Switch back to grid -> 0 focus strips and 4 tiles
-    sandbox.applyLayout('grid');
-    check('switching back to grid cleans up .focus-strip', grid.querySelectorAll('.focus-strip').length === 0);
-    check('gridTemplateColumns is 2 cols for 4 tiles', grid.style.gridTemplateColumns === 'repeat(2, 1fr)');
-
-    // Hover motion throttle (?1003h button 35)
     const st = { lastHoverAt: 0 };
-    const first = sandbox.ClankerUtils.filterPtyHover('\\x1b[<35;10;20M', st, 100);
-    const second = sandbox.ClankerUtils.filterPtyHover('\\x1b[<35;11;20M', st, 100);
-    const click = sandbox.ClankerUtils.filterPtyHover('\\x1b[<0;10;20M', st, 100);
-    const wheel = sandbox.ClankerUtils.filterPtyHover('\\x1b[<64;10;20M', st, 100);
-    check('burst hover motion throttled', first === '\\x1b[<35;10;20M' && second === '');
-    check('mouse clicks and wheel pass through untouched', click === '\\x1b[<0;10;20M' && wheel === '\\x1b[<64;10;20M');
+    const f = (d) => sandbox.ClankerUtils.filterPtyHover(d, st, 100);
+    check('burst hover motion throttled', f('\\x1b[<35;10;20M') === '\\x1b[<35;10;20M' && f('\\x1b[<35;11;20M') === '');
+    check('clicks and wheel pass', f('\\x1b[<0;10;20M') === '\\x1b[<0;10;20M' && f('\\x1b[<64;10;20M') === '\\x1b[<64;10;20M');
     """)
-    assert out["total"] == 8
+    assert out["total"] == 2
+
+
+def test_the_columns_of_the_wall_fit_the_screen():
+    out = _run_full_js("""
+    const c = sandbox.ClankerTiles.columnsFor;
+    check('6 on a laptop: 3 x 2', c(6, 1428, 840) === 3);
+    check('4 on a laptop: 2 x 2', c(4, 1428, 840) === 2);
+    check('2 side by side', c(2, 1428, 840) === 2);
+    check('3 on a tall screen: one above the other', c(3, 800, 1200) === 1);
+    """)
+    assert out["total"] == 4
 
 
 def test_reader_agy_prompt_and_pty_geometry_and_no_onload_notif_prompt():
@@ -778,18 +869,17 @@ def test_reader_agy_prompt_and_pty_geometry_and_no_onload_notif_prompt():
     S.toggleBrowserNotifications();
     check('explicit user toggle requests permission', notifPermCalls === 1);
 
-    // Reader status strip matches BOTH Claude Code `❯` and agy `>` prompt
+    // Chat's closed panel shows the agent's status rows, for Claude and for agy
     S.openTerminal('agy-test');
-    sandbox.readerFrame('older line\\n> type a message\\n──────────\\nmodel: gemini · ctx 42%\\n');
-    check('readerFrame extracts status below agy > prompt',
-          el('reader-status').innerHTML.includes('ctx 42%') && !el('reader-status').innerHTML.includes('older line'));
-    sandbox.readerFrame('old claude line\\n❯ hello\\n──────────\\nopus | ctx:55%\\n');
-    check('readerFrame extracts status below claude ❯ prompt',
-          el('reader-status').innerHTML.includes('ctx:55%') && !el('reader-status').innerHTML.includes('old claude line'));
+    const rowsOf = () => el('reader-status').children.map(n => n.innerHTML).join('|');
+    const paint = () => new Promise(done => setTimeout(done, 5));
+    sandbox.readerFrame('older line\\n> type a message\\n──────────\\nmodel: gemini · ctx 42%\\n'); await paint();
+    check('the status rows of agy', rowsOf().includes('ctx 42%') && !rowsOf().includes('older line'));
+    sandbox.readerFrame('old claude line\\n❯ hello\\n──────────\\nopus | ctx:55%\\n'); await paint();
+    check('the status rows of claude', rowsOf().includes('ctx:55%') && !rowsOf().includes('old claude line'));
     S.closeTerminal();
 
-    // connectPty passes ?cols=&rows=, reads meta.ack, drops JSON frames from xterm,
-    // wraps compose in bracketed paste, and wsScrollKey never calls focus()
+    // connectPty passes ?cols=&rows=, drops JSON frames from xterm, and wsScrollKey never calls focus()
     let written = [];
     let focused = 0;
     const fakeTerm = {
@@ -807,21 +897,14 @@ def test_reader_agy_prompt_and_pty_geometry_and_no_onload_notif_prompt():
     check('connectPty passes cols & rows in WS query', ws.url.includes('cols=112') && ws.url.includes('rows=34'));
     ws.deliver({ type: 'meta', ack: true, agent: 'agy' });
     ws.deliver({ type: 'hb' });
-    check('PTY negotiated ack support from meta frame', S.ackSupported() === true);
     check('JSON control frames never written to xterm', written.length === 0);
-
-    sent.length = 0;
-    el('compose-input').value = 'line1\\nline2';
-    S.composeSend();
-    check('PTY compose wraps text in bracketed paste',
-          sent.length >= 1 && sent[0].type === 'input' && sent[0].data === '\\x1b[200~line1\\nline2\\x1b[201~');
 
     const focusBefore = focused;
     S.wsScrollKey('PPage');
     S.viewScroll('up');
     check('scroll keys never call liveTerm.focus()', focused === focusBefore);
     """)
-    assert out["total"] == 9
+    assert out["total"] == 7
 
 
 def test_sysmon_in_place_patching_and_balanced_grid():
@@ -861,14 +944,13 @@ def test_sysmon_in_place_patching_and_balanced_grid():
 
 
 def test_backdrop_click_dismisses_floating_windows_without_drag_false_close():
-    """Pressing outside any floating window (New Session, Switch Account, Tiled Picker,
+    """Pressing outside any floating window (New Session, Switch Account,
     Orchestration) dismisses it; clicking inside or dragging out from inside does NOT."""
     out = _run_full_js("""
     const innerChild = makeEl('inner-child');
     const cases = [
       ['newsess-overlay', () => el('newsess-overlay').classList.add('open')],
       ['acct-overlay', () => el('acct-overlay').classList.add('open')],
-      ['tile-picker', () => el('tile-picker').classList.add('open')],
       ['orch-overlay', () => el('orch-overlay').classList.add('open')],
     ];
     for (const [id, openIt] of cases) {
@@ -888,7 +970,7 @@ def test_backdrop_click_dismisses_floating_windows_without_drag_false_close():
       check(id + ' closes on outside backdrop click', ov.classList.contains('open') === false);
     }
     """)
-    assert out["total"] == 12
+    assert out["total"] == 9
 
 
 def test_new_session_form_offers_a_new_project():
@@ -954,11 +1036,12 @@ def test_a_read_only_session_opens_its_transcript_and_nothing_else():
     FakeSocket.last = null;
     S.openTerminal('bg-5f2ab19c');
     check('its name is the title', el('terminal-title').textContent === 'Old game');
-    check('Reader', S.getLiveMode() === 'reader');
+    check('Chat', S.getLiveMode() === 'reader');
+    check('nothing to type into', el('terminal-overlay').classList.contains('no-input'));
     check('no socket', FakeSocket.last === null);
     check('the page says why', el('terminal-body').children.some(c => (c.textContent || '').includes('outside tmux')));
-    S.setTerminalMode('pty');
-    check('Term is refused', S.getLiveMode() === 'reader' && FakeSocket.last === null);
+    S.setTerminalMode('terminal');
+    check('Terminal is refused', S.getLiveMode() === 'reader' && FakeSocket.last === null);
     S.closeTerminal();
     S.openTerminal('other-cc');
     check('the next session is not read only', FakeSocket.last && FakeSocket.last.url.includes('/ws/'));
@@ -1012,3 +1095,241 @@ def test_scrolling_moves_as_far_as_the_wheel_or_the_finger():
     check('and the same on the way down', at === 30 && sum() === -2);
     sandbox.Date.now = realNow;
     """)
+
+
+
+def test_two_modes_and_every_session_opens_in_chat():
+    """M3: Chat and Terminal. The Terminal of a touch device is the screen as text, whatever
+    its width: a phone on its side is wide. Terminal holds for a session until it is closed."""
+    _run_full_js("""
+    const n = () => FakeSocket.all.length;
+    
+    sandbox.innerWidth = 844;
+    S.setTerminalMode('terminal');
+    check('no session: nothing', S.getLiveMode() === null);
+    S.openTerminal('a');
+    check('Chat', S.getLiveMode() === 'reader' && el('compose-bar').classList.contains('show'));
+    check('the box names the Enter key', /Enter: new line/.test(el('compose-input').placeholder) && el('compose-input').enterKeyHint === 'enter');
+    check('the keys are for touch', el('terminal-overlay').classList.contains('touch'));
+    let k = n();
+    const chat = el('terminal-body').children[0];
+    S.setTerminalMode('terminal');
+    check('Terminal on touch: text, by the same socket', S.getLiveMode() === 'view' && n() === k);
+    check('the whole screen, not the few rows of Chat', sent[sent.length - 1].type === 'rows' && sent[sent.length - 1].n === 0);
+    check('Chat is behind it', el('terminal-body').classList.contains('chat-behind'));
+    check('with the box', el('compose-bar').classList.contains('show'));
+    S.setTerminalMode('reader');
+    check('and back', S.getLiveMode() === 'reader' && n() === k && el('terminal-body').children[0] === chat && !el('terminal-body').classList.contains('chat-behind'));
+    S.setTerminalMode('terminal');
+    S.openTerminal('b');
+    check('the next card opens in Chat', S.getLiveMode() === 'reader');
+    S.openTerminal('a');
+    check('a is still in Terminal', S.getLiveMode() === 'view');
+    S.closeTerminal(); S.openTerminal('a');
+    check('until it is closed', S.getLiveMode() === 'reader');
+    S.closeTerminal();
+
+    touch = false; S.openTerminal('a');
+    check('desktop: Enter sends', /Enter sends/.test(el('compose-input').placeholder) && !el('terminal-overlay').classList.contains('touch'));
+    S.setTerminalMode('terminal');
+    check('desktop: xterm, and no box', S.getLiveMode() === 'pty' && !el('compose-bar').classList.contains('show'));
+    S.closeTerminal();
+    check('no mode is stored', !Object.keys(store).some(x => /mode|compose$/.test(x)));
+    """)
+
+
+def test_the_address_names_the_session_and_back_closes_it():
+    """F19: Back left the dashboard, a reload lost the session, and nothing could link to one."""
+    _run_full_js("""
+    const h = sandbox.history, loc = sandbox.location, len = h.length;
+    S.openTerminal('a b');
+    check('in the address', loc.hash === '#s=a%20b' && h.length === len + 1);
+    popstate(null, '');
+    check('Back closes it', S.getLiveName() === null && !el('terminal-overlay').classList.contains('open'));
+    popstate({ s: 'a b' }, '#s=a%20b');
+    check('Forward opens it', S.getLiveName() === 'a b');
+    S.openTerminal('c');
+    check('another card replaces it', loc.hash === '#s=c' && h.length === len + 1);
+    S.closeTerminal();
+    check('the X clears the address', loc.hash === '');
+    S.openTerminal('d');
+    check('and entries do not pile up', loc.hash === '#s=d' && h.length === len + 1);
+    popstate(null, '');
+    check('Back from there: the list', S.getLiveName() === null);
+    """)
+
+
+def test_chat_goes_to_sleep_behind_the_terminal_and_wakes_up():
+    """The seam with reader.js: a Chat that can sleep is told when, and gets its name and a way
+    to connect back. When it no longer has the session, it is built anew: never an empty page."""
+    _run_full_js("""
+    const calls = [], log = (n, r) => (...a) => { calls.push([n, ...a.map(x => typeof x === 'function' ? 'fn' : x)].join(' ')); const f = a.find(x => typeof x === 'function'); if (f) f(); return r; };
+    let has = true;
+    sandbox.buildReaderTerminal = log('build'); sandbox.readerSuspend = log('suspend'); sandbox.teardownReader = log('teardown');
+    sandbox.readerResume = (...a) => log('resume', has)(...(has ? a : a.slice(0, 1)));
+    const did = () => calls.splice(0).join(' | ');
+    const n = () => FakeSocket.all.length;
+    S.openTerminal('a');
+    check('built, and it connects', did() === 'build a fn' && n() === 1);
+    S.setTerminalMode('terminal'); S.setTerminalMode('reader');
+    check('touch: asleep, awake, the same socket', did() === 'suspend | resume a fn' && n() === 1);
+    S.closeTerminal(); did();
+
+    touch = false; S.openTerminal('a'); did(); let k = n();
+    S.setTerminalMode('terminal'); S.setTerminalMode('reader');
+    check('desktop: awake over a new socket', did() === 'suspend | resume a fn' && n() === k + 1 && FakeSocket.last.url.includes('/ws/view/a'));
+    has = false; S.setTerminalMode('terminal'); S.setTerminalMode('reader');
+    check('forgotten: built anew', did() === 'suspend | resume a | build a fn' && n() === k + 2);
+
+    const said = []; sandbox.readerSent = (...a) => said.push('sent ' + a.join()); sandbox.readerSendFailed = (...a) => said.push('failed ' + a.join());
+    const ws = FakeSocket.last; el('compose-input').value = 'hi'; S.composeSend();
+    ws.deliver({ type: 'ack', seq: sent[sent.length - 1].seq, ok: false, err: 'no' });
+    check('Chat hears of a message and of its failure', said.join(' | ') === 'sent hi | failed hi');
+    S.closeTerminal(); did();
+
+    S.setLastSessions([{ session: 'old', command: 'claude', state: 'waiting', target: null, open_id: 'bg-1', open: 'read' }]);
+    k = n(); S.openTerminal('bg-1');
+    check('read only: no way to connect', did() === 'build bg-1 ' && n() === k);
+    S.closeTerminal();
+    """)
+
+# ── The wall of tiles (tiled.js) ──
+
+_WALL = r"""
+// Tiles are built from innerHTML, which this fake DOM does not parse: a part exists when
+// the code asks for it, and is the same one every time.
+const lazy = (e) => {
+  const parts = {};
+  e.querySelector = (s) => parts[s] || (parts[s] = lazy(makeEl()));
+  e.replaceWith = (n) => { const p = e.parentNode; p.insertBefore(n, e); p.removeChild(e); };
+  e.contains = () => false;
+  return e;
+};
+sandbox.document.createElement = (t) => lazy(makeEl('', t));
+sandbox.matchMedia = () => ({ matches: false, addEventListener() {}, addListener() {} });   // a desktop
+sandbox.location.hash = '#tiles';
+sandbox.history = { state: null, pushState() {}, replaceState() {}, back() {} };
+const row = (session, state, more) => Object.assign({ session, state, target: session + ':0.0', substate: '', command: 'claude' }, more);
+const wall = () => el('tiled-grid').children.map(t => t.dataset.session).join(' ');
+"""
+
+
+def test_the_wall_shows_who_needs_you_and_never_moves_what_you_use():
+    """1200 x 400 has room for two tiles."""
+    out = _run_full_js("""
+    const T = sandbox.tiledStatus;
+    store.clanker_tiles_pinned = '[]';
+    sandbox.openTiledView();
+    T([row('idle1', 'done'), row('busy', 'working'), row('ask', 'waiting', { substate: 'decision' })]);
+    check('needs you first, then working', wall() === 'ask busy');
+    T([row('idle1', 'waiting'), row('busy', 'working'), row('ask', 'waiting')]);
+    check('one that starts to need you takes the least important place', wall() === 'ask idle1');
+    sandbox.ClankerUtils.draft('idle1', 'half a sentence');
+    T([row('idle1', 'done'), row('busy', 'waiting'), row('ask', 'waiting')]);
+    check('a tile with your text in it stays', wall() === 'ask idle1');
+    check('it is said who has a tile', sandbox.ClankerTiles.has('ask') && !sandbox.ClankerTiles.has('busy'));
+    sandbox.ClankerUtils.draft('idle1', '');
+    T([row('idle1', 'done'), row('busy', 'waiting'), row('ask', 'waiting')]);
+    check('and goes when the text is gone', wall() === 'ask busy');
+    sandbox.closeTiledView();
+    check('no connection is left', FakeSocket.all.length > 2 && FakeSocket.all.every(s => s.readyState === 3));
+    """, _WALL)
+    assert out["total"] == 6
+
+
+def test_pinned_sessions_have_their_tiles_when_the_wall_opens():
+    out = _run_full_js("""
+    sandbox.openTiledView();
+    sandbox.tiledStatus([row('a', 'waiting'), row('b', 'waiting'), row('mine', 'done')]);
+    check('the pinned one is there', wall() === 'a mine');
+    sandbox.closeTiledView();
+    """, _WALL + "store.clanker_tiles_pinned = '[\"mine\"]';")
+    assert out["total"] == 1
+
+
+def test_a_message_from_a_tile_is_one_frame_with_one_verdict():
+    out = _run_full_js("""
+    const until = async (f) => { for (let i = 0; i < 2000 && !f(); i++) await new Promise(r => setTimeout(r, 5)); };
+    sandbox.openTiledView();
+    sandbox.tiledStatus([row('one', 'done'), row('two', 'done')]);
+    const tile = el('tiled-grid').children[0], ws = FakeSocket.all.find(s => s.url.endsWith('/one'));
+    const box = () => tile.children[tile.children.length - 1];
+    const press = (key, more) => box().querySelector('textarea').dispatch('keydown', Object.assign({ key, preventDefault() {}, stopPropagation() {} }, more));
+    tile.dispatch('click', { target: { closest: () => null } });
+    const ta = box().querySelector('textarea');
+    check('the box says to whom', box().querySelector('.tile-to').innerHTML.includes('To <b>'));
+    ta.value = 'hello';
+    ta.dispatch('input');
+    press('Enter', { shiftKey: true });
+    check('Shift+Enter sends nothing', sent.length === 0);
+    press('Enter');
+    await until(() => sent.length);
+    check('one frame', sent.length === 1 && sent[0].type === 'message' && sent[0].data === 'hello' && ta.value === 'hello');
+    ws.deliver({ type: 'ack', seq: sent[0].seq, ok: true });
+    await until(() => ta.value === '' && !ta.readOnly);
+    check('then the box is empty', ta.value === '' && sandbox.ClankerUtils.draft('one') === '');
+    ta.value = 'lost'; ta.dispatch('input'); press('Enter'); await until(() => sent.length > 1);
+    ws.deliver({ type: 'ack', seq: sent[1].seq, ok: false, err: 'no such pane' });
+    await until(() => !ta.readOnly);
+    check('refused: the text stays', sent.length === 2 && ta.value === 'lost' && sandbox.ClankerUtils.draft('one') === 'lost');
+    sandbox.closeTiledView();
+    """, _WALL)
+    assert out["total"] == 5
+
+
+def test_a_tile_holds_a_message_back_while_agy_asks():
+    _run_full_js("""
+    const until = async (f) => { for (let i = 0; i < 2000 && !f(); i++) await new Promise(r => setTimeout(r, 5)); };
+    const q = (state, substate) => { const l = [row('one', state, { substate, agent: 'agy', command: 'agy' })]; S.setLastSessions(l); sandbox.tiledStatus(l); };
+    sandbox.openTiledView(); q('waiting', 'decision');
+    const tile = el('tiled-grid').children[0];
+    tile.dispatch('click', { target: { closest: () => null } });
+    const box = tile.children[tile.children.length - 1], ta = box.querySelector('textarea'), note = tile.querySelector('.tile-note');
+    const send = () => box.querySelector('.tile-send').dispatch('click');
+    ta.value = 'no, wait'; ta.dispatch('input'); send();
+    check('held back, said, and the text stays', sent.length === 0 && ta.value === 'no, wait' && note.textContent.startsWith('one asks something'));
+    const b = note.children[note.children.length - 1];
+    check('the way out', b.textContent === 'Type anyway');
+    b.dispatch('click'); await until(() => sent.length);
+    check('one message', sent.length === 1 && sent[0].type === 'message' && sent[0].data === 'no, wait');
+    FakeSocket.last.deliver({ type: 'ack', seq: sent[0].seq, ok: true }); await until(() => !ta.readOnly);
+    ta.value = 'next'; ta.dispatch('input'); send();
+    check('held back again', sent.length === 1 && note.classList.contains('show'));
+    q('done', '');
+    check('answered: the line goes', !note.classList.contains('show'));
+    send(); await until(() => sent.length > 1);
+    check('and it is sent', sent[1].data === 'next');
+    sandbox.closeTiledView();
+    """, _WALL)
+
+
+def test_one_notification_for_each_time_a_session_starts_to_need_you():
+    out = _run_full_js("""
+    const N = sandbox.updateNotifications, ask = (n, why) => row(n, 'waiting', { substate: why || '' });
+    N([ask('a')]); N([ask('a')]);
+    check('once', notes.length === 1 && notes[0] === 'a');
+    N([ask('a'), ask('b')]);
+    check('the second session alone', notes.length === 2 && notes[1] === 'b');
+    N([ask('a', 'decision'), ask('b')]);
+    check('a new reason is new', notes.length === 3 && notes[2] === 'a');
+    N([row('a', 'working'), ask('b')]); N([ask('a', 'decision'), ask('b')]);
+    check('and so is the next question', notes.length === 4);
+    check('kept over a reload', JSON.parse(store.clanker_notified).b === 'waiting');
+    """, _WALL + """
+    const notes = [];
+    sandbox.Notification = function (t, o) { notes.push(o.body); };
+    sandbox.Notification.permission = 'granted';
+    store.clanker_browser_notifs = '1';
+    """)
+    assert out["total"] == 5
+
+
+def test_a_card_opens_from_the_keyboard_and_a_shell_can_be_ended_on_it():
+    out = _run_full_js("""
+    S.renderLiveSessions([row('sess', 'done'), row('sh', 'idle', { command: 'shell', agent: 'shell' })]);
+    const html = el('live-sessions').innerHTML;
+    check('the name is a button', (html.match(/<button type="button" class="session-open">/g) || []).length === 2);
+    check('only the shell has End', (html.match(/class="session-end"/g) || []).length === 1 && html.includes("endShell('sh'"));
+    check('a shell is no Claude session', el('live-sessions').innerHTML.includes('>shell</span>'));
+    """, _WALL)
+    assert out["total"] == 3

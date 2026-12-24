@@ -1,0 +1,302 @@
+"""Every finished turn of a Claude Code session, read from the session's own transcript.
+
+Why the transcript (2026-12-23): the notifier used to infer a finished turn from the
+registry's status going working -> idle. That edge does not exist when a background
+command runs (status `shell`), nor when a background agent runs (status stays `busy`),
+nor for a turn that ends around a dashboard restart: 41 pings for about 1118 finished
+turns in 48 h. The transcript is a log on disk: every turn end is a line in it, 0.2 to
+2 s after the event, whatever still runs, and a reader that keeps its position catches
+up after a restart. A hook would tell of the same event no sooner, in no session that
+did not load it, and only while its command works.
+
+  feed(st, entry)     one transcript entry -> the turns that it shows as finished
+  read(st, now)       the new entries of a transcript -> finished turns
+  decide(turn, ...)   ping or silence, with the reason
+
+A turn: {key, t, done, by, human, text, err, agents, next}. `t` is the time of its last
+message, `done` of the turn_duration line after it. `key` is the id of its last
+assistant message: the ledger (lib/pingledger.py) pings each key once. `by` is what
+started it: "human", or a wake ("task": a background job ended, "peer": another Claude
+session, "cron", "hook"). `human` is true when the operator wrote anything in the turn.
+`next` is what started the following turn, None while there is none.
+
+The state `st` is a plain dict (JSON): it is stored with the ledger.
+"""
+import json
+import os
+import re
+from datetime import datetime
+
+import turns
+
+FIRST_READ_BYTES = 4 * 1024 * 1024   # of a transcript that is new to the ledger
+CHUNK_BYTES = 32 * 1024 * 1024       # at most this much of one transcript per call
+UNCONFIRMED_SECS = 20                # a final message without the turn_duration line, session at rest
+UNCONFIRMED_BUSY_SECS = 90           # the same while the registry says busy (stop hooks may run)
+STATUS_LAG_SECS = 4                  # the registry's status can lag the transcript by a second or two
+SETTLE_SECS = 12                     # a wake that leaves nothing running: the session stays quiet this long
+_WANTED = (b'"type":"user"', b'"type":"assistant"', b'"type":"system"', b'"type":"attachment"')
+_SPACED = tuple(w.replace(b":", b": ") for w in _WANTED)
+
+
+def new_state(path, pos=0):
+    return {"path": path, "pos": pos, "by": None, "human": False, "human_t": 0.0,
+            "said": "", "last_id": None, "end": None, "owed": False, "asked": [], "cmd": None}
+
+
+def when(entry):
+    try:
+        return datetime.fromisoformat(str(entry.get("timestamp")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _text(entry):
+    c = (entry.get("message") or {}).get("content")
+    if isinstance(c, str):
+        return c
+    return "\n".join(b.get("text") or "" for b in c or [] if isinstance(b, dict) and b.get("type") == "text")
+
+
+def cause(entry, text):
+    """What a user entry is: "human", a wake ("task", "peer", "cron", "hook", or the
+    origin's own word), "interrupt", "local" (the output of a local command), or None:
+    part of the turn that runs (a skill's text, a summary, an image note)."""
+    origin = entry.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if kind:
+        return {"task-notification": "task"}.get(kind, kind)
+    t = text.lstrip()
+    if entry.get("isCompactSummary") or not t:
+        return None
+    if t.startswith("[Request interrupted by user"):
+        return "interrupt"
+    if t.startswith("<local-command-stdout"):
+        return "local"
+    if t.startswith("Stop hook feedback"):
+        return "hook"
+    if t.startswith("Another Claude session"):
+        return "peer"
+    if t.startswith("<task-notification"):
+        return "task"
+    if entry.get("promptSource") == "system":
+        return "cron"
+    if entry.get("isMeta"):
+        return None
+    return "human"
+
+
+def _finish(st, following):
+    """The pending end becomes a finished turn; the next one starts clean."""
+    end, st["end"] = st["end"], None
+    # a turn whose start was not read (a very long one, on the first read) counts as the operator's
+    turn = {**end, "by": st["by"] or "human", "human": st["human"] or st["by"] is None, "next": following}
+    st["by"], st["human"], st["said"], st["last_id"] = None, False, "", None
+    return turn
+
+
+def _starts_work(entry):
+    r = entry.get("toolUseResult")
+    return isinstance(r, dict) and bool(r.get("backgroundTaskId") or r.get("isAsync")
+                                        or r.get("status") in ("async_launched", "teammate_spawned"))
+
+
+def feed(st, entry):
+    """Take one transcript entry; return the turns it shows as finished (0 or 1)."""
+    if entry.get("isSidechain"):
+        return []
+    kind, out = entry.get("type"), []
+    if kind == "assistant":
+        msg = entry.get("message") or {}
+        text = _text(entry)
+        failed = bool(entry.get("isApiErrorMessage") or entry.get("error"))
+        if text:
+            st["said"] = text
+        st["last_id"] = msg.get("id") or entry.get("uuid")
+        uses = any(isinstance(b, dict) and b.get("type") == "tool_use" for b in msg.get("content") or [])
+        if failed or (msg.get("stop_reason") not in (None, "tool_use", "pause_turn") and not uses):
+            err = None
+            if failed:
+                code = str(entry.get("error") or "")
+                err = "limit" if turns.LIMIT_RX.search(text or "") or turns.LIMIT_RX.search(code) else "error"
+            # an API error has no message id of its own that is sure to be unique: its entry has
+            key = entry.get("uuid") if failed else st["last_id"]
+            st["end"] = {"key": key, "t": when(entry) or 0.0, "text": st["said"], "err": err, "agents": 0}
+        else:
+            st["end"] = None
+    elif kind == "system":
+        if entry.get("subtype") == "turn_duration" and (st["end"] or st["last_id"]):
+            # no final message: the turn ended on a silent tool call
+            st["end"] = st["end"] or {"key": st["last_id"], "t": when(entry) or 0.0, "text": st["said"], "err": None}
+            st["end"]["agents"] = (entry.get("pendingBackgroundAgentCount") or 0) + (entry.get("pendingWorkflowCount") or 0)
+            if st["end"]["agents"]:
+                st["owed"] = True
+            st["end"]["done"] = when(entry) or st["end"]["t"]
+            out.append(_finish(st, None))
+    elif kind == "attachment":
+        # a message that came while the turn ran and was given to it
+        a = entry.get("attachment") or {}
+        origin = a.get("origin")
+        if a.get("type") == "queued_command" and isinstance(origin, dict) and origin.get("kind") == "human":
+            _operator(st, entry)
+    elif kind == "user":
+        content = (entry.get("message") or {}).get("content")
+        if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            st["end"] = None
+            if _starts_work(entry):
+                st["owed"] = True
+            return out
+        text = _text(entry)
+        why = cause(entry, text)
+        if why is None:
+            return out
+        if why == "local":
+            if st["cmd"] is not None:            # /model, /clear: no turn came of it
+                st["by"], st["human"] = st["cmd"]
+                st["cmd"] = None
+            return out
+        if why == "interrupt":
+            # the operator stopped it with their own hand: nothing to tell them
+            out.append({"key": entry.get("uuid"), "t": when(entry) or 0.0, "text": "", "err": None, "agents": 0,
+                        "by": "interrupt", "human": False, "next": None})
+            st.update(end=None, by=None, human=False, said="", last_id=None)
+            return out
+        if why == "hook" and st["end"]:
+            st["end"] = None                     # a stop hook sent the turn back to work
+            return out
+        if st["end"]:
+            out.append(_finish(st, why))
+        st["cmd"] = (st["by"], st["human"]) if text.lstrip().startswith("<command-name>") else None
+        st["by"] = why
+        if why == "task":
+            st["owed"] = True
+        if why == "human":
+            _operator(st, entry)
+    return out
+
+
+def _operator(st, entry):
+    st["human"], st["human_t"], st["asked"] = True, when(entry) or st["human_t"], []
+
+
+def read(st, now, at_rest=True, on_fault=None):
+    """The turns that the new entries of st["path"] show as finished. A final message
+    whose turn_duration line does not come (an older or newer Claude Code) counts after
+    UNCONFIRMED_SECS at rest, UNCONFIRMED_BUSY_SECS otherwise: late, never lost."""
+    out, size = [], os.path.getsize(st["path"])
+    if size < st["pos"]:                         # rewritten: its keys tell what is known
+        st["pos"] = 0
+    if size > st["pos"]:
+        with open(st["path"], "rb") as f:
+            f.seek(st["pos"])
+            raw = f.read(CHUNK_BYTES)
+        cut = raw.rfind(b"\n") + 1               # a line that is still being written waits
+        if not cut and len(raw) == CHUNK_BYTES:
+            cut = len(raw)                       # one line larger than a chunk: skip it
+        for line in raw[:cut].split(b"\n"):
+            if not (any(w in line for w in _WANTED) or any(w in line for w in _SPACED)):
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            try:
+                out += feed(st, entry)
+            except Exception as e:               # one odd entry never holds up the rest
+                if on_fault:
+                    on_fault(e)
+        st["pos"] += cut
+    if st["end"] and st["pos"] >= size:
+        if now - st["end"]["t"] >= (UNCONFIRMED_SECS if at_rest else UNCONFIRMED_BUSY_SECS):
+            out.append(_finish(st, None))
+    return out
+
+
+def first_read(path):
+    """The state for a transcript that is new to the ledger: from its start, or from the
+    last FIRST_READ_BYTES of a long one (its keys and times tell what is news)."""
+    size = os.path.getsize(path)
+    st = new_state(path)
+    if size > FIRST_READ_BYTES:
+        with open(path, "rb") as f:
+            f.seek(size - FIRST_READ_BYTES)
+            f.readline()
+            st["pos"] = f.tell()
+    return st
+
+
+# ─── ping or silence ──────────────────────────────────────────────────────────
+
+_WORD = re.compile(r"[a-z0-9][\w'-]{2,}")
+_COMMON = frozenset("the and for you your that this with may can should shall could would will are is was were "
+                    "has have had not but from into then than them they its it's when what which who how one two "
+                    "any all still now yet need needs needed want waiting answer tell say reply please decision "
+                    "approval approve question".split())
+
+
+def _words(text):
+    return sorted(set(_WORD.findall(text.lower())) - _COMMON)
+
+
+def _asked_before(st, text):
+    """True when a wake repeats what an earlier one already asked since the operator last
+    wrote ("your approval is still open", every few minutes)."""
+    new = set(_words(text))
+    for old in st["asked"]:
+        both = new & set(old)
+        if not new or len(both) >= 0.5 * min(len(new), len(old) or 1):
+            return True
+    return False
+
+
+def decide(turn, st, status, now):
+    """(verdict, reason, what, ask): verdict "ping", "skip" or "wait" (ask again next tick).
+
+    The operator's own message was answered       -> ping, always, whatever still runs
+    a usage limit or an API error                 -> ping
+    a wake whose last message needs the operator  -> ping, once per question
+    a wake after which nothing runs any more      -> ping: all work is over
+    any other wake                                -> silence: the session goes on by itself
+
+    `status`: the registry's word for the session now ("busy" also means that agents run,
+    "shell" that a background command does), None when it has ended.
+    `what`: "finished", "answered" (work goes on), "question", "limit", "error"."""
+    if turn["by"] == "interrupt":
+        return "skip", "the operator interrupted it", None, None
+    if turn["next"] == "human" or st["human_t"] > turn["t"]:
+        return "skip", "the operator has written since", None, None
+    if turn["err"]:
+        if not turn["human"] and _asked_before(st, turn["text"]):
+            return "skip", "the same error again", None, None
+        _remember(st, turn["text"])
+        return "ping", turn["err"], turn["err"], None
+    ask = turns.asks(turn["text"]) or turns.needs_you(turn["text"])
+    went_on = bool(turn["next"] or st["by"])         # the next turn has started
+    age = now - turn.get("done", turn["t"])          # the stop hooks ran in between, for seconds on a busy box
+    if turn["human"]:
+        if status == "busy" and not (ask or went_on or turn["agents"]) and age < STATUS_LAG_SECS:
+            return "wait", "is it at rest, or do agents run?", None, None
+        running = went_on or bool(turn["agents"]) or status not in ("idle", "waiting", None)
+        st["owed"] = running
+        if ask:
+            _remember(st, ask)
+        return "ping", "the operator's message is answered", "question" if ask else "answered" if running else "finished", ask
+    if ask and not _asked_before(st, ask):
+        _remember(st, ask)
+        return "ping", "it needs the operator", "question", ask
+    if went_on:
+        return "skip", "it goes on by itself", None, None
+    if age < SETTLE_SECS:
+        return "wait", "settling", None, None
+    if status not in ("idle", "waiting", None):
+        return "skip", "it goes on by itself", None, None
+    if not st["owed"]:
+        return "skip", f"woken by {turn['by']}, no work was open", None, None
+    st["owed"] = False
+    return "ping", "all work is over", "question" if ask else "finished", ask
+
+
+def _remember(st, text):
+    st["asked"] = (st["asked"] + [_words(text)])[-12:]

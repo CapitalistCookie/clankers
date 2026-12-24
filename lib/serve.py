@@ -6,6 +6,7 @@ import errno
 import hashlib
 import hmac
 import html as _html
+import itertools
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, quote
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -100,7 +102,9 @@ HOST = os.environ.get("CLANKER_SERVE_HOST", "127.0.0.1")
 # a successful 3-factor login) is the sole way past auth_middleware.
 import webauth
 import accounts
+import ccpings
 import claude_registry
+import pingledger
 import vhost_proxy
 
 # Cookie secret — resolved lazily at call time from CLANKER_COOKIE_SECRET or
@@ -355,7 +359,12 @@ button:hover {{ background: #a33a0a; }}
   </form>
   <div class="hint">Username + password + 6-digit code from Google Authenticator (or a one-time backup code).<br>
   First time? Enter username + password and leave the code blank — we'll set up your authenticator.</div>
-</div></body></html>'''
+</div>
+<script>
+// a ping's link names a session after the #: the browser carries it through the redirects, not through a form
+document.querySelector('form').action += location.hash;
+</script>
+</body></html>'''
 
 
 async def handle_login(request):
@@ -678,38 +687,18 @@ async def security_middleware(request, handler):
 # ══════════════════════════════════════════════════════════════════════════════
 
 class Cache:
-    """Simple TTL cache. Unkeyed by default (one slot); pass a key to get()/set()
-    for an endpoint whose payload varies by a request param (e.g. /api/panes?sessions=)
-    — each key gets its own TTL slot so distinct selections never clobber each other."""
+    """One value with a time to live."""
     def __init__(self, ttl):
         self.ttl = ttl
         self._data = None
         self._time = 0
-        self._keyed = {}
 
-    def get(self, key=None):
-        now = time.time()
-        if key is not None:
-            hit = self._keyed.get(key)
-            if hit is not None and now - hit[1] < self.ttl:
-                return hit[0]
-            return None
-        if now - self._time < self.ttl:
-            return self._data
-        return None
+    def get(self):
+        return self._data if time.time() - self._time < self.ttl else None
 
-    def set(self, data, key=None):
-        now = time.time()
-        if key is not None:
-            self._keyed[key] = (data, now)
-            # Bound the keyed map — selections churn as the operator changes tiles;
-            # drop entries past their TTL so it can't grow without limit.
-            if len(self._keyed) > 16:
-                self._keyed = {k: v for k, v in self._keyed.items()
-                               if now - v[1] < self.ttl}
-            return
+    def set(self, data):
         self._data = data
-        self._time = now
+        self._time = time.time()
 
 
 # TTL 300 > the refresher's 120s period: '/' serves warm cache always; the TTL
@@ -717,7 +706,6 @@ class Cache:
 _dashboard_cache = Cache(ttl=300)
 _status_cache = Cache(ttl=2)
 _status_locks = {}
-_panes_locks = {}
 _agy_locks = {}
 
 
@@ -1044,23 +1032,11 @@ def _bg_home_close(home, locked=False):
         _active_bridges.discard(home)
 
 
-def detect_session_state(pane, registry=None):
-    """A session's state from Claude Code's own registry record.
-
-    Returns 'working' | 'waiting' | 'idle':
-      - non-claude pane (a bash shell, etc.)          -> idle
-      - record status busy / shell                     -> working
-      - record status idle / waiting (needs you)       -> waiting
-      - claude pane with NO live record                -> waiting (at rest, so it
-        never produces a working->waiting edge; `_registry_watch` alerts when
-        the WHOLE fleet lacks records — one record-less pane is normal, e.g.
-        `claude agents` or a -p run)
-    """
-    if pane.get("command") != "claude":
-        return "idle"
-    if registry is None:
-        registry = read_session_registry()
-    rec = registry_record(pane, registry)
+def record_state(rec):
+    """'working' | 'waiting' (at rest) of a Claude pane, from Claude Code's own registry
+    record. Without a record it is at rest, so it never makes a working->waiting edge;
+    `_registry_watch` alerts when the WHOLE fleet lacks records (one such pane is
+    normal, e.g. `claude agents` or a -p run). Why it is at rest: rest_state()."""
     if rec is None:
         return "waiting"
     return REGISTRY_STATUS_TO_STATE.get(rec.get("status"), UNKNOWN_STATUS_STATE)
@@ -1075,7 +1051,7 @@ def is_trust_dialog(tail):
 
 def _vocab_watch(registry, now, watch, alert=None):
     """Unknown registry status values (a Claude Code vocabulary change) are mapped
-    to UNKNOWN_STATUS_STATE by detect_session_state; this makes the drift LOUD:
+    to UNKNOWN_STATUS_STATE by record_state; this makes the drift LOUD:
     one clanker alert per REGISTRY_LOSS_REALERT_SECS naming the values. Returns
     the sorted unknown values (empty when the vocabulary is fully known)."""
     unknown = sorted({str(r.get("status")) for r in registry
@@ -1284,55 +1260,8 @@ def rest_state(tail, rec):
     return "waiting", "question" if detail.endswith("?") else "waiting", detail
 
 
-def _craft_notification(sid, tail, waiting_for=None, rec=None):
-    """Build (title, priority, tags, body) for a stable at-rest session's ping,
-    by rest-substate — a blocking dialog outranks a finished turn outranks a
-    limit banner (nothing to do until reset). `waiting_for` is Claude's own
-    reason when its registry record says status 'waiting' (a permission /
-    question / elicitation dialog holds the session): authoritative, so it
-    upgrades a plain-looking tail to a decision ping.
-
-    With the session's registry record `rec` (2026-11-30, owner: "usage limits reached when they haven't"), the
-    same rest_state as the dashboard decides from Claude's record and transcript, not from 15 screen lines:
-    a dialog is "decision needed" with the dialog's own text (the AskUserQuestion question, or the tool waiting for
-    permission); a last message that asks something is "asks you" with the whole question; a limit or API error
-    only when the transcript records one; anything else is "finished — your turn".
-
-    Priorities are the agy ones (_craft_agy_notification): a question is "high", a finished turn "default"."""
-    if rec is not None:
-        state, rsub, rdetail = rest_state(tail, rec)
-        if rsub == "decision":
-            import turns
-            ask = turns.pending_dialog(rec)
-            return (f"{sid}: decision needed", "max", "warning",
-                    ask or (f"waiting for: {rdetail}" if rdetail else "Claude is waiting on an approval/choice dialog"))
-        if rsub == "question":
-            return (f"{sid}: asks you", "high", "question", rdetail)
-        if rsub == "limit":
-            return (f"{sid}: usage limit hit", "default", "hourglass_flowing_sand",
-                    rdetail or "Usage-limit banner showing")
-        if rsub == "error":
-            return (f"{sid}: erroring", "high", "rotating_light", rdetail or "Error banner showing")
-        return (f"{sid} finished — your turn", "default", "robot",
-                rdetail or _last_activity_line(tail) or "Claude Code is waiting for input")
-    sub, detail = classify_rest_state(tail)
-    if waiting_for and sub == "waiting":
-        sub, detail = "decision", f"waiting for: {waiting_for}"
-    if sub == "decision":
-        return (f"{sid}: decision needed", "max", "warning",
-                detail or "Claude is waiting on an approval/choice dialog")
-    if sub == "limit":
-        return (f"{sid}: usage limit hit", "default", "hourglass_flowing_sand",
-                detail or "Usage-limit banner showing")
-    if sub == "error":
-        return (f"{sid}: erroring", "high", "rotating_light",
-                detail or "Error banner showing")
-    body = _last_activity_line(tail)
-    return (f"{sid} finished — your turn", "default", "robot",
-            body or "Claude Code is waiting for input")
-
-
-# Track active PTY bridges so the reaper doesn't kill them
+# The open PTY bridges ("<host>/<session>#<id>") and the hidden homes of background
+# sessions ("web-bg-..."), which the reaper below must not kill
 _active_bridges = set()
 
 
@@ -1377,75 +1306,63 @@ def _pty_preexec(slave_fd):
     return _preexec
 
 
+# A web client must not fight the desktop over the window size: `largest` while one is
+# attached. The size from before is kept on the window itself (so it outlives a restart of
+# this server), and the last web client to close puts both back.
+def _web_size_take(session):
+    w = shlex.quote(f"={session}:")
+    return (f"tmux set-option -wqoF -t {w} @clanker_web_size '#{{window_width}} #{{window_height}}'; "
+            f"tmux set-option -wq -t {w} window-size largest")
+
+
+def _web_size_back(session):
+    w = shlex.quote(f"={session}:")
+    drop = f"tmux set-option -wqu -t {w} window-size"
+    return (f"set -- $(tmux show-options -wqv -t {w} @clanker_web_size); [ -n \"$2\" ] || exit 0; {drop}; "
+            f"[ -n \"$(tmux list-clients -t {shlex.quote('=' + session)})\" ] || "
+            f"{{ tmux resize-window -t {w} -x \"$1\" -y \"$2\"; {drop}; }}; "
+            f"tmux set-option -wqu -t {w} @clanker_web_size")
+
+
 class PtyBridge:
-    """Bridge between a WebSocket and a tmux session via a grouped session + PTY."""
+    """Bridge between a WebSocket and a tmux session: one more client of that session, in a
+    PTY. When the session is killed the client ends, so the page hears it."""
+
+    place = ""                                    # the host, for a remote session
 
     def __init__(self, target_session, cols=120, rows=40):
         self.target = target_session
-        self.web_session = f"web-{uuid.uuid4().hex[:8]}"
         self.cols = cols
         self.rows = rows
         self.master_fd = None
         self.proc = None
+        self.key = f"{self.place}/{target_session}#{uuid.uuid4().hex[:8]}"
+
+    def _argv(self):
+        r = subprocess.run(["sh", "-c", f"tmux has-session -t {shlex.quote('=' + self.target)} && "
+                            f"{{ {_web_size_take(self.target)}; }}"], capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            raise RuntimeError(f"tmux: {(r.stderr or r.stdout).strip()[:100]}")
+        return ["tmux", "attach-session", "-t", f"={self.target}"]
+
+    def _size_back(self):
+        subprocess.run(["sh", "-c", _web_size_back(self.target)], capture_output=True, timeout=5)
 
     def start(self):
-        """Create a grouped tmux session and attach via PTY."""
-        # Web client must not fight the desktop over window size. 'largest'
-        # while the bridge lives, and the PREVIOUS value is restored on close —
-        # the old code set it permanently, so one tiled-view visit left every
-        # target session resized against its desktop clients (the operator's
-        # 3-monitor mess, 2026-07-19).
-        self._prev_window_size = None
-        try:
-            out = subprocess.run(
-                ["tmux", "show-options", "-t", self.target, "window-size"],
-                capture_output=True, text=True, timeout=3,
-            ).stdout.strip()
-            if out.startswith("window-size "):
-                self._prev_window_size = out.split(None, 1)[1]
-        except Exception:
-            pass
-        subprocess.run(
-            ["tmux", "set-option", "-t", self.target, "window-size", "largest"],
-            capture_output=True, timeout=3,
-        )
-        result = subprocess.run(
-            ["tmux", "new-session", "-d", "-t", self.target,
-             "-s", self.web_session, "-x", str(self.cols), "-y", str(self.rows)],
-            capture_output=True, timeout=5,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"tmux new-session failed: {result.stderr.decode().strip()}")
-
-        # Let tmux finish initializing the session
-        time.sleep(0.15)
-
-        # Verify session exists before attaching
-        check = subprocess.run(
-            ["tmux", "has-session", "-t", self.web_session],
-            capture_output=True, timeout=3,
-        )
-        if check.returncode != 0:
-            raise RuntimeError(f"Session {self.web_session} not found after creation")
-
+        """Attach to the session in a PTY."""
+        _active_bridges.add(self.key)
+        argv = self._argv()
         master_fd, slave_fd = pty.openpty()
-        winsize = struct.pack("HHHH", self.rows, self.cols, 0, 0)
-        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
-
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
         env = os.environ.copy()
         env["TERM"] = "xterm-256color"
-        self.proc = subprocess.Popen(
-            ["tmux", "attach-session", "-t", self.web_session],
-            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
-            preexec_fn=_pty_preexec(slave_fd),
-            env=env,
-        )
-        os.close(slave_fd)
-
-        self.master_fd = master_fd
-        flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
-        fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-        _active_bridges.add(self.web_session)
+        try:
+            self.proc = subprocess.Popen(argv, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                                         preexec_fn=_pty_preexec(slave_fd), env=env)
+        finally:
+            os.close(slave_fd)
+            self.master_fd = master_fd
+        fcntl.fcntl(master_fd, fcntl.F_SETFL, fcntl.fcntl(master_fd, fcntl.F_GETFL) | os.O_NONBLOCK)
 
     def read(self):
         try:
@@ -1478,7 +1395,7 @@ class PtyBridge:
                         pass
 
     def close(self):
-        _active_bridges.discard(self.web_session)
+        _active_bridges.discard(self.key)
         if self.master_fd is not None:
             try:
                 os.close(self.master_fd)
@@ -1492,79 +1409,38 @@ class PtyBridge:
             except Exception:
                 pass
             self.proc = None
-        subprocess.run(
-            ["tmux", "kill-session", "-t", self.web_session],
-            capture_output=True, timeout=5,
-        )
-        # Restore the target's pre-bridge window-size (see start()). Restores
-        # only when NO other bridge remains anywhere (conservative: a tiled
-        # view holds many bridges; restoring under a live one would flip its
-        # target mid-use — worst case here is a restore deferred to last-close).
-        if getattr(self, "_prev_window_size", None) and not any(
-            b for b in _active_bridges if b != self.web_session
-        ):
-            t = self.target
-            if subprocess.run(["tmux", "has-session", "-t", f"={t}"], capture_output=True,
-                              timeout=3).returncode != 0:
-                t = _renamed_to(t)                   # renamed while the bridge lived
-            subprocess.run(
-                ["tmux", "set-option", "-t", f"={t}",
-                 "window-size", self._prev_window_size],
-                capture_output=True, timeout=3,
-            )
+        here = self.key.rpartition("#")[0]
+        if not any(b.rpartition("#")[0] == here for b in _active_bridges):
+            try:
+                self._size_back()
+            except Exception as e:                # the next web client to close tries again
+                log.warning("Window size of %s not restored: %s", self.target, e)
 
 
 class RemotePtyBridge(PtyBridge):
-    """An Antigravity session on a remote host (lib/agy.py): grouped remote
-    tmux attach over `ssh -t` in a PTY with TIOCSCTTY so resize events reach
-    the remote tmux via ssh window-change without shrinking desktop clients."""
+    """An Antigravity session on a remote host (lib/agy.py): the same over `ssh -t`, so a
+    resize reaches the remote tmux through the ssh window change."""
 
     def __init__(self, target_session, host, user, cols=120, rows=40):
+        self.place = host
         super().__init__(target_session, cols, rows)
         self.host, self.user = host, user
-        # clanker-web-* prefix: ignored by remote agy.rows() AND never touched by local web-* reaper
-        self.web_session = f"clanker-web-{uuid.uuid4().hex[:8]}"
 
-    def start(self):
-        import agy
-        if hasattr(agy, "attach_grouped_argv"):
-            argv = agy.attach_grouped_argv(
-                self.host, self.target, self.user, group_session=self.web_session
-            )
-        else:
-            argv = agy.attach_argv(self.host, self.target, self.user)
-        master_fd, slave_fd = pty.openpty()
-        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
-        env = os.environ.copy()
-        env["TERM"] = "xterm-256color"
-        self.proc = subprocess.Popen(argv, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
-                                     preexec_fn=_pty_preexec(slave_fd), env=env)
-        os.close(slave_fd)
-        self.master_fd = master_fd
-        fcntl.fcntl(master_fd, fcntl.F_SETFL, fcntl.fcntl(master_fd, fcntl.F_GETFL) | os.O_NONBLOCK)
-        _active_bridges.add(self.web_session)
+    def _argv(self):
+        import remote
+        s = shlex.quote("=" + self.target)
+        return remote.ssh_argv(remote.hosts()[self.host], self.user, tty=True) + [
+            f"tmux has-session -t {s} || exit 1; {_web_size_take(self.target)}; tmux -u attach-session -t {s}"]
+
+    def _size_back(self):
+        import remote
+        remote.run(remote.hosts()[self.host], _web_size_back(self.target), user=self.user, timeout=8)
 
     def read(self):
         data = super().read()
         if not data and self.proc and self.proc.poll() is not None:
             raise OSError(f"ssh ended (rc {self.proc.returncode})")
         return data
-
-    def close(self):
-        _active_bridges.discard(self.web_session)
-        if self.master_fd is not None:
-            try:
-                os.close(self.master_fd)
-            except OSError:
-                pass
-            self.master_fd = None
-        if self.proc:
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=2)
-            except Exception:
-                pass
-            self.proc = None
 
 
 # ─── Antigravity (agy) sessions on remote hosts (lib/agy.py) ───
@@ -1830,6 +1706,67 @@ def _slots_and_leases():
     return sl, ls
 
 
+PROJECT_NAME_TTL = 600
+_project_names = {}       # cwd -> (project or None, read at)
+
+
+def _project_name(cwd):
+    """The registered project that holds `cwd`, or None. Finding it runs git, so the
+    answer is kept for PROJECT_NAME_TTL."""
+    if not cwd:
+        return None
+    now = time.time()
+    hit = _project_names.get(cwd)
+    if hit is None or now - hit[1] > PROJECT_NAME_TTL:
+        import session_flow
+        try:
+            name = session_flow.project_of(cwd)[0]
+        except Exception as e:                     # an unreadable registry: the card has no project
+            log.warning("project of %s: %s", cwd, e)
+            name = None
+        if len(_project_names) > 500:
+            _project_names.clear()
+        hit = _project_names[cwd] = (name, now)
+    return hit[0]
+
+
+def _bare_shells():
+    """The names of the bare shells that clanker started and keeps: the boot map's
+    entries outside every project (a Claude session always runs in one,
+    lib/session_flow.py). Every other tmux session without an agent stays unlisted."""
+    from tmux_manager import startup_entries
+    return {n for n, path in startup_entries().items() if _project_name(os.path.expanduser(path)) is None}
+
+
+def _shell_card(p):
+    """A bare shell, shaped as a /api/status entry: idle at its prompt, working while a
+    program runs in it."""
+    from newsession import SHELLS
+    last = next((ln.strip() for ln in reversed(capture_pane_tail(p["target"], lines=12).split("\n")) if ln.strip()), "")
+    busy = p["command"] not in SHELLS
+    return {"session": p["session"], "target": p["target"], "title": p["title"], "command": "shell",
+            "agent": "shell", "state": "working" if busy else "idle", "substate": "", "detail": "",
+            "since_s": None, "registered": True, "agents": 0,
+            "preview": _SGR_RE.sub("", f"runs {p['command']}: {last}" if busy else last)[:120],
+            "model": None, "ctx": None, "b5h": None, "b7d": None, "size": f"{p['width']}x{p['height']}",
+            "project": None, "account": None, "lease": None, "managed": False}
+
+
+def _asks_meanwhile(rec, state, asked):
+    """A working session that has put a question to the operator (its agents or background
+    commands go on) is one that waits for them: the same as its ping says."""
+    q = asked.get(str((rec or {}).get("sessionId"))) if state == "working" else None
+    return {"state": "waiting", "substate": "question", "detail": q, "preview": q} if q else {}
+
+
+def _paneless_rest(rec):
+    """Why a session without a pane is at rest, as rest_state tells it for one in a pane."""
+    if record_state(rec) != "waiting":
+        return {}
+    state, substate, detail = rest_state("", rec)
+    return {"state": state, "substate": substate, "detail": detail, **({"preview": detail} if detail else {})}
+
+
 def _collect_local_status():
     """Synchronous sweep of local tmux panes, registry, and accounts (runs off-loop)."""
     panes = list_panes()
@@ -1839,14 +1776,23 @@ def _collect_local_status():
     sessions = []
     matched_pids = set()
     now_ts = time.time()
+    try:
+        asked = pingledger.open_questions()
+    except Exception as e:
+        log.warning("open questions: %s", e)
+        asked = {}
+    agents_in = {p["session"] for p in panes if p["command"] == "claude"}
+    shells = _bare_shells() - agents_in
     for p in panes:
         if p["command"] != "claude":
+            if p["session"] in shells:
+                shells.discard(p["session"])               # one card for a shell with several panes
+                sessions.append(_shell_card(p))
             continue
         rec = registry_record(p, registry)
         if rec is not None:
             matched_pids.add(rec.get("pid"))
-        state = ("waiting" if rec is None
-                 else REGISTRY_STATUS_TO_STATE.get(rec.get("status"), UNKNOWN_STATUS_STATE))
+        state = record_state(rec)
         # 12 lines: enough to see a dialog/banner/agent-tree for substates,
         # not just the 3-line preview.
         preview = capture_pane_tail(p["target"], lines=12)
@@ -1894,11 +1840,16 @@ def _collect_local_status():
             "b5h": b5h,
             "b7d": b7d,
             "size": f"{p['width']}x{p['height']}",
+            "project": _project_name((rec or {}).get("cwd")),
             **account_fields(rec, sl, ls, env_cache=env_cache),
+            **_asks_meanwhile(rec, state, asked),
         })
 
     sessions.extend(paneless_sessions(registry, matched_pids,
-                                      annotate=lambda r: account_fields(r, sl, ls, env_cache=env_cache)))
+                                      annotate=lambda r: {"project": _project_name(r.get("cwd")),
+                                                          **account_fields(r, sl, ls, env_cache=env_cache),
+                                                          **_paneless_rest(r),
+                                                          **_asks_meanwhile(r, record_state(r), asked)}))
     return sessions, sl, accounts.enabled()
 
 
@@ -1951,160 +1902,183 @@ async def handle_status(request):
     return resp
 
 
+READER_WAIT_MAX = 25.0      # s: the longest one request of Chat waits for news
+READER_STEP = 0.5           # s: between two looks at the transcript's size
+_SRC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _reader_session(name):
+    """(found, record) of a local session: its Claude's registry record, or None (a shell,
+    or a Claude that has not written one). Never a guess from the folder: with two sessions
+    in one project that showed the other one's conversation."""
+    rec = paneless_record(name)
+    if rec:
+        return True, rec
+    panes = list_panes()
+    names = {p["session"] for p in panes}
+    if name not in names:
+        name = _renamed_to(name, names)
+    mine = [p for p in panes if p["session"] == name]
+    registry = read_session_registry() if mine else []
+    recs = [r for r in (registry_record(p, registry) for p in mine) if r]
+    return bool(mine), (recs[0] if recs else None)
+
+
+def _reader_record_now(rec):
+    """`rec` as Claude has it on disk now; None when it is gone, or its process is (a killed
+    Claude leaves its record behind)."""
+    try:
+        if not claude_registry.alive(rec):
+            return None
+        with open(os.path.join(rec["sessions_dir"], f"{rec['pid']}.json")) as f:
+            return dict(rec, **json.load(f))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _gone(request):
+    """The page left, or the server stops: nobody waits for this answer."""
+    return _reader_stop[0] or request.transport is None or request.transport.is_closing()
+
+
+_reader_stop = [False]
+
+
+async def _reader_shutdown(app):
+    _reader_stop[0] = True      # a waiting request must not hold up a restart
+
+
+async def _reader_local(request, _reader, rec, q):
+    """Chat's answer for a local Claude session; with q["wait"], when there is news."""
+    import turns
+    end = time.monotonic() + q["wait"]
+    offset = q["offset"]
+    while True:
+        path = await asyncio.to_thread(turns.transcript_path, rec)
+        status = rec.get("status")
+        src = str(rec.get("sessionId") or "")
+        if not path:
+            out = {"units": [], "error": "no-transcript"}
+        elif q["find"]:
+            out = await asyncio.to_thread(_reader.find, path, q["find"])
+        elif q["before"] is not None:
+            out = await asyncio.to_thread(_reader.parse_window, path, q["before"], q["until"])
+        else:
+            same = not q["src"] or q["src"] == src        # /clear starts another transcript
+            out = await asyncio.to_thread(_reader.parse_tail, path, offset if same else None)
+        out.update(agent="cc", src=src, status=status, waiting_for=rec.get("waitingFor") or "")
+        if (out.get("units") or out.get("reset") or out.get("error") or q["find"] or q["before"] is not None
+                or status != q["status"]):
+            return out
+        offset = out["offset"]
+        while True:                                       # nothing new: look at the file's size only
+            if time.monotonic() >= end or _gone(request):
+                return out
+            await asyncio.sleep(READER_STEP)
+            now = _reader_record_now(rec)
+            if now is None:
+                return dict(out, more=True)               # it ended: ask again at once, and hear it
+            if (now.get("status"), now.get("sessionId")) != (status, rec.get("sessionId")):
+                rec = now
+                break
+            try:
+                if os.path.getsize(path) != out["size"]:
+                    break
+            except OSError:
+                return out
+
+
+async def _reader_remote(request, _reader, row, q):
+    """The same for an agy session: one ssh call waits on its host for the file to grow."""
+    host_name, user = row.get("host"), row.get("user")
+    cid = row.get("conversation_id") or ((row.get("session_ids") or [None])[0])
+    base = {"agent": "agy", "src": str(cid or "")}
+    path = row.get("transcript_path") or ""
+    if not path and cid:
+        path = await asyncio.to_thread(_reader.resolve_remote_agy_transcript, host_name, user, cid=cid)
+    if not path:
+        return {"units": [], "error": "no-transcript", **base}
+    if q["find"]:
+        return {**await asyncio.to_thread(_reader.find_remote, host_name, user, path, q["find"]), **base}
+    if q["before"] is not None:
+        return {**await asyncio.to_thread(
+            _reader.parse_remote_window, host_name, user, path, q["before"], q["until"]), **base}
+    offset = q["offset"] if not q["src"] or q["src"] == base["src"] else None
+    if q["wait"] and offset is not None:
+        was = {"waiting": True, "quiet": False}.get(q["status"])
+        got = await _reader_remote_wait(request, host_name, user, q["wait"], _reader.remote_wait_cmd(
+            path, offset, row.get("pane_id"), was, q["wait"]))
+        if got is not None:
+            status = {True: "waiting", False: "quiet"}.get(got.get("asks"), "")
+            return {**await asyncio.to_thread(_reader.news, got), **base, "status": status}
+    out = await asyncio.to_thread(_reader.parse_remote_tail, host_name, user, path, offset)
+    if not out["size"]:                                   # not reached, or no file yet: no reset
+        out = {"units": [], "error": "no-transcript"}
+    return {**out, **base}
+
+
+async def _reader_remote_wait(request, host_name, user, wait, cmd):
+    """What `cmd` (_reader.remote_wait_cmd) says on the host, or None: ask in the plain way."""
+    import remote
+    host = remote.hosts().get(host_name)
+    if not host or remote.down_since(host, user):
+        return None
+    proc = await asyncio.create_subprocess_exec(
+        *remote.ssh_argv(host, user), cmd,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    talk = asyncio.ensure_future(proc.communicate())
+    try:
+        end = time.monotonic() + wait + 10
+        while not talk.done() and time.monotonic() < end and not _gone(request):
+            await asyncio.wait([talk], timeout=1)
+        if not talk.done():
+            return None
+        r = json.loads(talk.result()[0])
+        return None if r.get("reset") or r.get("missing") else r
+    except ValueError:
+        return None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+        if not talk.done():
+            talk.cancel()
+
+
 async def handle_reader(request):
-    """Reader mode (mobile flagship, 2026-07-19): the session transcript's tail
-    as message units — see lib/reader.py + docs/MOBILE-READER.md. Supports both
-    local Claude Code sessions and remote Antigravity (`agy`) sessions."""
+    """Chat: a session's conversation as message units (lib/reader.py, docs/MOBILE-READER.md),
+    for local Claude Code and remote Antigravity (`agy`) sessions.
+
+      ?offset=N&src=S  what came after byte N of transcript S; `reset` when S is no longer it
+      &wait=T&st=X     answer when there is news (or Claude's status is not X), at most T s
+      ?before=N        the page of older units that ends at N (&until=M: all back to M)
+      ?find=words      where the whole conversation says it
+
+    `error`: "no-transcript" (the session is there, a conversation is not), "ended" (no such
+    session) or "unreachable" (an agy host did not answer). The page keeps what it shows."""
     name = request.match_info["session"]
     if name.startswith("web-") or not _SESSION_NAME_RE.match(name):
         return web.json_response({"error": "invalid session name"}, status=400)
-    off_raw = request.query.get("offset", "")
-    offset = int(off_raw) if off_raw.isdigit() else None
-    before_raw = request.query.get("before", "")
-    before = int(before_raw) if before_raw.isdigit() else None
+    arg = request.query.get
+    num = lambda k: int(arg(k)) if (arg(k) or "").isdigit() else None
+    q = {"offset": num("offset"), "before": num("before"), "until": num("until") or 0,
+         "wait": min(num("wait") or 0, READER_WAIT_MAX), "status": arg("st") or None,
+         "find": (arg("find") or "")[:200], "src": arg("src") if _SRC_RE.match(arg("src") or "") else None}
     import reader as _reader
-    rec = await asyncio.to_thread(paneless_record, name)
+    found, rec = await asyncio.to_thread(_reader_session, name)
     if rec:
-        import turns
-        path = await asyncio.to_thread(turns.transcript_path, rec)
+        out = await _reader_local(request, _reader, rec, q)
+    elif found:
+        out = {"units": [], "error": "no-transcript", "agent": "cc"}
     else:
-        path = await asyncio.to_thread(_reader.resolve_transcript, name)
-    if path:
-        if before is not None:
-            out = await asyncio.to_thread(_reader.parse_window, path, before)
+        row = await _find_agy_row(name)
+        if row is not None:
+            name = row.get("name") or name
+            out = await _reader_remote(request, _reader, row, q)
         else:
-            out = await asyncio.to_thread(_reader.parse_tail, path, offset)
-        out = dict(out)
-        out["session"] = name
-        out["agent"] = "cc"
-        resp = web.json_response(out)
-        resp.enable_compression()
-        return resp
-
-    # Remote Antigravity (agy) session lookup via shared _agy_snapshot()
-    agy_row = await _find_agy_row(name)
-    if agy_row is not None:
-        host_name = agy_row.get("host")
-        user = agy_row.get("user")
-        cid = agy_row.get("conversation_id") or ((agy_row.get("session_ids") or [None])[0])
-        remote_path = agy_row.get("transcript_path") or ""
-        if not remote_path and cid and hasattr(_reader, "resolve_remote_agy_transcript"):
-            remote_path = await asyncio.to_thread(
-                _reader.resolve_remote_agy_transcript,
-                host_name, user, cid=cid, fallback_path=agy_row.get("transcript_path"),
-            )
-        if not remote_path and cid and "/" not in str(cid) and ".." not in str(cid):
-            remote_path = f"~/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl"
-        if not remote_path:
-            return web.json_response(
-                {"units": [], "offset": 0, "reset": True, "error": "no-transcript",
-                 "session": agy_row.get("name") or name, "agent": "agy"})
-        if before is not None:
-            if not hasattr(_reader, "parse_remote_window"):
-                return web.json_response(
-                    {"units": [], "start": 0, "at_start": True, "error": "remote-reader-unavailable",
-                     "session": agy_row.get("name") or name, "agent": "agy"})
-            out = await asyncio.to_thread(
-                _reader.parse_remote_window, host_name, user, remote_path, before
-            )
-        else:
-            if not hasattr(_reader, "parse_remote_tail"):
-                return web.json_response(
-                    {"units": [], "offset": 0, "reset": True, "error": "remote-reader-unavailable",
-                     "session": agy_row.get("name") or name, "agent": "agy"})
-            out = await asyncio.to_thread(
-                _reader.parse_remote_tail, host_name, user, remote_path, offset
-            )
-        out = dict(out)
-        out["session"] = agy_row.get("name") or name
-        out["agent"] = "agy"
-        resp = web.json_response(out)
-        resp.enable_compression()
-        return resp
-
-    return web.json_response(
-        {"units": [], "offset": 0, "reset": True, "error": "no-transcript", "agent": "cc"})
-
-
-_panes_cache = Cache(ttl=4)
-
-
-def _collect_local_panes(sel):
-    """Sync sweep of local Claude panes for /api/panes (runs off-loop)."""
-    panes = list_panes()
-    registry = read_session_registry()
-    result = []
-    for p in panes:
-        if p["session"].startswith("web-") or p["command"] != "claude":
-            continue
-        state = detect_session_state(p, registry)
-        content = (capture_pane_tail(p["target"], lines=40)
-                   if sel is None or p["session"] in sel else "")
-        result.append({
-            "session": p["session"],
-            "target": p["target"],
-            "command": p["command"],
-            "agent": "cc",
-            "remote": False,
-            "state": state,
-            "content": content,
-            "width": p["width"],
-            "height": p["height"],
-        })
-    return result
-
-
-async def handle_panes(request):
-    """Return per-pane state + captured content for the tiled monitor view,
-    including both local Claude Code panes and remote Antigravity (`agy`) sessions."""
-    sel_raw = request.query.get("sessions", "")
-    sel = {s for s in sel_raw.split(",") if s} if sel_raw else None
-    cache_key = ",".join(sorted(sel)) if sel else ""
-    cached = _panes_cache.get(cache_key)
-    if cached is not None:
-        resp = web.json_response(cached)
-        resp.enable_compression()
-        return resp
-
-    lock = _loop_lock(_panes_locks)
-    async with lock:
-        cached = _panes_cache.get(cache_key)
-        if cached is not None:
-            resp = web.json_response(cached)
-            resp.enable_compression()
-            return resp
-
-        local_task = asyncio.to_thread(_collect_local_panes, sel)
-        agy_task = _agy_snapshot()
-        result, agy_snap = await asyncio.gather(local_task, agy_task, return_exceptions=True)
-        if isinstance(result, BaseException):
-            raise result
-        if not isinstance(agy_snap, BaseException):
-            agy_rows, _usage, _down = agy_snap
-            for r in agy_rows:
-                if not r.get("agy"):
-                    continue
-                state, sub = AGY_WEB_STATE.get(r["state"], ("working", ""))
-                row_sub = r.get("substate") or ""
-                if row_sub and not sub:
-                    sub = row_sub
-                result.append({
-                    "session": r["name"],
-                    "target": r["name"],
-                    "command": "agy",
-                    "agent": "agy",
-                    "host": r["host"],
-                    "remote": True,
-                    "state": state,
-                    "substate": sub,
-                    "project": r.get("project"),
-                    "content": "",
-                    "width": 120,
-                    "height": 40,
-                })
-        _panes_cache.set(result, cache_key)
-
-    resp = web.json_response(result)
+            down = (await _agy_snapshot())[2]
+            out = {"units": [], "error": "unreachable" if down else "ended", "agent": "cc"}
+    out["session"] = name
+    resp = web.json_response(out)
     resp.enable_compression()
     return resp
 
@@ -2131,7 +2105,7 @@ def capture_pane_ansi(target, scrollback=False, scrollback_lines=400):
 # Both WS endpoints reach a `claude --dangerously-skip-permissions` shell, so guard
 # hard. These limits + allowlist + Origin check are the terminal-bridge hardening.
 MAX_BRIDGES = 16         # concurrent PTY bridges (each = tmux session + PTY + child); enough for a tiled grid
-MAX_VIEWS = 16           # concurrent capture-pane viewers
+MAX_VIEWS = 48           # concurrent capture-pane viewers: a wall of tiles takes up to 9 of them
 _view_count = 0
 
 # Application-level heartbeat for BOTH live sockets (2026-08-15). The capture
@@ -2146,7 +2120,7 @@ VIEW_HEARTBEAT_SECS = 10
 # or was renamed would stream blank forever against the target we resolved once
 # at connect. After this many consecutive empty captures, re-resolve it (and end
 # the stream honestly if the session is gone).
-VIEW_EMPTY_RECHECK = 25
+VIEW_EMPTY_RECHECK = 5
 # Only these exact tmux key tokens may be sent on the non-literal "key" path. Anything
 # else (especially a value starting with "-", e.g. "-X") would be argument-injected
 # into `tmux send-keys` as a flag.
@@ -2158,10 +2132,46 @@ _ALLOWED_KEYS = frozenset({
 # One send-keys burst may block this long before we call it lost. Deliberately
 # short: the client is waiting on an ack, and a slow answer is worse than an
 # honest failure it can retry.
-VIEW_INPUT_TIMEOUT = 2
+VIEW_INPUT_TIMEOUT = 4      # 2 s was too short on a busy box (load 110): the text had arrived, the answer had not
 # Largest literal burst accepted on the "keys" path. A compose-bar message is
 # bytes; anything past this is a malformed/hostile client, not a keystroke.
 VIEW_MAX_KEYS = 64 * 1024
+MESSAGE_ENTER_GAP = 0.1  # s between the text of a message and its Enter
+# Every input of an agy session is one ssh call of about a second: keys that follow each
+# other within this time share a call.
+VIEW_JOIN_SECS = 0.08
+
+# Why a socket closes, for the page. Any other close: it connects again.
+WS_GONE = 4404           # the session has ended: the page says so and stops
+WS_REFUSED = 4409        # it cannot be opened now; the message says why
+
+
+async def _ws_refuse(ws, why):
+    await ws.close(code=WS_REFUSED, message=str(why).encode()[:120].decode("utf-8", "ignore").encode())
+    return ws
+
+
+async def _ws_end(ws, name):
+    """Close a stream that cannot go on, with WS_GONE only when the session surely is no more:
+    not when tmux gave no answer, its host is unreachable, or it goes on under a new name."""
+    gone = False
+    try:
+        try:
+            live = {p["session"] for p in await asyncio.to_thread(_read_panes)}
+        except subprocess.CalledProcessError as e:
+            if not re.search("no server running|error connecting", str(e.stderr)):
+                raise
+            live = set()
+        if name not in live and _renamed_to(name, live) == name \
+                and not await asyncio.to_thread(paneless_record, name):
+            row = await _find_agy_row(name, allow_refresh=False) if _SESSION_NAME_RE.match(name) else None
+            gone = row is None and not (await _agy_snapshot())[2]
+    except Exception as e:
+        log.info("Is %s gone? %s", name, e)
+    log.info("Stream of %s ended (%s)", name, "session gone" if gone else "it can be opened again")
+    if not ws.closed:
+        await ws.close(**({"code": WS_GONE, "message": b"This session has ended"} if gone else {}))
+    return ws
 
 
 async def loop_run(fn, *args):
@@ -2184,8 +2194,14 @@ def _pane_in_mode(target):
         return False
 
 
-def _tmux_input(target, argv, heal_mode=True):
-    """Deliver ONE input burst to a pane. Returns (ok, err) — never raises.
+def _tmux_arg(text):
+    """tmux takes a `;` at the end of an argument for the end of the command: escape it, or
+    "x = 1;" arrives without it."""
+    return text[:-1] + "\\;" if text.endswith(";") else text
+
+
+def _tmux_input(target, argv, heal_mode=True, paste=None):
+    """Deliver ONE input burst to a pane: the argv of a send-keys, or the text `paste`. Returns (ok, err) — never raises.
 
     Blocking on purpose; every caller runs it off the event loop. It exists
     because the old inline `subprocess.run(..., capture_output=True)` made a
@@ -2210,8 +2226,11 @@ def _tmux_input(target, argv, heal_mode=True):
                            capture_output=True, timeout=VIEW_INPUT_TIMEOUT)
             healed = True
             log.info("View input: pane %s was in copy-mode — cancelled before send", target)
-        r = subprocess.run(["tmux", "send-keys", "-t", target, *argv],
-                           capture_output=True, text=True, timeout=VIEW_INPUT_TIMEOUT)
+        cmd = (["tmux", "send-keys", "-t", target, *map(_tmux_arg, argv)] if paste is None else
+               ["tmux", "load-buffer", "-b", "clanker-web", "-", ";",
+                "paste-buffer", "-p", "-d", "-b", "clanker-web", "-t", target])
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=VIEW_INPUT_TIMEOUT,
+                           **({} if paste is None else {"input": paste}))
         if r.returncode != 0:
             return False, (r.stderr or "").strip()[:200] or f"rc={r.returncode}"
         return True, "healed copy-mode" if healed else ""
@@ -2351,6 +2370,28 @@ async def handle_session_new(request):
              "shell" if bare_shell else "claude", result.get("session"), project or "-", account or "-",
              request.get("user", "?"))
     return web.json_response(result)
+
+
+async def handle_session_close(request):
+    """POST /api/session/close {session, force?} — end a bare shell that has a card, as
+    `clanker close` does (it leaves the boot map too). Refused while a program runs in
+    it, unless `force`. An agent's session is not closed from here."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    name = str(data.get("session") or "")
+
+    def _close():
+        if name not in _bare_shells() or any(p["session"] == name and p["command"] == "claude" for p in list_panes()):
+            return 1, "only a bare shell that clanker started can be ended here"
+        import session_flow
+        return session_flow.close(name, yes=True, force=data.get("force") is True)
+
+    rc, msg = await asyncio.to_thread(_close)
+    _status_cache.set(None)
+    log.info("Close of shell %s by %s: %s", name, request.get("user", "?"), msg.splitlines()[0] if msg else rc)
+    return web.json_response({"ok": rc == 0, "message": msg}, status=200 if rc == 0 else 409)
 
 
 _AGY_WORD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -2879,22 +2920,40 @@ def _remote_tmux_wheel(host_name, user, session_name, lines):
     return p.returncode == 0, (p.stderr or "").strip()[:200]
 
 
-def _remote_tmux_input(host_name, user, session_name, argv, heal_mode=True):
-    """Deliver ONE send-keys burst to a remote agy tmux pane. Returns (ok, err)."""
+def _tmux_message(target, text):
+    """One message: type `text`, then press Enter. Returns (ok, err, maybe): `maybe` = it can
+    have arrived although it failed. Several lines go in as a paste, or a program would take
+    the first line end for Enter; the pause keeps Enter out of what it reads as the paste."""
+    if "\n" in text:
+        ok, err = _tmux_input(target, None, paste=text)
+    else:
+        ok, err = _tmux_input(target, ["-l", "--", text])
+    if not ok:
+        return False, err, "timed out" in err
+    time.sleep(MESSAGE_ENTER_GAP)
+    ok, err = _tmux_input(target, ["--", "Enter"], heal_mode=False)
+    return ok, err, not ok
+
+
+def _remote_tmux_input(host_name, user, session_name, bursts):
+    """Deliver input to a remote agy tmux pane in ONE ssh call. `bursts` in order: a list is
+    the argv of one send-keys, a str is a message (typed, then Enter). Returns (ok, err)."""
     import remote
     h = remote.hosts().get(host_name)
     if not h:
         return False, f"unknown remote host '{host_name}'"
     t = remote.q("=" + session_name + ":")
-    quoted_args = " ".join(remote.q(a) for a in argv)
-    if heal_mode:
-        script = (
-            f'if [ "$(tmux display -p -t {t} \'#{{pane_in_mode}}\' 2>/dev/null)" = "1" ]; then '
-            f"tmux send-keys -X -t {t} cancel 2>/dev/null; fi; "
-            f"tmux send-keys -t {t} {quoted_args}"
-        )
-    else:
-        script = f"tmux send-keys -t {t} {quoted_args}"
+    cmds = []
+    for b in bursts:
+        if isinstance(b, str):
+            cmds += [f"tmux set-buffer -b clanker-web -- {remote.q(_tmux_arg(b))} \\; "
+                     f"paste-buffer -p -d -b clanker-web -t {t}" if "\n" in b else
+                     f"tmux send-keys -t {t} -l -- {remote.q(_tmux_arg(b))}",
+                     f"sleep {MESSAGE_ENTER_GAP}", f"tmux send-keys -t {t} -- Enter"]
+        else:
+            cmds.append(f"tmux send-keys -t {t} " + " ".join(remote.q(_tmux_arg(a)) for a in b))
+    script = (f'if [ "$(tmux display -p -t {t} \'#{{pane_in_mode}}\' 2>/dev/null)" = "1" ]; then '
+              f"tmux send-keys -X -t {t} cancel 2>/dev/null; fi; " + " && ".join(cmds))
     try:
         p = remote.run(h, script, user=user, timeout=max(VIEW_INPUT_TIMEOUT + 3, 5), retry_down=True)
     except remote.RemoteError as e:
@@ -2918,6 +2977,7 @@ class _PaneWatcher:
         self.is_remote = host is not None
         self.subscribers = set()
         self.last_content = ""
+        self.typed = asyncio.Event()          # a key was delivered: look now, and closely for a while
         self.task = None
 
     def subscribe(self):
@@ -2949,10 +3009,20 @@ class _PaneWatcher:
             except asyncio.QueueFull:
                 pass
 
+    async def _pause(self, secs):
+        """Wait `secs`, or until a key was delivered (True)."""
+        try:
+            await asyncio.wait_for(self.typed.wait(), secs)
+        except asyncio.TimeoutError:
+            return False
+        self.typed.clear()
+        return True
+
     async def _run_local(self):
         idle = 0
         empties = 0
         gone_rounds = 0
+        blank = False             # nothing captured, yet the pane is there: it shows nothing
         try:
             while self.subscribers:
                 try:
@@ -2963,9 +3033,10 @@ class _PaneWatcher:
                 if content:
                     empties = 0
                     gone_rounds = 0
+                    blank = False
                 else:
                     empties += 1
-                    if empties >= VIEW_EMPTY_RECHECK:
+                    if empties >= VIEW_EMPTY_RECHECK or gone_rounds:
                         empties = 0
                         try:
                             panes = {p["session"]: p["target"]
@@ -2979,6 +3050,7 @@ class _PaneWatcher:
                             self.session_name = new_name
                         if self.session_name in panes:
                             gone_rounds = 0
+                            blank = True
                             if panes[self.session_name] != self.target:
                                 log.info("View target moved for %s: %s -> %s",
                                          self.session_name, self.target, panes[self.session_name])
@@ -2988,13 +3060,14 @@ class _PaneWatcher:
                             if gone_rounds >= 2:
                                 log.info("View stream ended for %s (session gone)", self.session_name)
                                 break
-                if content != self.last_content:
+                if content != self.last_content and (content or blank):   # the last screen of a session that ended stays
                     self.last_content = content
                     self._publish(content)
                     idle = 0
                 else:
                     idle += 1
-                await asyncio.sleep(0.05 if idle < 10 else 0.2)
+                if await self._pause(0.05 if idle < 10 else 0.2):
+                    idle = 0
         except asyncio.CancelledError:
             raise
         finally:
@@ -3080,7 +3153,8 @@ class _PaneWatcher:
                         idle = 0
                     else:
                         idle += 1
-                await asyncio.sleep(0.35 if idle < 10 else 0.6)
+                if await self._pause(0.35 if idle < 10 else 0.6):
+                    idle = 0
         except asyncio.CancelledError:
             raise
         finally:
@@ -3133,21 +3207,18 @@ async def handle_view(request):
                 bg_home = await asyncio.to_thread(_bg_home_open, rec)
             except (RuntimeError, OSError, subprocess.SubprocessError) as e:
                 log.warning("Background session %s not opened: %s", session_name, e)
-                await ws.close(message=str(e).encode()[:120])
-                return ws
+                return await _ws_refuse(ws, e)
             valid_sessions[session_name] = f"={bg_home}:"
     if session_name not in valid_sessions and not session_name.startswith("web-") \
             and _SESSION_NAME_RE.match(session_name):
         remote_row = await _find_agy_row(session_name)
 
     if session_name not in valid_sessions and remote_row is None:
-        await ws.close(message=b"Invalid session")
-        return ws
+        return await _ws_end(ws, session_name)
     if _view_count >= MAX_VIEWS:
         if bg_home:
             _bg_home_close(bg_home)
-        await ws.close(message=b"Too many active viewers")
-        return ws
+        return await _ws_refuse(ws, f"{MAX_VIEWS} sessions are open already. Close one and try again.")
 
     is_remote = remote_row is not None
     if is_remote:
@@ -3187,9 +3258,12 @@ async def handle_view(request):
     )
     sub_q = watcher.subscribe()
 
+    # Chat's closed live panel shows only the status rows: {"type": "rows", "n": 3}; 0 = the whole screen.
+    rows = {"n": 0, "sent": None}
+
     async def capture_reader():
+        import reader as _reader
         ended = None
-        last_sent = None
         try:
             while not ws.closed:
                 try:
@@ -3200,17 +3274,18 @@ async def handle_view(request):
                 if item is _STREAM_ENDED:
                     ended = "session gone"
                     break
-                if item != last_sent:
-                    last_sent = item
+                if rows["n"]:
+                    item = _reader.status_rows(item, rows["n"])
+                if item != rows["sent"]:
+                    rows["sent"] = item
                     await ws.send_str(json.dumps({"type": "content", "data": item}))
         except asyncio.CancelledError:
             raise
         except Exception as e:
             ended = f"send failed: {e}"
         if ended and not ws.closed:
-            log.info("View stream ended for %s (%s) — closing", watcher.session_name, ended)
             try:
-                await ws.close()
+                await _ws_end(ws, session_name if bg_home else watcher.session_name)
             except Exception:
                 pass
 
@@ -3243,24 +3318,46 @@ async def handle_view(request):
             if not ok:
                 log.warning("View wheel FAILED for %s: %s", watcher.session_name, err)
 
-    async def deliver(argv, seq, label):
-        """Run one send-keys off the event loop, then tell the client the truth."""
-        if is_remote:
-            ok, err = await asyncio.to_thread(
-                _remote_tmux_input, remote_host, remote_user, watcher.session_name, argv
-            )
-        else:
-            ok, err = await loop_run(_tmux_input, watcher.target, argv)
-        if not ok:
-            log.warning("View input FAILED for %s (%s): %s", watcher.session_name, label, err)
-        elif err:
-            log.info("View input for %s (%s): %s", watcher.session_name, label, err)
-        if seq is not None:
-            frame = {"type": "ack", "seq": seq, "ok": ok}
-            if not ok:
-                frame["err"] = err or "send-keys failed"
-            await reply(frame)
-        return ok
+    # Input goes out in the order it came. Text typed while a call runs shares the next call; for
+    # agy everything does, and what arrives within VIEW_JOIN_SECS.
+    inbox = []                # (burst, seq): the argv of a send-keys, or the text of a message
+    pump = {"task": None}
+
+    async def input_pump():
+        while inbox:
+            if is_remote:
+                if not isinstance(inbox[-1][0], str):
+                    await asyncio.sleep(VIEW_JOIN_SECS)
+                items = inbox[:]
+            else:
+                items = list(itertools.takewhile(lambda i: i[0][0] == "-l", inbox)) or inbox[:1]
+            del inbox[:len(items)]
+            maybe = is_remote         # a failed ssh call may have done its work before it failed
+            try:
+                if is_remote:
+                    ok, err = await asyncio.to_thread(_remote_tmux_input, remote_host, remote_user,
+                                                      watcher.session_name, [b for b, _s in items])
+                elif isinstance(items[0][0], str):
+                    ok, err, maybe = await loop_run(_tmux_message, watcher.target, items[0][0])
+                else:
+                    argv = ["-l", "--", "".join(b[2] for b, _s in items)] if items[0][0][0] == "-l" else items[0][0]
+                    ok, err = await loop_run(_tmux_input, watcher.target, argv)
+            except Exception as e:
+                ok, err = False, f"{type(e).__name__}: {e}"[:200]
+            if ok:
+                watcher.typed.set()
+            else:
+                log.warning("View input FAILED for %s: %s", watcher.session_name, err)
+            for _burst, seq in items:
+                if seq is not None:
+                    await reply({"type": "ack", "seq": seq, "ok": True} if ok else
+                                {"type": "ack", "seq": seq, "ok": False, "maybe": maybe,
+                                 "err": err or "send-keys failed"})
+
+    def deliver(burst, seq):
+        inbox.append((burst, seq))
+        if pump["task"] is None or pump["task"].done():
+            pump["task"] = asyncio.create_task(input_pump())
 
     try:
         async for msg in ws:
@@ -3273,24 +3370,26 @@ async def handle_view(request):
                     continue
                 kind = data.get("type")
                 seq = _seq_of(data)
-                if kind == "keys":
+                if kind in ("keys", "message"):        # as typed / typed, then Enter
                     keys = data.get("data", "")
-                    if not isinstance(keys, str) or not keys:
-                        if seq is not None:
-                            await reply({"type": "ack", "seq": seq, "ok": False,
-                                         "err": "empty or non-string keys"})
-                    elif len(keys) > VIEW_MAX_KEYS:
-                        log.warning("View input rejected for %s: %d bytes over cap",
-                                    watcher.session_name, len(keys))
-                        if seq is not None:
-                            await reply({"type": "ack", "seq": seq, "ok": False,
-                                         "err": "burst too large"})
+                    why = ("empty or non-string keys" if not isinstance(keys, str) or not keys
+                           else "message too long" if len(keys) > VIEW_MAX_KEYS else "")
+                    if not why:
+                        deliver(keys if kind == "message" else ["-l", "--", keys], seq)
                     else:
-                        await deliver(["-l", "--", keys], seq, "keys")
+                        log.warning("View input rejected for %s: %s", watcher.session_name, why)
+                        if seq is not None:
+                            await reply({"type": "ack", "seq": seq, "ok": False, "err": why})
+                elif kind == "rows":
+                    n = data.get("n")
+                    if type(n) is int and 0 <= n <= 20:
+                        rows.update(n=n, sent=None)            # asked for: it gets a frame in any case
+                        if watcher.last_content and not sub_q.full():
+                            sub_q.put_nowait(watcher.last_content)
                 elif kind == "key":
                     key = data.get("data", "")
                     if key in _ALLOWED_KEYS:
-                        await deliver(["--", key], seq, f"key:{key}")
+                        deliver(["--", key], seq)
                     else:
                         log.warning("View input rejected for %s: key %r not allowed",
                                     watcher.session_name, key)
@@ -3318,6 +3417,8 @@ async def handle_view(request):
         log.warning("View WebSocket error for %s: %s", watcher.session_name, e)
     finally:
         _view_count -= 1
+        if pump["task"]:                 # what was typed just before the page closed
+            await asyncio.wait({pump["task"]}, timeout=10)
         read_task.cancel()
         try:
             await read_task
@@ -3363,13 +3464,11 @@ async def handle_terminal(request):
                 session_name = row.get("name") or session_name
                 remote_target = (row["host"], row.get("user"))
     if session_name.startswith("web-"):
-        await ws.close(message=b"Invalid session")
-        return ws
+        return await _ws_refuse(ws, "not a session name")
 
     if len(_active_bridges) >= MAX_BRIDGES:
         log.warning("Bridge cap reached (%d) — refusing %s", MAX_BRIDGES, session_name)
-        await ws.close(message=b"Too many active terminals")
-        return ws
+        return await _ws_refuse(ws, f"{MAX_BRIDGES} terminals are open already. Close one and try again.")
 
     bg_home = None
     if session_name not in valid_sessions and not remote_target:
@@ -3378,11 +3477,9 @@ async def handle_terminal(request):
             bg_home = await asyncio.to_thread(_bg_home_open, rec) if rec else None
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:
             log.warning("Background session %s not opened: %s", session_name, e)
-            await ws.close(message=str(e).encode()[:120])
-            return ws
+            return await _ws_refuse(ws, e)
         if not bg_home:
-            await ws.close(message=b"Invalid session")
-            return ws
+            return await _ws_end(ws, session_name)
 
     log.info("Terminal opened: %s%s (%dx%d)",
              session_name, f" (on {remote_target[0]})" if remote_target else "", cols, rows)
@@ -3395,8 +3492,7 @@ async def handle_terminal(request):
         await asyncio.to_thread(bridge.close)    # reap any partially-created tmux session / PTY
         if bg_home:
             _bg_home_close(bg_home)
-        await ws.close(message=str(e).encode())
-        return ws
+        return await _ws_end(ws, session_name)
 
     try:
         await ws.send_str(json.dumps({
@@ -3516,9 +3612,9 @@ async def handle_terminal(request):
                     _disarm()
 
                 if ended and not ws.closed:
-                    log.info("Terminal stream ended for %s (%s) — closing", session_name, ended)
+                    log.info("Terminal stream ended for %s (%s)", session_name, ended)
                     try:
-                        await ws.close()
+                        await _ws_end(ws, session_name)
                     except Exception:
                         pass
                 return
@@ -3545,9 +3641,9 @@ async def handle_terminal(request):
                 ended = f"send failed: {e}"
                 break
         if ended and not ws.closed:
-            log.info("Terminal stream ended for %s (%s) — closing", session_name, ended)
+            log.info("Terminal stream ended for %s (%s)", session_name, ended)
             try:
-                await ws.close()
+                await _ws_end(ws, session_name)
             except Exception:
                 pass
 
@@ -3627,15 +3723,17 @@ async def handle_terminal(request):
 # Background tasks
 # ══════════════════════════════════════════════════════════════════════════════
 
-# A session must sit continuously 'waiting' at least this long before it earns a
-# notification. This debounces the brief non-spinner frames a working session shows
+# An agy session must sit continuously 'waiting' at least this long before it earns a
+# notification (cc sessions: lib/turnwatch.py). This debounces the brief non-spinner frames a working session shows
 # between tool calls / thinking steps (the source of the false-firing) — a real
 # "waiting for you" persists; a momentary pause clears well under this window.
-# A decision, an error or a usage limit does not wait: cc and agy ping those at once.
+# A decision, an error or a usage limit does not wait.
 NOTIFY_STABLE_SECS = 12
+NOTIFY_TICK_SECS = 3                 # how often the cc notifier looks for finished turns
+FLEET_WATCH_SECS = 6                 # how often it asks tmux (that costs more than all the rest)
 
-# Optional throttle: minimum seconds between pings for the SAME session. Default
-# OFF (0) — `monitor_sessions` already fires at most once per working→waiting
+# Optional throttle: minimum seconds between pings for the SAME agy session. Default
+# OFF (0) — `_monitor_agy_step` already fires at most once per working→waiting
 # episode, so a session is never pinged twice for one wait. Set this >0 only if
 # you publish to a QUOTA'D backend (e.g. ntfy.sh's free tier, ~250/day per source
 # IP): it bounds a chatty session's daily volume by collapsing rapid re-waits.
@@ -3686,13 +3784,23 @@ async def _get_ntfy_token():
     return tok
 
 
-async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, agent="cc"):
+def _session_link(name=None):
+    """What a tap on a ping opens: the session on the dashboard (the page reads #s=), or
+    the dashboard. None without a configured address."""
+    if not BASE_URL:
+        return None
+    return BASE_URL.rstrip("/") + (f"/#s={quote(name, safe='')}" if name else "/")
+
+
+async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, agent="cc", click=None):
     """POST one ntfy message. Returns (delivered, muted_until) — 'delivered'
     only on a 200 (evidence, never assumption); a 429 arms the 30-min mute."""
     if _ntfy_muted(title, agent=agent):
         log.info("Muted (%s): %s", agent, title)
         return False, muted_until
     headers = {"Title": title, "Priority": priority, "Tags": tags}
+    if click:
+        headers["Click"] = click
     token = await _get_ntfy_token()      # env, or cached off-loop CLANKER_NTFY_TOKEN_CMD
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -3716,42 +3824,19 @@ async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, age
 _DEFAULT_POST_NTFY = _post_ntfy
 
 
-async def _send_ntfy(http, title, priority, tags, body, now, muted_until, agent="cc"):
+async def _send_ntfy(http, title, priority, tags, body, now, muted_until, agent="cc", click=None):
     """Check agent-aware mute and dispatch to _post_ntfy (7-arg mock safe)."""
     if _ntfy_muted(title, agent=agent):
         log.info("Muted (%s): %s", agent, title)
         return False, muted_until
     if _post_ntfy is _DEFAULT_POST_NTFY:
-        return await _post_ntfy(http, title, priority, tags, body, now, muted_until, agent=agent)
+        return await _post_ntfy(http, title, priority, tags, body, now, muted_until, agent=agent, click=click)
     return await _post_ntfy(http, title, priority, tags, body, now, muted_until)
 
 
-# A settled session's last message can reach its transcript a moment after Claude's
-# registry says idle: until NOTIFY_FLUSH_SECS into the wait, a turn that reads as not
-# written yet (no reply, no turn, unreadable) holds the ping a loop (2026-11-30).
+# A settled agy session's last message can reach its transcript a moment late: until
+# NOTIFY_FLUSH_SECS into the wait, a turn that is not written yet holds the ping a loop.
 NOTIFY_FLUSH_SECS = 45
-
-
-def _turn_unwritten(rec):
-    try:
-        import turns
-        why, detail = turns.claude_rest(rec)
-    except Exception:
-        return False
-    return why == "waiting" and detail in ("", "no turn yet", "your message has no reply yet")
-
-
-def _session_ping(sid, tail, rec):
-    """(title, priority, tags, body) of a settled session. With a record the record and
-    the transcript decide (rest_state, as on the dashboard); if that fails for any
-    reason, the screen alone decides: a ping is never lost to a classifier fault."""
-    try:
-        return _craft_notification(
-            sid, tail, waiting_for=((rec or {}).get("waitingFor")
-                                    if (rec or {}).get("status") == "waiting" else None), rec=rec)
-    except Exception as e:
-        log.warning("ping for %s: classifying from its record failed (%s) — from the screen", sid, e)
-        return _craft_notification(sid, tail)
 
 
 def _craft_agy_notification(row):
@@ -3821,7 +3906,8 @@ async def _gate_send(gate, http, members, now, muted_until, last_ping, ping=None
         gate.undelivered(members, now, not_before=muted_until)
         return muted_until
     delivered, muted_until = await _send_ntfy(
-        http, ping[0], ping[1], ping[2], ping[3], now, muted_until, agent=agent
+        http, ping[0], ping[1], ping[2], ping[3], now, muted_until, agent=agent,
+        click=_session_link(sid0 if single else None),
     )
     if delivered:
         gate.delivered(members, now)
@@ -4005,17 +4091,11 @@ def _monitor_local_snapshot():
     return panes, registry
 
 
-_CC_URGENT_KINDS = frozenset({"decision", "error", "limit"})
-
-
 def _new_cc_monitor_state():
-    """Mutable bookkeeping container for local Claude Code (`cc`) ntfy tracking."""
+    """What the fleet watch remembers of the local Claude Code (`cc`) sessions. Their
+    turns are not here: lib/ccpings.py reads those from the transcripts."""
     return {
         "prev_state": {},      # session -> last observed state
-        "waiting_since": {},   # session -> ts it entered the current rest episode
-        "notified": set(),     # sessions already pinged (or seeded) for their current rest episode
-        "notified_ep": {},     # session -> the episode it was pinged or seeded for (_cc_rows)
-        "last_ping": {},       # session -> ts of last DELIVERED ping (cooldown)
         "agents_pinged": set(),  # sessions already pinged for their current fan-out
         "fanout_check": {},    # session -> ts of last fan-out capture_pane_tail (1/30 s)
         "parked": set(),       # claude panes showing the workspace-trust dialog (no REPL)
@@ -4037,16 +4117,10 @@ def _monitor_fault(fault_at, key, what, exc, now):
 
 
 def _cc_rows(panes, registry):
-    """One row per tmux session that runs Claude: {name, state, pane, rec, dialog, episode}.
-
-    A session with several claude panes is reduced to its most urgent one, as agy.rows
-    and fleet.rows do: a dialog, then a working pane, then a pane at rest (of several,
-    the one whose status changed last), then a pane without a record. So a session works
-    while any of its panes works, and a dialog in any pane is seen at once.
-    `dialog`: the registry says a dialog holds the pane. `episode` tells one dialog from
-    the next by the record's statusUpdatedAt (Claude Code rewrites it on every status
-    change) and waitingFor. A status that is not a known string is working (the map's rule
-    for an unknown value); nothing here raises for one odd record."""
+    """One row per tmux session that runs Claude: {name, state, pane, rec}. Of several
+    claude panes the most urgent one speaks, as in agy.rows and fleet.rows: a dialog, then
+    a working pane, then one at rest (whose status changed last), then one without a
+    record. A status that is not a known string is working (the map's rule)."""
     best = {}
     for p in panes:
         rec = registry_record(p, registry)
@@ -4059,279 +4133,229 @@ def _cc_rows(panes, registry):
             rank = 0 if status == "waiting" else 1 if state == "working" else 2
         at = rec.get("statusUpdatedAt") if rec is not None else None
         order = (rank, -at if isinstance(at, (int, float)) else 0)
-        if p["session"] in best and best[p["session"]][0] <= order:
-            continue
-        dialog = rank == 0
-        best[p["session"]] = (order, {
-            "name": p["session"], "state": state, "pane": p, "rec": rec, "dialog": dialog,
-            "episode": ("decision" if dialog else "rest", p.get("pane_id"),
-                        rec.get("waitingFor") if dialog else None, at if dialog else None),
-        })
+        if p["session"] not in best or order < best[p["session"]][0]:
+            best[p["session"]] = (order, {"name": p["session"], "state": state, "pane": p, "rec": rec})
     return [row for _order, row in best.values()]
 
 
-def _cc_rest_kind(rec):
-    """Why a cc session at rest is at rest, as far as urgency goes: "decision" (the
-    registry says a dialog holds it), "limit" or "error" (its transcript ends on one),
-    else "rest". The screen is not asked: its limit and error wording also matches
-    prose (2026-11-30), and an urgent ping skips the debounce."""
-    if rec is None:
-        return "rest"
-    if rec.get("status") == "waiting":
-        return "decision"
-    try:
-        import turns
-        why, _detail = turns.claude_rest(rec)
-    except Exception:
-        return "rest"
-    return why if why in ("limit", "error") else "rest"
-
-
-async def _monitor_cc_session(row, now, state, gate, http, muted_until):
-    """One cc session's part of a tick (_monitor_cc_step). Returns updated `muted_until`."""
-    prev_state = state["prev_state"]
-    waiting_since = state["waiting_since"]
-    notified = state["notified"]
-    notified_ep = state["notified_ep"]
-    last_ping = state["last_ping"]
-    agents_pinged = state["agents_pinged"]
-    fanout_check = state["fanout_check"]
-    parked = state["parked"]
-    parked_check = state["parked_check"]
-    parked_pending = state["parked_pending"]
-
-    sid, p, rec, st = row["name"], row["pane"], row["rec"], row["state"]
-    was = prev_state.get(sid)
-    prev_state[sid] = st
-    if was is None and st == "working":
-        agents_pinged.add(sid)
-
-    if rec is None:
-        if now - parked_check.get(sid, 0.0) >= 30:
-            parked_check[sid] = now
-            ptail = await asyncio.to_thread(capture_pane_tail, p["target"], 20)
-            if is_trust_dialog(ptail):
-                if sid not in parked:
-                    parked.add(sid)
-                    if was is not None:
-                        parked_pending[sid] = now
+def _cc_session_notes(row, now, state):
+    """One session's part of _cc_fleet_notes: the fan-out note, and the trust dialog."""
+    sid, target, st = row["name"], row["pane"]["target"], row["state"]
+    parked, agents_pinged = state["parked"], state["agents_pinged"]
+    was = state["prev_state"].get(sid)
+    state["prev_state"][sid] = st
+    if row["rec"] is None:
+        if now - state["parked_check"].get(sid, 0.0) >= 30:
+            state["parked_check"][sid] = now
+            if is_trust_dialog(capture_pane_tail(target, 20)):
+                if sid not in parked and was is not None:
+                    state["parked_pending"][sid] = now
+                parked.add(sid)
             else:
                 parked.discard(sid)
     elif sid in parked:
         parked.discard(sid)
-        parked_pending.pop(sid, None)
-
-    if st != "waiting":
-        # Working: reset the rest episode so the next settle notifies.
-        waiting_since.pop(sid, None)
-        notified.discard(sid)
-        notified_ep.pop(sid, None)
-        gate.settle(sid)
-        if (st == "working" and sid not in agents_pinged
-                and NTFY_TOPIC and now >= muted_until
-                and now - fanout_check.get(sid, 0.0) >= 30):
-            fanout_check[sid] = now
-            wtail = await asyncio.to_thread(capture_pane_tail, p["target"], 12)
-            wsub, agents, detail = classify_working_state(wtail)
-            if wsub == "subagents":
-                agents_pinged.add(sid)
-                _, muted_until = await _send_ntfy(
-                    http, f"{sid}: {agents} agent(s) fanned out",
-                    "low", "gear",
-                    detail or "subagents working", now, muted_until)
-        return muted_until
-
-    if sid not in waiting_since:
-        waiting_since[sid] = now
-        if was is None:
-            # Restart seeding: never spam alerts for sessions already at rest.
-            notified.add(sid)
-            notified_ep[sid] = row["episode"]
-
-    # Mid-idle escalation (as agy): already notified (or seeded) at rest, and now a dialog
-    # holds the session that is not the one it was notified for. No working tick came in
-    # between: the dialog opened at rest, or one was answered and the next opened inside
-    # one 5 s poll.
-    if sid in notified and row["dialog"] and notified_ep.get(sid) != row["episode"]:
-        notified.discard(sid)
-        waiting_since[sid] = now
-        gate.settle(sid)
-
-    if sid in notified:
-        return muted_until
-
-    kind = await asyncio.to_thread(_cc_rest_kind, rec)
-    is_urgent = kind in _CC_URGENT_KINDS
-    if not is_urgent:
-        if now - waiting_since[sid] < NOTIFY_STABLE_SECS:
-            return muted_until
-        if (rec is not None and rec.get("status") == "idle"
-                and now - waiting_since[sid] < NOTIFY_FLUSH_SECS
-                and await asyncio.to_thread(_turn_unwritten, rec)):
-            return muted_until
-
-    if NTFY_TOPIC and (is_urgent or now - last_ping.get(sid, 0.0) >= NOTIFY_COOLDOWN_SECS):
-        tail = await asyncio.to_thread(capture_pane_tail, p["target"], 15)
-        ping = await asyncio.to_thread(_session_ping, sid, tail, rec)
-        muted_until = await _gate_send(gate, http, {sid: ping}, now, muted_until, last_ping)
-    # Notified only now: a fault above leaves the episode open, and the next tick tries again.
-    notified.add(sid)
-    notified_ep[sid] = row["episode"]
-    agents_pinged.discard(sid)
-    return muted_until
+        state["parked_pending"].pop(sid, None)
+    if st != "working":
+        agents_pinged.discard(sid)
+        return []
+    if was is None:
+        agents_pinged.add(sid)               # it worked before the notifier started
+    if (sid in agents_pinged or now - state["fanout_check"].get(sid, 0.0) < 30
+            or CcNotifier._muted(f"{sid}: 1 agent(s) fanned out")):      # no screen read for a ping nobody gets
+        return []
+    state["fanout_check"][sid] = now
+    wsub, agents, detail = classify_working_state(capture_pane_tail(target, 12))
+    if wsub != "subagents":
+        return []
+    agents_pinged.add(sid)
+    return [ccpings.note_row(f"fanout:{sid}:{int(now)}", sid, f"{sid}: {agents} agent(s) fanned out",
+                             "low", "gear", detail or "subagents working", now)]
 
 
-async def _monitor_cc_step(panes, registry, now, state, gate, http, muted_until):
-    """Run one deterministic monitoring tick for local Claude Code (`cc`) sessions.
-
-    `panes` are tmux's claude panes (None: tmux could not be read), `registry` Claude
-    Code's live session records. Handles the unreadable-tmux freeze, the registry and
-    vocabulary watches, in-place rename rekeying, mid-work vanish detection, restart
-    seeding, the fan-out ping, the 12s debounce for a normal finish, the 45s
-    unwritten-turn flush hold, immediate urgent notifications (decision/error/limit)
-    including mid-idle escalation, and the parked trust-dialog aggregate. A session
-    that raises is logged and skipped: the others go on.
-    Returns updated `muted_until`."""
+def _cc_fleet_notes(panes, registry, now, state):
+    """What no transcript tells about the local cc fleet, as ledger rows: a session that
+    vanished mid-work, a fan-out, panes parked at Claude's trust dialog. Also runs the
+    registry and vocabulary watches. `panes` None: tmux could not be read, so nothing is
+    known this tick and every session keeps its bookkeeping (agy's rule for a host that
+    does not answer)."""
     if panes is None:
-        # FREEZE: nothing is known about the panes this tick. Every session keeps its
-        # bookkeeping, as agy's sessions do on an unreachable host.
-        return muted_until
-
-    prev_state = state["prev_state"]
-    waiting_since = state["waiting_since"]
-    notified = state["notified"]
-    notified_ep = state["notified_ep"]
-    last_ping = state["last_ping"]
-    agents_pinged = state["agents_pinged"]
-    fanout_check = state["fanout_check"]
-    parked = state["parked"]
-    parked_check = state["parked_check"]
-    parked_pending = state["parked_pending"]
-    fault_at = state["fault_at"]
-
+        return []
+    prev, fault_at, notes = state["prev_state"], state["fault_at"], []
     try:
         covered, total = _registry_watch(panes, registry, now, state["reg_watch"])
         _vocab_watch(registry, now, state["vocab_watch"])
         if not state["announced"]:
             state["announced"] = True
-            dirs_lbl = await asyncio.to_thread(_sessions_dirs_label)
-            log.info("session-state source: %d/%d claude panes have a live "
-                     "Claude Code registry record (%s)",
-                     covered, total, dirs_lbl)
+            log.info("session-state source: %d/%d claude panes have a live Claude Code registry record (%s)",
+                     covered, total, _sessions_dirs_label())
     except Exception as e:
         _monitor_fault(fault_at, "cc-watch", "the registry watch", e, now)
 
     rows = _cc_rows(panes, registry)
     live = {r["name"] for r in rows}
-
-    # 1. Missing sessions: rekey renames; alert mid-work vanishes.
-    gone = [s for s in prev_state if s not in live]
-    if gone:
-        for old_name in [s for s in gone if _renamed_to(s, live) in live]:
-            _rekey(old_name, _renamed_to(old_name, live),
-                   prev_state, waiting_since, last_ping, notified, notified_ep, fanout_check,
-                   parked, parked_check, parked_pending, agents_pinged)
-            gate.forget(old_name)
-        gone = [s for s in prev_state if s not in live]
-    crashed = sorted(s for s in gone if prev_state.get(s) == "working")
+    kept = (prev, state["fanout_check"], state["parked"], state["parked_check"], state["parked_pending"],
+            state["agents_pinged"])
+    for old in [s for s in prev if s not in live]:
+        new = _renamed_to(old, live)
+        if new in live:
+            _rekey(old, new, *kept)
+    gone = [s for s in prev if s not in live]
+    crashed = sorted(s for s in gone if prev[s] == "working")
     for sid in gone:
-        prev_state.pop(sid, None)
-        waiting_since.pop(sid, None)
-        last_ping.pop(sid, None)
-        notified.discard(sid)
-        notified_ep.pop(sid, None)
-        fanout_check.pop(sid, None)
-        parked.discard(sid)
-        parked_check.pop(sid, None)
-        parked_pending.pop(sid, None)
-        agents_pinged.discard(sid)
-        gate.forget(sid)
-    if crashed and NTFY_TOPIC and now >= muted_until:
-        names = ", ".join(crashed[:6])
+        for box in kept:
+            box.discard(sid) if isinstance(box, set) else box.pop(sid, None)
+    if crashed:
         title = (f"{crashed[0]} vanished mid-work" if len(crashed) == 1
                  else f"{len(crashed)} sessions vanished mid-work")
-        _, muted_until = await _send_ntfy(
-            http, title, "high", "skull",
-            f"tmux pane(s) disappeared while working: {names}",
-            now, muted_until)
-
-    # 2. Live cc sessions, each on its own: one that raises does not stop the next.
+        notes.append(ccpings.note_row(f"vanished:{crashed[0]}:{int(now)}", crashed[0], title, "high", "skull",
+                                      f"tmux pane(s) disappeared while working: {', '.join(crashed[:6])}", now))
     for row in rows:
         try:
-            muted_until = await _monitor_cc_session(row, now, state, gate, http, muted_until)
+            notes += _cc_session_notes(row, now, state)
         except Exception as e:
             _monitor_fault(fault_at, f"cc:{row['name']}", f"cc session {row['name']}", e, now)
 
-    # 3. A boot wave of panes parked at the trust dialog: one aggregate ping.
-    if (parked_pending and NTFY_TOPIC and now >= muted_until
-            and now - min(parked_pending.values()) >= PARKED_AGGREGATE_SECS):
-        names = sorted(parked_pending)
-        parked_pending.clear()
+    pending = state["parked_pending"]        # a boot wave of parked panes is one ping
+    if pending and now - min(pending.values()) >= PARKED_AGGREGATE_SECS:
+        names = sorted(pending)
+        pending.clear()
         title = (f"{names[0]} parked at Claude's trust dialog" if len(names) == 1
                  else f"{len(names)} sessions parked at Claude's trust dialog")
-        _, muted_until = await _send_ntfy(
-            http, title, "high", "lock",
-            "no Claude running there — answer Yes in the pane, or run: "
-            f"clanker tmux accept-trust  ({', '.join(names[:8])}"
-            f"{', …' if len(names) > 8 else ''})", now, muted_until)
-
-    return muted_until
+        notes.append(ccpings.note_row(
+            f"parked:{names[0]}:{int(now)}", names[0], title, "high", "lock",
+            "no Claude running there — answer Yes in the pane, or run: clanker tmux accept-trust  "
+            f"({', '.join(names[:8])}{', …' if len(names) > 8 else ''})", now))
+    return notes
 
 
-async def _monitor_tick(cc_state, agy_state, gate, http, muted_until, fault_at, clock=time.time):
-    """One pass of the notifier: the local cc fleet, the remote agy fleet, then the gate's
-    due pings (retries, held bursts). Each part fails alone: a fault is logged
-    (_monitor_fault) and the next part still runs. Returns updated `muted_until`."""
-    now = clock()
-    try:
-        panes, registry = await asyncio.to_thread(_monitor_local_snapshot)
+class CcNotifier:
+    """The cc half of the notifier. `look` (blocking, in its own thread, so that neither a
+    slow agy host nor a full thread pool holds it up) turns what is new into ledger rows;
+    `tick` then sends what is due. The two are apart on purpose: a ping that is decided is
+    on disk before the first try to send it."""
+
+    def __init__(self, ledger=None):
+        self.thread = ThreadPoolExecutor(1, thread_name_prefix="cc-pings")
+        self.ledger, self.watcher = ledger, None
+        self.state = _new_cc_monitor_state()
+        self.muted_until, self.pruned_at = 0.0, 0.0      # ntfy's quota; the ledger's last prune
+        self.fleet_at, self.names = 0.0, {}              # the last tmux read: pane id -> session name
+
+    def look(self, clock=time.time):
+        if self.watcher is None:
+            self.ledger = self.ledger or pingledger.Ledger()
+            self.watcher = ccpings.Watcher(
+                self.ledger, muted=self._muted,
+                on_fault=lambda name, e: _monitor_fault(self.state["fault_at"], f"turns:{name}",
+                                                        f"reading the turns of {name}", e, time.time()))
+        fleet = clock() - self.fleet_at >= FLEET_WATCH_SECS
+        panes, registry = _monitor_local_snapshot() if fleet else (None, read_session_registry())
         now = clock()
-        muted_until = await _monitor_cc_step(panes, registry, now, cc_state, gate, http, muted_until)
-    except Exception as e:
-        _monitor_fault(fault_at, "cc", "the cc step", e, now)
+        if fleet:
+            self.fleet_at = now
+            if panes is not None:
+                self.names = {p["pane_id"]: p["session"] for p in panes if p.get("pane_id")}
+        try:
+            notes = _cc_fleet_notes(panes, registry, now, self.state)
+            for n in notes:
+                if self._muted(n["title"]):
+                    n.update(status="dropped", reason="muted")
+            if notes:
+                self.ledger.commit(None, None, None, notes, now)
+        except Exception as e:
+            _monitor_fault(self.state["fault_at"], "cc-fleet", "the cc fleet watch", e, now)
+        self.watcher.step(registry, now, self.names)
+        if now - self.pruned_at > 3600:
+            self.pruned_at = now
+            self.ledger.prune(now)
+        return [(*ping, self._link(ping[-1])) for ping in self.ledger.due(now)] if now >= self.muted_until else []
 
+    def _link(self, keys):
+        """A session in tmux opens by its name, another by its open_id (paneless_sessions)."""
+        sid, name = self.ledger.whose(keys) or (None, None)
+        if name not in self.names.values():
+            name = _open_id({"sessionId": sid})
+        return _session_link(name)
+
+    @staticmethod
+    def _muted(title):
+        return not NTFY_TOPIC or _ntfy_muted(title)      # no topic: decided and kept, never sent
+
+    async def tick(self, http, clock=time.time):
+        run = asyncio.get_running_loop().run_in_executor
+        for title, prio, tags, body, keys, link in await run(self.thread, self.look, clock):
+            ok, self.muted_until = await _send_ntfy(http, title, prio, tags, body, clock(), self.muted_until, click=link)
+            now = clock()
+            if ok:
+                await run(self.thread, self.ledger.sent, keys, now)
+            else:
+                await run(self.thread, self.ledger.failed, keys, now, self.muted_until)
+
+
+async def _agy_tick(agy_state, gate, http, muted_until, fault_at, clock=time.time):
+    """One pass over the remote agy fleet, then its gate's due pings (retries, held
+    bursts). Each part fails alone. Returns updated `muted_until`."""
+    now = clock()
     try:
         # Remote Antigravity (`agy`) sessions via shared 4s single-flight cache
         agy_rows, _agy_usage, agy_down = await _agy_snapshot()
-        muted_until = await _monitor_agy_step(
-            agy_rows, agy_down, now, agy_state, gate, http, muted_until,
-        )
+        now = clock()
+        muted_until = await _monitor_agy_step(agy_rows, agy_down, now, agy_state, gate, http, muted_until)
     except Exception as e:
         _monitor_fault(fault_at, "agy", "the agy step", e, now)
-
     try:
         if NTFY_TOPIC:
-            agy_sids = set(agy_state["prev_state"])
             for ping, members in gate.due(now):
-                mem_agent = "agy" if members and all(m in agy_sids for m in members) else "cc"
-                mem_last = agy_state["last_ping"] if mem_agent == "agy" else cc_state["last_ping"]
-                muted_until = await _gate_send(
-                    gate, http, members, now, muted_until, mem_last,
-                    ping=ping, agent=mem_agent,
-                )
+                muted_until = await _gate_send(gate, http, members, now, muted_until, agy_state["last_ping"],
+                                               ping=ping, agent="agy")
     except Exception as e:
         _monitor_fault(fault_at, "due", "the retry and burst pass", e, now)
     return muted_until
 
 
-async def monitor_sessions(app):
-    """Poll Claude Code and remote Antigravity (`agy`) sessions and ntfy on
-    every state worth the operator's attention."""
-    cc_state = _new_cc_monitor_state()
-    agy_state = _new_agy_monitor_state()
-    muted_until = 0.0      # quota backoff: no publish attempts before this ts
-    from pings import PingGate
-    gate = PingGate()      # mute / duplicate / burst / retry for at-rest pings (lib/pings.py)
-    fault_at = {}          # a part of the tick -> ts of its last logged traceback
+async def _monitor_cc(http):
+    notifier, fault_at = CcNotifier(), {}
+    while True:
+        try:
+            await notifier.tick(http)
+        except Exception as e:
+            _monitor_fault(fault_at, "cc", "the cc tick", e, time.time())
+        await asyncio.sleep(NOTIFY_TICK_SECS)
 
+
+async def _monitor_agy(http):
+    from pings import PingGate
+    agy_state, gate, muted_until, fault_at = _new_agy_monitor_state(), PingGate(), 0.0, {}
+    while True:
+        await asyncio.sleep(5)
+        try:
+            muted_until = await _agy_tick(agy_state, gate, http, muted_until, fault_at)
+        except Exception as e:
+            _monitor_fault(fault_at, "loop", "the agy notifier loop", e, time.time())
+
+
+async def _ping_watchdog():
+    """Compare finished turns with the ledger once a minute (pingledger.watch): what the
+    notifier missed is one clanker alert and one ping. `clanker alert check` (cron) runs
+    the same check from outside, for the case that this process is dead."""
+    fault_at = {}
+    while True:
+        await asyncio.sleep(60)
+        try:
+            import alerts
+            missed = await asyncio.to_thread(alerts.check_pings)
+            for _key, name, what in missed or []:
+                log.warning("ping watchdog: %s: %s", name, what)
+        except Exception as e:
+            _monitor_fault(fault_at, "watchdog", "the ping watchdog", e, time.time())
+
+
+async def monitor_sessions(app):
+    """The notifier: the cc loop, the agy loop and the watchdog, side by side. None waits
+    for another (an agy host that does not answer took the cc pings along)."""
     async with ClientSession() as http:
-        while True:
-            await asyncio.sleep(5)
-            try:
-                muted_until = await _monitor_tick(cc_state, agy_state, gate, http, muted_until, fault_at)
-            except Exception as e:
-                # never silent (2026-11-30): at most one full traceback a minute
-                _monitor_fault(fault_at, "loop", "the notifier loop", e, time.time())
+        await asyncio.gather(_monitor_cc(http), _monitor_agy(http), _ping_watchdog())
 
 
 async def session_reaper(app):
@@ -4494,188 +4518,12 @@ async def stop_background(app):
 
 _LIVE_HTML_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "live.html")
 
-_LIVE_FEATURES_FALLBACK_HTML = '''
-<!-- ─── Live Features: xterm.js + terminal + notifications ─── -->
-<link rel="stylesheet" href="/vendor/xterm.min.css">
-<!-- A8: xterm.min.js + addon-webgl/fit/web-links are loaded lazily by live.js's
-     ensureXterm() on the first terminal open (desktop terminal / tiled connect);
-     the mobile reader/view paths never pull them. -->
-<script defer src="/vendor/marked.min.js"></script>
-<script defer src="/vendor/purify.min.js"></script>
-<!-- livewatch first: live.js's paint latch + stall watchdog come from it (defer
-     preserves document order, so it is defined before live.js runs). -->
-<script defer src="/app/livewatch.js"></script>
-<script defer src="/app/reader.js"></script>
-<!-- Pretext available at https://esm.sh/@chenglou/pretext@0.0.4 — will be used when we move to Canvas renderer -->
-
-<div class="notif-badge" id="notif-badge" onclick="openWaitingSession()"></div>
-<button class="fab-btop" id="fab-btop" onclick="openSysmon()" title="System monitor — hypervisor"><span class="ic">▤</span>sys</button>
-
-<!-- Native System Monitor overlay -->
-<div class="sysmon-overlay" id="sysmon-overlay">
-  <div class="sysmon-header">
-    <h3>System Monitor</h3>
-    <span class="sm-host" id="sm-host">—</span>
-    <span class="sm-age" id="sm-age"></span>
-    <span class="sysmon-close" onclick="closeSysmon()">&times;</span>
-  </div>
-  <div class="sysmon-body" id="sysmon-body">
-    <div class="sm-card wide"><div class="no-data">Loading…</div></div>
-  </div>
-</div>
-
-<div class="terminal-overlay" id="terminal-overlay">
-  <div class="terminal-header">
-    <h3 id="terminal-title"></h3>
-    <div class="hdr-actions">
-      <span class="terminal-account" id="terminal-account" title="account slot of this session"></span>
-      <button class="terminal-hdr-btn" id="terminal-acct-btn" onclick="openAccountSwitch()" title="Move this session to another account" style="display:none">⇄</button>
-      <span class="session-state" id="terminal-state"></span>
-      <button class="terminal-hdr-btn" id="terminal-mode-btn" onclick="toggleMobileMode()" title="Reader ⇄ Terminal (mobile)">📖</button>
-      <button class="terminal-hdr-btn" onclick="toggleComposeMode()" title="Compose bar (native autocorrect/glide typing; Enter sends the whole line)">⌨</button>
-      <button class="terminal-hdr-btn" onclick="openSysmon()" title="System monitor">▤</button>
-      <span class="terminal-close" onclick="closeTerminal()">&times;</span>
-    </div>
-  </div>
-  <div class="terminal-body" id="terminal-body"></div>
-  <div class="compose-bar" id="compose-bar">
-    <textarea id="compose-input" rows="1" placeholder="Message — Enter sends, Shift+Enter = newline" enterkeyhint="send" autocomplete="on" autocapitalize="sentences" spellcheck="true"></textarea>
-    <button class="compose-send" id="compose-send" title="Send">➤</button>
-  </div>
-  <!-- Delivery verdict for the last composed message. A send that did not reach
-       the pane says so here instead of looking exactly like one that did. -->
-  <div class="compose-note" id="compose-note"></div>
-  <div class="mobile-input">
-    <button class="signal" id="key-esc" title="Escape · hold: hide/show todos">esc</button>
-    <button class="signal" onclick="sendNamed('Tab')" title="Tab">tab</button>
-    <button class="signal" onclick="viewScroll('up')" title="Scroll transcript up">⇞</button>
-    <button class="signal" onclick="viewScroll('down')" title="Scroll transcript down">⇟</button>
-    <button class="signal" onclick="sendNamed('Up')" title="Up">&uarr;</button>
-    <button class="signal" onclick="sendNamed('Down')" title="Down">&darr;</button>
-    <button class="signal" onclick="sendNamed('Left')" title="Left">&larr;</button>
-    <button class="signal" onclick="sendNamed('Right')" title="Right">&rarr;</button>
-    <button class="signal" onclick="sendNamed('Enter')" title="Enter">&crarr;</button>
-    <button class="signal" onclick="sendNamed('C-c')" title="Ctrl+C">^C</button>
-  </div>
-</div>
-
-<!-- New-session modal -->
-<div class="newsess-overlay" id="newsess-overlay">
-  <div class="newsess-box">
-    <h3>New Session</h3>
-    <div id="newsess-agent-row">
-      <label class="row" for="newsess-agent">Agent</label>
-      <select id="newsess-agent" onchange="syncNewSessionAgent()">
-        <option value="cc">cc — Claude Code on this box</option>
-        <option value="agy">agy — Antigravity CLI on its host</option>
-      </select>
-    </div>
-    <div id="newsess-project-row">
-      <label class="row" for="newsess-project">Project</label>
-      <select id="newsess-project"><option value="">— choose a project —</option></select>
-    </div>
-    <label class="row" for="newsess-name">Name (optional)</label>
-    <input type="text" id="newsess-name" placeholder="the project's name" autocomplete="off" autocapitalize="off" spellcheck="false">
-    <label class="chk" id="newsess-shell-row"><input type="checkbox" id="newsess-shell" onchange="syncNewSessionShell()"> Bare shell (no Claude)</label>
-    <div id="newsess-account-row">
-      <label class="row" for="newsess-account">Account</label>
-      <select id="newsess-account"><option value="">— choose an account —</option></select>
-      <div class="hint" id="newsess-account-note"></div>
-    </div>
-    <div class="hint" id="newsess-hint-cc">Launches <code>claude --dangerously-skip-permissions</code> with <code>CLAUDE_CODE_DISABLE_SANDBOX=1</code> on the account you choose, in the project's directory. Kept across reboots until <code>clanker close</code>.</div>
-    <div class="hint" id="newsess-hint-agy" style="display:none">Launches <code>agy --dangerously-skip-permissions</code> (tool permission and artifact review: always proceed) on the project's host, in its directory there. No account: agy runs on the host's own login. Ends with <code>clanker close</code>.</div>
-    <div class="newsess-actions">
-      <button class="cancel" onclick="closeNewSession()">Cancel</button>
-      <button class="go" id="newsess-go" onclick="createNewSession()">Create &amp; Open</button>
-    </div>
-  </div>
-</div>
-
-<!-- Account switch modal (lib/session_switch.py via /api/session/switch) -->
-<div class="newsess-overlay" id="acct-overlay">
-  <div class="newsess-box">
-    <h3>Switch account</h3>
-    <div class="hint" id="acct-current"></div>
-    <div class="acct-list" id="acct-list"></div>
-    <div class="acct-result" id="acct-result"></div>
-    <div class="newsess-actions">
-      <button class="cancel" onclick="closeAccountSwitch()">Close</button>
-    </div>
-  </div>
-</div>
-
-<!-- Tiled View Overlay -->
-
-<div class="tile-picker" id="tile-picker">
-  <div class="picker-panel">
-    <h3>Select Sessions</h3>
-    <div id="picker-list"></div>
-    <div class="picker-actions">
-      <button class="btn-secondary" onclick="document.getElementById('tile-picker').classList.remove('open')">Cancel</button>
-      <button class="btn-primary" onclick="launchTiledView()">Open</button>
-    </div>
-  </div>
-</div>
-
-<div class="tiled-overlay" id="tiled-overlay">
-  <div class="tiled-bar">
-    <h3>Tiled</h3>
-    <div class="layout-group">
-      <button class="layout-btn" data-layout="grid" onclick="setLayout('grid')">Grid</button>
-      <button class="layout-btn" data-layout="master" onclick="setLayout('master')">Master</button>
-      <button class="layout-btn" data-layout="columns" onclick="setLayout('columns')">Cols</button>
-      <button class="layout-btn" data-layout="rows" onclick="setLayout('rows')">Rows</button>
-      <button class="layout-btn" data-layout="focus" onclick="setLayout('focus')">Focus</button>
-    </div>
-    <div class="tiled-bar-actions">
-      <button onclick="connectAllTiles()">Connect All</button>
-      <button onclick="disconnectAllTiles()">Disconnect All</button>
-      <span class="close-btn" onclick="closeTiledView()">&times;</span>
-    </div>
-  </div>
-  <div class="tiled-grid" id="tiled-grid"></div>
-</div>
-
-<div class="orch-overlay" id="orch-overlay">
-  <div class="orch-bar">
-    <h3>Orchestration</h3>
-    <span onclick="closeOrch()" style="cursor:pointer;font-size:26px;color:var(--text-muted)">&times;</span>
-  </div>
-  <div class="orch-body">
-    <div class="orch-section">
-      <h4>Controls — off by default</h4>
-      <div class="orch-toggles" id="orch-toggles"></div>
-      <div class="orch-hint" id="orch-hint"></div>
-    </div>
-    <div class="orch-section">
-      <h4>Spawn a session</h4>
-      <div class="orch-form">
-        <input type="text" id="orch-task" placeholder="Task for the agent…" style="flex:1 1 280px">
-        <input type="text" id="orch-project" placeholder="project" style="flex:0 0 130px">
-        <label style="font-size:11px;color:var(--text-secondary)"><input type="checkbox" id="orch-headless"> headless</label>
-        <button onclick="orchSpawn()">Spawn</button>
-      </div>
-    </div>
-    <div class="orch-section"><h4>Fleet</h4><div id="orch-fleet"></div></div>
-    <div class="orch-section"><h4>Backlog</h4><div id="orch-backlog"></div></div>
-  </div>
-</div>
-
-<script defer src="/app/live.js"></script>
-'''
-
 
 def _live_features_html():
     """Markup appended before </body> for the live features (terminal, sysmon,
-    tiled view, orchestration). Reads lib/web/live.html when present, falling
-    back to the built-in template."""
-    try:
-        if os.path.isfile(_LIVE_HTML_PATH):
-            with open(_LIVE_HTML_PATH, encoding="utf-8") as f:
-                return f.read()
-    except OSError as e:
-        log.warning("Could not read %s: %s — using fallback", _LIVE_HTML_PATH, e)
-    return _LIVE_FEATURES_FALLBACK_HTML
+    tiled view, orchestration)."""
+    with open(_LIVE_HTML_PATH, encoding="utf-8") as f:
+        return f.read()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -4692,13 +4540,13 @@ def create_app():
     app.router.add_get("/healthz", handle_healthz)   # unauthenticated (see auth_middleware)
     app.router.add_get("/favicon.ico", handle_favicon)  # unauthenticated SVG icon
     app.router.add_get("/api/status", handle_status)
-    app.router.add_get("/api/panes", handle_panes)
     app.router.add_get("/api/reader/{session}", handle_reader)
     app.router.add_get("/api/orch", handle_orch_state)
     app.router.add_post("/api/orch/config", handle_orch_config)
     app.router.add_post("/api/orch/spawn", handle_orch_spawn)
     app.router.add_post("/api/orch/session/{id}/{action}", handle_orch_session_action)
     app.router.add_post("/api/session/new", handle_session_new)
+    app.router.add_post("/api/session/close", handle_session_close)
     app.router.add_post("/api/session/switch", handle_session_switch)
     app.router.add_get("/api/accounts", handle_accounts)
     app.router.add_get("/api/projects", handle_projects)
@@ -4730,6 +4578,8 @@ def create_app():
     mount_wyc(app)
 
     app.on_startup.append(start_background)
+    _reader_stop[0] = False
+    app.on_shutdown.append(_reader_shutdown)
     app.on_cleanup.append(stop_background)
     vhost_proxy.init_app(app)
     return app

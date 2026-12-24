@@ -1,45 +1,84 @@
-# Reader mode — the mobile session view (2026-07-19)
+# Chat: the conversation of a session as a page
 
-## Why a different renderer
+Chat is the default mode of a session in the dashboard, on the phone and on the
+desktop. Its internal name is `reader`. The other mode, Terminal, shows the
+terminal itself.
 
-A terminal application lays out its own UI at the width it was told
-(`TIOCGWINSZ`). One tmux window cannot be two widths at once, so a 107-column
-Claude Code frame reaching a ~45-column phone can only be wrapped (tables
-shred), clipped (panning), or shrunk (unreadable). No client-side renderer can
-fix that — only the app redrawing could, and the desktop owns the width.
+## Why Chat does not draw the terminal
 
-Reader mode sidesteps the physics: the transcript JSONL is the ground truth of
-the conversation, and its *source* (markdown, tables, code) reflows natively as
-HTML. The terminal remains one tap away for TUI moments (permission dialogs are
-also pushed via ntfy with the question inline, so those rarely require it).
+A terminal program draws its screen for one width. A phone shows approximately
+45 columns, and the desktop shows 100 or more. One tmux window cannot have the
+two widths at the same time. The transcript file (JSONL) has the source of the
+conversation: markdown, tables, code. A page can wrap that source to any width.
 
-## Architecture
+The transcript does not have everything. Text that the agent writes now, a
+permission question and a menu are only on the screen. The live panel shows them.
 
-```
-tmux session ──► lib/reader.py resolve_transcript()
-                   1) wyc last_snapshot.json  (exact tmux_session → session id)
-                   2) fallback: pane cwd → git root → namespace slug → newest
-                      *.jsonl (agent-*.jsonl excluded)
-              ──► parse_tail(path, offset)   incremental, 512KB-bounded,
-                                             partial-record + rotation safe
-GET /api/reader/<session>?offset=N  ──►  {units, offset, reset}
-lib/web/reader.js  ──►  feed of units: user bubbles, assistant markdown
-                        (marked + DOMPurify, vendored), tool chips, error marks
-input: the existing /ws/view socket + compose bar (atomic send-keys)
-```
+## Parts
 
-## Invariants (bulletproof/future-proof)
+| Part | Work |
+|---|---|
+| `lib/reader.py` | Reads one transcript, on this machine or on an agy host. |
+| `handle_reader` in `lib/serve.py` | `GET /api/reader/<session>`. |
+| `lib/web/reader.js` | The page: feed, live panel, search. |
+| `/ws/view/<session>` | Brings the screen rows and takes keys and text. |
 
-1. **wyc enriches, never gates** — resolution works transcript-direct when the
-   watcher is down; the snapshot only upgrades accuracy (sibling sessions in
-   one repo namespace).
-2. **Bounded everything** — 512KB tail window server-side, ~200 DOM nodes
-   client-side, 3s poll paused while the tab is hidden.
-3. **Fail-open parsing** — malformed lines skipped; a transcript rewrite
-   (rotation) resets cleanly via the `reset` flag.
-4. **Sanitized rendering** — assistant markdown goes through DOMPurify;
-   user text is text-node only. Transcript content is treated as untrusted.
-5. **Input stays on the proven path** — reader adds NO new write path; the
-   compose bar and quick keys ride the same /ws/view protocol as view mode.
-6. **Renderer choice is per-device, persisted** — Reader is the phone default;
-   Terminal (capture view) one tap away; desktop keeps the PTY terminal.
+## Which transcript
+
+- Claude: the dashboard finds the record that Claude wrote for this pane, by pane
+  ID. The record names the transcript. There is no search for the newest file. Two
+  sessions in one folder thus cannot show the text of each other.
+- agy: the state file of the pane names the conversation.
+- No record: the answer is `no-transcript`, and the page shows the screen.
+
+## Requests
+
+| Query | Answer |
+|---|---|
+| none | The newest page: at most 100 units. |
+| `offset`, `src`, `st`, `wait` | What is new after `offset`. The server holds the request until the file grows, the status changes, or `wait` ends (maximum 25 s). |
+| `before` (and `until`) | The older units that end at byte `before`. |
+| `find` | The positions of a text in the whole file. |
+
+Each unit has `at`, the byte offset of its line. `start` of a page is `before` of
+the next older page. Thus no unit is lost between two pages.
+
+`error` is `no-transcript`, `ended` or `unreachable`. The page keeps its text and
+shows one line with the reason.
+
+## The live panel
+
+- Closed: the status rows of the agent (maximum 3).
+- It opens when the session asks. The source is the state that the agent wrote,
+  not the layout of the screen. For agy, an unanswered question in the transcript
+  also opens it.
+- It shows the real rows of the screen, without a parser. Do not add a parser: each
+  release of an agent changes its screens.
+- Its keys are 1, 2, 3, up, down, Enter and Esc.
+- A tap opens or closes it at any time.
+- A session without a conversation gets the panel at full height.
+
+## Rules
+
+1. **Show every record or say that you do not.** The reader reads a line of any
+   length to its end. It replaces a line above 8 MB with a note. Cut text has a
+   mark with the two lengths.
+2. **Only the person stops the follow mode.** New text, a resize and the phone
+   keyboard keep the newest text visible. A scroll up stops it. The "newest" button
+   starts it again.
+3. **Text of a program is not text of the person.** Task notices, summaries, hook
+   text and command output are one grey line each. A tap opens the line.
+4. **A message is visible at once.** It has a mark until the transcript has it.
+5. **Transcript text is not trusted.** Markdown goes through DOMPurify. All other
+   text goes into text nodes.
+6. **Chat has no write path of its own.** Text and keys use `/ws/view`.
+7. **The page has a limit.** At the end of the feed it keeps at most 1500 units and
+   loads older ones again when you scroll.
+
+## Tests
+
+- `tests/test_reader.py`: records, pages, notes, questions, search.
+- `tests/test_serve_ws.py`: the requests, for this machine and for an agy host.
+- `tests/test_reader_js.py`: the page on a fake DOM. A fake DOM has no layout: do a
+  check of the follow mode and of the panel in a real browser, at 390x844 and at
+  1440x900.

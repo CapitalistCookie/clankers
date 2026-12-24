@@ -175,11 +175,19 @@ def test_new_ls_close_round_trip(host):
     assert host.clanker("close", "model4301-2-agy", "-y").returncode == 0
 
 
-def _argv(host):
-    try:
-        return open(os.path.join(host.home, "agy-argv.log")).read().splitlines()
-    except OSError:
-        return []
+def _argv(host, n):
+    """The arguments of the nth agy that was started, waited for: tmux returns before agy has run."""
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        try:
+            got = open(os.path.join(host.home, "agy-argv.log")).read().splitlines(keepends=True)
+        except OSError:
+            got = []
+        if len(got) >= n and got[n - 1].endswith("\n"):
+            assert len(got) == n, got
+            return got[n - 1].rstrip("\n")
+        time.sleep(0.1)
+    raise AssertionError(f"agy number {n} did not start: {got}")
 
 
 def _wait_cmd(host, name, want, timeout=10):
@@ -283,13 +291,13 @@ def test_agy_and_cc_refusals_and_a_project_only_here(host):
 def test_launch_flags_and_resume_follow_the_cc_conventions(host):
     assert host.clanker("sync", "--host", "gemini", "--apply").returncode == 0
     assert host.clanker("new", "agy", "model4301", "-d").returncode == 0
-    assert _argv(host)[-1] == '--dangerously-skip-permissions --settings {"toolPermission":"always-proceed","artifactReviewPolicy":"always-proceed"}'
+    assert _argv(host, 1) == '--dangerously-skip-permissions --settings {"toolPermission":"always-proceed","artifactReviewPolicy":"always-proceed"}'
     p = host.clanker("new", "agy", "model4301", "--resume", "conv-9", "-d")
     assert p.returncode == 0 and "(conversation conv-9)" in p.stderr, p.stderr
-    assert _argv(host)[-1].endswith("--conversation conv-9")
+    assert _argv(host, 2).endswith("--conversation conv-9")
     p = host.clanker("new", "agy", "model4301", "--resume", "-d")          # bare: agy --continue
     assert p.returncode == 0 and "agy --continue" in p.stderr, p.stderr
-    assert _argv(host)[-1].endswith("--continue")
+    assert _argv(host, 3).endswith("--continue")
     # agy running: open --resume refuses; agy exited (its shell kept): open starts it again
     p = host.clanker("open", "model4301", "--resume", "conv-1", "-d")
     assert p.returncode == 1 and "already runs" in p.stderr
@@ -298,7 +306,7 @@ def test_launch_flags_and_resume_follow_the_cc_conventions(host):
     assert _wait_cmd(host, "model4301-agy", "bash")
     p = host.clanker("open", "model4301", "--resume", "conv-1", "-d")
     assert p.returncode == 0 and "started agy in 'model4301-agy' (was its shell)" in p.stderr, p.stderr
-    assert _argv(host)[-1] == ('--dangerously-skip-permissions --settings {"toolPermission":"always-proceed","artifactReviewPolicy":"always-proceed"} '
+    assert _argv(host, 4) == ('--dangerously-skip-permissions --settings {"toolPermission":"always-proceed","artifactReviewPolicy":"always-proceed"} '
                                '--conversation conv-1')
     assert _wait_cmd(host, "model4301-agy", "agy")
     for n in ("model4301-agy", "model4301-2-agy", "model4301-3-agy"):
@@ -836,6 +844,35 @@ def test_poll_py_ask_question_tool_call(tmp_path):
     assert r["detail"] == "Which branch should I push to? (+1 more)"
 
 
+def test_an_open_question_form_is_a_decision_and_a_running_tool_is_not(tmp_path):
+    # agy 1.6.3 with its question form open: agent_state tool_use, no tool_confirmation_pending
+    ask = {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+        {"name": "ask_question", "args": {"questions": json.dumps([{"question": "Red or blue?"}])}}]}
+    go = {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "go"}
+    _write_agy_transcript(tmp_path, "c-form", [go, ask])
+    _write_agy_state(tmp_path, 7, {"agent_state": "tool_use", "conversation_id": "c-form"})
+    r = _row_from_poll(tmp_path, 7)
+    assert (r["state"], r["substate"], r["detail"]) == ("decision", "decision", "Red or blue?")
+    # answered: the tool has its result, the next one runs
+    run = {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+        {"name": "run_command", "args": {"CommandLine": '"pytest -q"'}}]}
+    _write_agy_transcript(tmp_path, "c-form", [go, ask, {"source": "MODEL", "type": "GENERIC", "status": "DONE"}])
+    assert _row_from_poll(tmp_path, 7)["state"] == "working"
+    _write_agy_transcript(tmp_path, "c-form", [go, ask, {"source": "MODEL", "type": "GENERIC", "status": "DONE"}, run])
+    r = _row_from_poll(tmp_path, 7)
+    assert (r["state"], r["detail"]) == ("working", "")
+
+
+def test_compact_is_no_message_without_a_reply(tmp_path):
+    said = {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "All green."}
+    _write_agy_transcript(tmp_path, "c-comp", [said, {
+        "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>\n<ADDITIONAL_METADATA>"},
+        {"source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "# Resuming"}])
+    _write_agy_state(tmp_path, 7, {"agent_state": "idle", "conversation_id": "c-comp"})
+    r = _row_from_poll(tmp_path, 7)
+    assert (r["state"], r["detail"]) == ("done", "All green.")
+
+
 def test_poll_py_errors_rate_limit_vs_general_and_recovery(tmp_path):
     # Rate limit via SYSTEM ERROR_MESSAGE
     _write_agy_transcript(tmp_path, "c-lim", [
@@ -910,31 +947,13 @@ def test_clanker_web_grouped_sessions_are_filtered_out():
     assert [r["name"] for r in rs] == ["p-agy"]
 
 
-def test_attach_grouped_argv_structure_and_attach_argv_preserved(tmp_path, monkeypatch):
+def test_attach_argv(tmp_path, monkeypatch):
     reg = tmp_path / "r.yaml"
     reg.write_text("hosts:\n  gemini:\n    address: 192.0.2.132\n    user: dev\n    agent: agy\n")
     monkeypatch.setenv("CLANKER_REGISTRY", str(reg))
     monkeypatch.setenv("CLANKER_DATA", str(tmp_path / "data"))
-
-    # Legacy attach_argv remains unchanged
     plain = agy.attach_argv("gemini", "model4301-agy")
     assert "-t" in plain and plain[-1] == "tmux -u attach-session -t =model4301-agy"
-
-    # Grouped attach with explicit group_session
-    grouped = agy.attach_grouped_argv("gemini", "model4301-agy", group_session="clanker-web-1234abcd")
-    assert "-t" in grouped and "dev@192.0.2.132" in grouped
-    cmd = grouped[-1]
-    assert "g=clanker-web-1234abcd;" in cmd
-    assert "tmux has-session -t =model4301-agy || exit 1;" in cmd
-    assert "tmux set-option -t =model4301-agy: window-size largest 2>/dev/null || true;" in cmd
-    assert 'tmux -u new-session -d -t =model4301-agy -s "$g"' in cmd
-    assert 'trap \'tmux kill-session -t "=$g" 2>/dev/null || true\' EXIT HUP INT TERM' in cmd
-    assert 'tmux -u attach-session -t "=$g"' in cmd
-    assert "else tmux -u attach-session -t =model4301-agy; fi" in cmd
-
-    # Auto-generated group_session name matches clanker-web-<8hex>
-    auto = agy.attach_grouped_argv("gemini", "model4301-agy")
-    assert fleet.re.search(r"g=clanker-web-[0-9a-f]{8};", auto[-1])
 
 
 def test_parse_turns_supports_legacy_and_rich_and_both_marker_orders():
@@ -983,31 +1002,3 @@ def test_authenticating_and_confirm_fallback_and_tail_boundary(tmp_path):
     _write_agy_state(tmp_path, 20, {"agent_state": "idle", "conversation_id": "c-big"})
     r = _row_from_poll(tmp_path, 20)
     assert (r["state"], r["detail"]) == ("done", "Tail entry parsed cleanly.")
-
-
-def test_attach_grouped_script_runs_and_cleans_up_on_real_tmux(host):
-    # Start a real target session on the private fake-host tmux server
-    env = dict(host.env, TMUX_TMPDIR=host.tmux)
-    assert subprocess.run(["tmux", "new-session", "-d", "-s", "demo-agy", "sleep 30"],
-                          capture_output=True, text=True, env=env, timeout=40).returncode == 0
-    assert host.remote_tmux("has-session", "-t", "=demo-agy").returncode == 0
-    # Execute the exact remote script built by attach_grouped_argv, replacing attach with an immediate detach check
-    reg_bak = os.environ.get("CLANKER_REGISTRY")
-    os.environ["CLANKER_REGISTRY"] = host.reg
-    try:
-        argv = agy.attach_grouped_argv("gemini", "demo-agy", group_session="clanker-web-cafebabe")
-    finally:
-        if reg_bak is None:
-            os.environ.pop("CLANKER_REGISTRY", None)
-        else:
-            os.environ["CLANKER_REGISTRY"] = reg_bak
-    # Verify inside a real private tmux server: swap attach-session for has-session so it exits non-interactively
-    script = argv[-1].replace('tmux -u attach-session -t "=$g"',
-                              'tmux has-session -t "=$g" && echo ATTACHED_OK')
-    p = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env, timeout=40)
-    assert p.returncode == 0 and "ATTACHED_OK" in p.stdout, p.stderr
-    # EXIT trap removed the grouped session while keeping demo-agy alive and window-size=largest set
-    assert host.remote_tmux("has-session", "-t", "=clanker-web-cafebabe").returncode != 0
-    assert host.remote_tmux("has-session", "-t", "=demo-agy").returncode == 0
-    opt = host.remote_tmux("show-options", "-w", "-t", "=demo-agy:", "window-size").stdout.strip()
-    assert opt == "window-size largest"

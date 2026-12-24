@@ -265,9 +265,12 @@ def test_uplink_late_echo_is_not_a_fresh_success():
     check('given up on', up.sweep().length === 1);
     check('the late echo settles nothing', up.settle(s) === null);
     check('and does not clear the loss streak', up.lost() === 1);
-    check('an unknown seq is also nothing', up.settle(9999) === null);
+    check('an unknown seq is also nothing', up.settle(9999) === null && up.late(9999) === null);
+    const e = up.late(s);
+    check('the caller can take its verdict back', e && e.meta.text === 'x');
+    check('once', up.late(s) === null);
     """)
-    assert out["total"] == 4
+    assert out["total"] == 6
 
 
 def test_uplink_teardown_drains_without_condemning_the_next_socket():

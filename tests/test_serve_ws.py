@@ -77,6 +77,7 @@ def _run(coro_factory, monkeypatch, hb=0.2, recheck=2):
     """Boot the handler on a test server and run one client coroutine."""
     monkeypatch.setattr(serve, "VIEW_HEARTBEAT_SECS", hb)
     monkeypatch.setattr(serve, "VIEW_EMPTY_RECHECK", recheck)
+    monkeypatch.setattr(serve, "_read_panes", lambda: serve.list_panes())    # never the live tmux
 
     async def main():
         app = web.Application()
@@ -202,6 +203,8 @@ def test_vanished_session_closes_the_socket(monkeypatch):
         alive["v"] = False             # session ends under the viewer
         closed, frames = await _collect(ws, lambda f: f.get("type") == "__closed__")
         assert closed, f"socket stayed open after the session vanished: {frames}"
+        assert ws.close_code == serve.WS_GONE == 4404
+        assert not [f for f in frames if f.get("type") == "content" and not f["data"]], "its last screen stays"
         return True
 
     assert _run(scenario, monkeypatch, hb=30) is True
@@ -419,7 +422,7 @@ def test_oversized_burst_is_rejected(monkeypatch):
         await ws.send_str(json.dumps({"type": "keys",
                                       "data": "z" * (serve.VIEW_MAX_KEYS + 1), "seq": 6}))
         ack, _ = await _collect(ws, lambda f: f.get("type") == "ack")
-        assert ack and ack["ok"] is False and "too large" in ack.get("err", ""), ack
+        assert ack and ack["ok"] is False and "too long" in ack.get("err", ""), ack
         assert not _sends(calls), calls
         return True
 
@@ -506,6 +509,59 @@ def test_input_does_not_block_the_content_stream(monkeypatch):
     assert _run(scenario, monkeypatch, hb=30) is True
 
 
+def test_the_screen_is_read_at_once_after_a_key(monkeypatch):
+    """A quiet pane is read every 0.2 s; what a key changed must not wait for that."""
+    screen, reads = {"v": "a"}, []
+    monkeypatch.setattr(serve, "list_panes", lambda: _panes())
+    monkeypatch.setattr(serve, "capture_pane_ansi",
+                        lambda target, scrollback=False, **kw: (reads.append(1), screen["v"])[1])
+    monkeypatch.setattr(serve, "_tmux_input",
+                        lambda target, argv, **kw: (screen.update(v=argv[-1]), (True, ""))[1])
+    pauses = []
+    real = serve._PaneWatcher._pause
+
+    async def pause(self, secs):
+        pauses.append(secs)
+        return await real(self, 60 if len(pauses) > 12 and secs == 0.2 else 0)     # quiet: a pause without end
+    monkeypatch.setattr(serve._PaneWatcher, "_pause", pause)
+
+    async def scenario(ws):
+        assert (await _collect(ws, lambda f: f.get("type") == "content" and f["data"] == "a"))[0]
+        while pauses[-1:] != [0.2] or len(pauses) <= 12:
+            await asyncio.sleep(0.01)
+        await ws.send_str(json.dumps({"type": "keys", "data": "b", "seq": 1}))
+        assert (await _collect(ws, lambda f: f.get("type") == "content" and f["data"] == "b"))[0]
+        return True
+
+    assert _run(scenario, monkeypatch, hb=30) is True
+
+
+def test_text_typed_while_a_call_runs_shares_the_next_one(monkeypatch):
+    """In order, one verdict each; a named key and a message stay calls of their own."""
+    monkeypatch.setattr(serve, "list_panes", lambda: _panes())
+    monkeypatch.setattr(serve, "capture_pane_ansi", lambda target, scrollback=False, **kw: "x\n")
+    calls = []
+
+    def slow(target, argv, heal_mode=True, paste=None):
+        calls.append(argv)
+        time.sleep(0.5)
+        return True, ""
+    monkeypatch.setattr(serve, "_tmux_input", slow)
+
+    async def scenario(ws):
+        frames = [("keys", c) for c in "a-l;"] + [("key", "Up"), ("keys", "z"), ("message", "-l")]
+        for i, (kind, data) in enumerate(frames):
+            await ws.send_str(json.dumps({"type": kind, "data": data, "seq": i}))
+        got = (await _collect(ws, lambda f: f.get("seq") == 6, timeout=15))[1]
+        assert [(f["seq"], f["ok"]) for f in got if f.get("type") == "ack"] == [(i, True) for i in range(7)]
+        return True
+
+    assert _run(scenario, monkeypatch, hb=30) is True
+    typed = calls[:-4]
+    assert "".join(a[2] for a in typed) == "a-l;" and len(typed) <= 2, calls
+    assert calls[-4:] == [["--", "Up"], ["-l", "--", "z"], ["-l", "--", "-l"], ["--", "Enter"]]
+
+
 def test_ack_timeout_contract_between_client_and_server():
     """Contract: the client gives up on a round trip after ACK_TIMEOUT_MS. That
     must comfortably exceed the server's own send-keys timeout, or a send that
@@ -520,8 +576,8 @@ def test_ack_timeout_contract_between_client_and_server():
     assert ack_ms > serve.VIEW_INPUT_TIMEOUT * 1000 * 2, (
         f"ACK_TIMEOUT_MS={ack_ms} too tight for VIEW_INPUT_TIMEOUT="
         f"{serve.VIEW_INPUT_TIMEOUT}s")
-    # ...and the client must actually read the capability the server advertises.
-    assert "msg.ack" in js, "live.js does not read the server's ack capability"
+    for name, code in (("WS_GONE", serve.WS_GONE), ("WS_REFUSED", serve.WS_REFUSED)):
+        assert re.search(rf"\b{name} = {code}\b", js), f"{name} differs between serve.py and live.js"
 
 
 def test_view_slot_is_released_on_every_exit(monkeypatch):
@@ -742,29 +798,182 @@ def test_terminal_query_dims_meta_seq_ack_and_event_reader(monkeypatch):
     assert all(b.closed for b in created)
 
 
-def test_remote_pty_bridge_uses_attach_grouped_argv(monkeypatch):
-    import agy
+@pytest.fixture()
+def tmux(tmp_path, monkeypatch):
+    """A private tmux server that serve.py reaches as `tmux`. Returns a function that runs it."""
+    import shutil
+    import subprocess
+    real = shutil.which("tmux")
+    if not real:
+        pytest.skip("tmux not installed")
+    sock = tempfile.mkdtemp(prefix="clk-") + "/s"          # short: a socket path has 108 bytes at most
+    (tmp_path / "bin").mkdir()
+    wrap = tmp_path / "bin" / "tmux"
+    wrap.write_text(f'#!/bin/sh\nunset TMUX\nexec {real} -S {sock} -f /dev/null "$@"\n')
+    wrap.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
 
-    called = {}
+    def run(*argv):
+        return subprocess.run([str(wrap), *argv], capture_output=True, text=True, timeout=40).stdout.strip()
+    yield run
+    run("kill-server")
 
-    def fake_grouped(host, name, user=None, group_session=None):
-        called.update(host=host, name=name, user=user, group_session=group_session)
-        return [sys.executable, "-c", "import time; time.sleep(0.5)"]
 
-    monkeypatch.setattr(agy, "attach_grouped_argv", fake_grouped)
-    bridge = serve.RemotePtyBridge("proj-agy", "agybox", "dev", cols=110, rows=35)
-    assert bridge.web_session.startswith("clanker-web-")
+def _until(fn, secs=20):
+    end = time.time() + secs
+    while time.time() < end:
+        if fn():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _bridge(kind, name, monkeypatch, **kw):
+    if kind == "local":
+        return serve.PtyBridge(name, **kw)
+    import remote
+    import subprocess
+    monkeypatch.setattr(remote, "hosts", lambda: {"box": {"name": "box"}})
+    monkeypatch.setattr(remote, "ssh_argv", lambda h, u, tty=False: ["sh", "-c"])
+    monkeypatch.setattr(remote, "run", lambda h, script, **k: subprocess.run(
+        ["sh", "-c", script], capture_output=True, text=True, timeout=40))
+    return serve.RemotePtyBridge(name, "box", "dev", **kw)
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+def test_a_session_gets_its_size_back_when_the_last_web_client_closes(kind, tmux, monkeypatch):
+    """F06: a phone left the window of a session 53 columns wide for everybody."""
+    tmux("new-session", "-d", "-s", "s", "-x", "120", "-y", "40", "sleep 600")
+    size = lambda: tmux("display", "-p", "-t", "=s:", "#{window_width}x#{window_height}")
+    assert size() == "120x40"
+    a, b = (_bridge(kind, "s", monkeypatch, cols=c, rows=30) for c in (60, 90))
     try:
-        bridge.start()
-        assert called == {
-            "host": "agybox",
-            "name": "proj-agy",
-            "user": "dev",
-            "group_session": bridge.web_session,
-        }
-        assert bridge.master_fd is not None
+        a.start()
+        assert _until(lambda: size().startswith("60x")), size()
+        b.start()
+        assert _until(lambda: size().startswith("90x")), size()        # the largest client counts
+        b.close()
+        assert _until(lambda: size().startswith("60x")), size()        # one is still there
     finally:
-        bridge.close()
+        a.close()
+        b.close()
+    assert _until(lambda: size() == "120x40"), size()
+    assert tmux("show-options", "-w", "-t", "=s:") == "", "no option may stay behind"
+    assert tmux("list-sessions", "-F", "#{session_name}") == "s", "no second session, ever"
+
+
+def test_the_bridge_ends_with_its_session(tmux, monkeypatch):
+    """F13: the old bridge had a session of its own in the group, which outlived a kill."""
+    tmux("new-session", "-d", "-s", "s", "sleep 600")
+    tmux("new-session", "-d", "-s", "other", "sleep 600")
+    b = serve.PtyBridge("s")
+    try:
+        b.start()
+        assert _until(lambda: tmux("list-clients", "-t", "=s"))
+        tmux("kill-session", "-t", "=s")
+        assert _until(lambda: b.proc.poll() is not None), "the client lives on"
+    finally:
+        b.close()
+    assert tmux("list-sessions", "-F", "#{session_name}") == "other"
+    with pytest.raises(RuntimeError):
+        serve.PtyBridge("never-was").start()
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+def test_a_message_arrives_as_it_was_typed_and_as_one(kind, tmux, monkeypatch, tmp_path):
+    """The reader below has bracketed paste on, as Claude and agy do, and writes down what it
+    gets: several lines are one paste and then one Enter; a `;` at the end stays."""
+    prog = tmp_path / "prog.py"
+    prog.write_text("import os, sys, tty\ntty.setraw(0)\nos.write(1, b'\\x1b[?2004hREADY')\n"
+                    "f = open(sys.argv[1], 'ab', 0)\nwhile True: f.write(os.read(0, 65536))\n")
+    got = tmp_path / "got"
+    tmux("new-session", "-d", "-s", "s", f"{sys.executable} {prog} {got}")
+    assert _until(lambda: "READY" in tmux("capture-pane", "-p", "-t", "=s:"))
+    _bridge(kind, "s", monkeypatch)                                    # only for its fake ssh
+    want = b""
+    for text in ("hello", "x = 1;", ";", "back\\;", "one\ntwo\n  three;", "-X $HOME `id` #{pane_id} 'q'"):
+        if kind == "local":
+            assert serve._tmux_message("=s:", text) == (True, "", False)
+        else:
+            assert serve._remote_tmux_input("box", "dev", "s", [text]) == (True, "")
+        body = text.encode().replace(b"\n", b"\r")
+        want += (b"\x1b[200~" + body + b"\x1b[201~" if b"\r" in body else body) + b"\r"
+        assert _until(lambda: got.exists() and len(got.read_bytes()) >= len(want)), got.read_bytes()
+        assert got.read_bytes() == want
+
+
+def test_a_message_has_one_verdict(monkeypatch):
+    monkeypatch.setattr(serve, "list_panes", lambda: _panes())
+    monkeypatch.setattr(serve, "capture_pane_ansi", lambda target, scrollback=False, **kw: "x\n")
+    calls = _stub_tmux(monkeypatch)
+    fail = {"enter": False}
+    real = serve._tmux_input
+
+    def tmux_input(target, argv, heal_mode=True, paste=None):
+        if fail["enter"] and argv == ["--", "Enter"]:
+            return False, "timed out"
+        return real(target, argv, heal_mode=heal_mode, paste=paste)
+    monkeypatch.setattr(serve, "_tmux_input", tmux_input)
+
+    async def scenario(ws):
+        ack = lambda n: _collect(ws, lambda f: f.get("type") == "ack" and f["seq"] == n)
+        await ws.send_str(json.dumps({"type": "message", "data": "hi", "seq": 1}))
+        assert (await ack(1))[0] == {"type": "ack", "seq": 1, "ok": True}
+        assert [c[4:] for c in _sends(calls)] == [["-l", "--", "hi"], ["--", "Enter"]]
+        fail["enter"] = True                       # typed, but was it sent?
+        await ws.send_str(json.dumps({"type": "message", "data": "hi", "seq": 2}))
+        a = (await ack(2))[0]
+        assert a["ok"] is False and a["maybe"] is True
+        return True
+
+    assert _run(scenario, monkeypatch, hb=30) is True
+
+
+def test_the_page_can_ask_for_the_status_rows_only(monkeypatch):
+    """Chat's closed live panel (reader.js) shows three rows: the others need not travel."""
+    screen = "one\ntwo\n" + "\u2500" * 12 + "\n> \n" + "\u2500" * 12 + "\n  a\n  b\n  c\n  d\n\n"
+    monkeypatch.setattr(serve, "list_panes", lambda: _panes())
+    monkeypatch.setattr(serve, "capture_pane_ansi", lambda target, scrollback=False, **kw: screen)
+
+    async def scenario(ws):
+        content = lambda want: _collect(ws, lambda f: f.get("type") == "content" and f["data"] == want)
+        ask = lambda n: ws.send_str(json.dumps({"type": "rows", "n": n}))
+        assert (await content(screen))[0]
+        await ask(3)
+        assert (await content("  a\n  b\n  c"))[0]
+        await ask(500)                                          # not a number of rows: ignored
+        await ask(0)
+        assert (await content(screen))[0]
+        await ask(0)
+        assert (await content(screen))[0], "who asks gets a frame, also when nothing changed"
+        return True
+
+    assert _run(scenario, monkeypatch, hb=30) is True
+
+
+def test_why_a_socket_closes(monkeypatch):
+    """Gone: the page stops. Refused: it says why. No answer from tmux: it connects again."""
+    monkeypatch.setattr(serve, "list_panes", lambda: [])
+    end = lambda ws: _collect(ws, lambda f: f.get("type") == "__closed__")
+
+    async def gone(ws):
+        await end(ws)
+        return ws.close_code
+
+    assert _run(gone, monkeypatch) == serve.WS_GONE
+    real_run = serve._ws_end
+
+    async def no_answer(ws, name):
+        def hung():
+            raise serve.subprocess.TimeoutExpired("tmux", 5)
+        monkeypatch.setattr(serve, "_read_panes", hung)
+        return await real_run(ws, name)
+    monkeypatch.setattr(serve, "_ws_end", no_answer)
+    assert _run(gone, monkeypatch) == 1000
+
+    monkeypatch.setattr(serve, "list_panes", lambda: _panes())
+    monkeypatch.setattr(serve, "MAX_VIEWS", 0)
+    assert _run(gone, monkeypatch) == serve.WS_REFUSED == 4409
 
 
 def test_session_name_re_allows_64_chars_and_rejects_injection():
@@ -776,72 +985,151 @@ def test_session_name_re_allows_64_chars_and_rejects_injection():
         assert serve._SESSION_NAME_RE.match(bad) is None, f"should reject {bad!r}"
 
 
-def test_handle_reader_routes_remote_agy_and_local_cc(monkeypatch, tmp_path):
+class _ReaderBox:
+    """One tmux pane per session, a registry dir and transcripts, as Claude Code writes them."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.sessions = tmp_path / ".claude" / "sessions"
+        self.projects = tmp_path / ".claude" / "projects" / "-srv-demo"
+        self.sessions.mkdir(parents=True)
+        self.projects.mkdir(parents=True)
+        self.panes, self.recs, self.live = [], {}, set()
+        monkeypatch.setattr(serve.claude_registry, "alive", lambda rec: rec["pid"] in self.live)
+        monkeypatch.setattr(serve, "list_panes", lambda: list(self.panes))
+        monkeypatch.setattr(serve, "read_session_registry", lambda d=None: [
+            dict(json.loads(self.file(p).read_text()), pane_id=f"%{p}", sessions_dir=str(self.sessions))
+            for p in self.recs if p in self.live])
+        monkeypatch.setattr(serve, "_fetch_agy_raw", lambda: ([], [], []))
+        serve._invalidate_agy_cache()
+
+    def file(self, pid):
+        return self.sessions / f"{pid}.json"
+
+    def session(self, name, pid, sid, status="idle"):
+        if all(p["session"] != name for p in self.panes):
+            self.panes.append({"session": name, "target": f"{name}:1.1", "command": "claude",
+                               "pane_id": f"%{pid}", "pane_pid": pid})
+        self.recs[pid] = sid
+        self.file(pid).write_text(json.dumps({"pid": pid, "sessionId": sid, "cwd": "/srv/demo", "status": status}))
+        self.live.add(pid)
+        return self.projects / f"{sid}.jsonl"
+
+    def run(self, body):
+        async def main():
+            app = web.Application()
+            app.router.add_get("/api/reader/{session}", serve.handle_reader)
+            app.on_shutdown.append(serve._reader_shutdown)
+            serve._reader_stop[0] = False
+            async with TestClient(TestServer(app)) as client:
+                async def get(path):
+                    r = await client.get("/api/reader/" + path)
+                    assert r.status == 200
+                    return await r.json()
+                await body(get)
+            serve._reader_stop[0] = False
+        asyncio.run(main())
+
+
+def _said(role, text):
+    return json.dumps({"type": role, "message": {"content": [{"type": "text", "text": text}]}}) + "\n"
+
+
+def test_chat_shows_the_sessions_own_transcript_and_never_a_neighbours(tmp_path, monkeypatch):
+    box = _ReaderBox(tmp_path, monkeypatch)
+    box.session("alpha", 11, "sid-a").write_text(_said("assistant", "I am alpha"))
+    box.session("alpha-2", 12, "sid-b").write_text(_said("assistant", "I am alpha-2"))
+    box.session("fresh", 13, "sid-c")                    # no transcript yet
+    box.panes.append({"session": "shell", "target": "shell:1.1", "command": "bash", "pane_id": "%14", "pane_pid": 14})
+
+    async def body(get):
+        a, b = await get("alpha"), await get("alpha-2")
+        assert [u["text"] for u in a["units"]] == ["I am alpha"] and a["src"] == "sid-a" and a["agent"] == "cc"
+        assert [u["text"] for u in b["units"]] == ["I am alpha-2"]
+        for name, why in (("fresh", "no-transcript"), ("shell", "no-transcript"), ("nobody", "ended")):
+            out = await get(name)
+            assert out["error"] == why and not out["units"] and not out.get("reset"), name
+        assert [h["at"] for h in (await get("alpha?find=ALPHA"))["hits"]] == [0]
+        # /clear: Claude writes another transcript, and the page is told to start again
+        box.session("alpha", 11, "sid-d").write_text(_said("assistant", "a new conversation, longer than the old one"))
+        out = await get(f"alpha?offset={a['offset']}&src=sid-a")
+        assert out["reset"] and out["src"] == "sid-d" and out["units"][0]["text"].startswith("a new")
+
+    box.run(body)
+
+
+def test_chat_waits_for_news_and_answers_when_there_is_some(tmp_path, monkeypatch):
+    monkeypatch.setattr(serve, "READER_STEP", 0.02)
+    box = _ReaderBox(tmp_path, monkeypatch)
+    f = box.session("alpha", 11, "sid-a")
+    f.write_text(_said("assistant", "one"))
+
+    async def body(get):
+        first = await get("alpha")
+        url = f"alpha?src=sid-a&st=idle&wait=20&offset={first['offset']}"
+
+        async def after(change):
+            t = asyncio.ensure_future(get(url))
+            await asyncio.sleep(0.2)
+            assert not t.done(), "it must hold the answer until there is news"
+            change()
+            return await asyncio.wait_for(t, 10)
+
+        def write():
+            with open(f, "a") as h:
+                h.write(json.dumps({"type": "mode"}) + "\n" + _said("assistant", "two"))
+        out = await after(write)
+        assert [u["text"] for u in out["units"]] == ["two"] and not out["reset"]
+        url = url.replace(f"offset={first['offset']}", f"offset={out['offset']}")
+        # its own record says that a dialog holds it: told at once, with no new message
+        out = await after(lambda: box.session("alpha", 11, "sid-a", status="waiting"))
+        assert out["status"] == "waiting" and not out["units"]
+        url = url.replace("st=idle", "st=waiting")
+        # killed: its record stays on disk, and still the page is told
+        def kill():
+            box.live.clear()
+            box.panes.clear()
+        await after(kill)
+        assert (await get(url))["error"] == "ended"
+        box.session("alpha", 11, "sid-a", status="waiting")
+        # a restart of the server does not wait for the page
+        await after(lambda: serve._reader_stop.__setitem__(0, True))
+
+    box.run(body)
+
+
+def test_handle_reader_remote_agy(monkeypatch, tmp_path):
     import reader as _reader
+    row = {"name": "remote-agy", "host": "agybox", "user": "dev", "agy": 1, "state": "done", "conversation_id": "cid-42",
+           "transcript_path": "~/.gemini/antigravity-cli/brain/cid-42/.system_generated/logs/transcript.jsonl"}
+    box = _ReaderBox(tmp_path, monkeypatch)
+    monkeypatch.setattr(serve, "_fetch_agy_raw", lambda: ([row], [], []))
+    calls = []
 
-    # Local cc transcript
-    tr = tmp_path / "local.jsonl"
-    tr.write_text(json.dumps({
-        "type": "assistant",
-        "timestamp": "2026-12-18T00:00:00Z",
-        "message": {"content": [{"type": "text", "text": "local reply"}]},
-    }) + "\n")
+    def tail(host, user, path, offset=None):
+        calls.append(("tail", host, user, path, offset))
+        return {"units": [{"role": "assistant", "text": "agy reply"}], "offset": 128, "start": 0, "size": 128, "reset": True}
 
-    monkeypatch.setattr(_reader, "resolve_transcript",
-                        lambda name: str(tr) if name == "local-cc" else None)
+    def window(host, user, path, before, until=0):
+        calls.append(("window", host, user, path, before))
+        return {"units": [{"role": "user", "text": "older prompt"}], "start": 0, "at_start": True}
 
-    agy_row = {
-        "name": "remote-agy", "host": "agybox", "user": "dev", "agy": 1,
-        "state": "done", "conversation_id": "cid-42",
-        "transcript_path": "~/.gemini/antigravity-cli/brain/cid-42/.system_generated/logs/transcript.jsonl",
-    }
-    monkeypatch.setattr(serve, "_fetch_agy_raw", lambda: ([agy_row], [], []))
-    serve._invalidate_agy_cache()
+    monkeypatch.setattr(_reader, "parse_remote_tail", tail)
+    monkeypatch.setattr(_reader, "parse_remote_window", window)
 
-    remote_calls = []
+    async def body(get):
+        out = await get("remote-agy?offset=64&src=cid-42")
+        assert out["agent"] == "agy" and out["src"] == "cid-42" and out["units"][0]["text"] == "agy reply"
+        out = await get("remote-agy?before=500")
+        assert out["at_start"] is True and out["units"][0]["text"] == "older prompt"
+        await get("remote-agy?offset=64&src=another")
+        # the host does not answer: that is not the end of the session
+        monkeypatch.setattr(serve, "_fetch_agy_raw", lambda: ([], [], [{"host": "agybox", "error": "down"}]))
+        serve._invalidate_agy_cache()
+        assert (await get("remote-agy"))["error"] == "unreachable"
 
-    def fake_tail(host, user, remote_path, offset=None):
-        remote_calls.append(("tail", host, user, remote_path, offset))
-        return {"units": [{"role": "assistant", "text": "agy reply", "tools": [], "ts": ""}],
-                "offset": 128, "start": 0, "size": 128, "reset": True}
-
-    def fake_window(host, user, remote_path, before):
-        remote_calls.append(("window", host, user, remote_path, before))
-        return {"units": [{"role": "user", "text": "older prompt", "tools": [], "ts": ""}],
-                "start": 0, "at_start": True}
-
-    monkeypatch.setattr(_reader, "parse_remote_tail", fake_tail)
-    monkeypatch.setattr(_reader, "parse_remote_window", fake_window)
-
-    async def main():
-        app = web.Application()
-        app.router.add_get("/api/reader/{session}", serve.handle_reader)
-        client = TestClient(TestServer(app))
-        await client.start_server()
-        try:
-            r_cc = await client.get("/api/reader/local-cc")
-            assert r_cc.status == 200
-            d_cc = await r_cc.json()
-            assert d_cc["agent"] == "cc" and d_cc["session"] == "local-cc"
-            assert d_cc["units"][0]["text"] == "local reply"
-
-            r_tail = await client.get("/api/reader/remote-agy?offset=64")
-            assert r_tail.status == 200
-            d_tail = await r_tail.json()
-            assert d_tail["agent"] == "agy" and d_tail["session"] == "remote-agy"
-            assert d_tail["units"][0]["text"] == "agy reply"
-
-            r_win = await client.get("/api/reader/remote-agy?before=500")
-            assert r_win.status == 200
-            d_win = await r_win.json()
-            assert d_win["agent"] == "agy" and d_win["at_start"] is True
-            assert d_win["units"][0]["text"] == "older prompt"
-        finally:
-            await client.close()
-
-    asyncio.run(main())
-    assert remote_calls[0][:3] == ("tail", "agybox", "dev") and remote_calls[0][4] == 64
-    assert remote_calls[1][:3] == ("window", "agybox", "dev") and remote_calls[1][4] == 500
+    box.run(body)
+    assert [(c[0], c[4]) for c in calls] == [("tail", 64), ("window", 500), ("tail", None)]
+    assert calls[0][1:3] == ("agybox", "dev")
 
 
 def test_handle_view_remote_agy_streams_and_acks_input(monkeypatch):
@@ -903,6 +1191,34 @@ def test_handle_view_remote_agy_streams_and_acks_input(monkeypatch):
     assert "Enter" in ssh_cmds[1][2]
 
 
+def test_agy_keys_typed_in_a_row_share_one_ssh_call(monkeypatch):
+    """F29: each key was one ssh call of about a second."""
+    monkeypatch.setattr(serve, "list_panes", lambda: [])
+    row = {"name": SESSION, "host": "agybox", "user": "dev", "agy": 1, "state": "working"}
+    monkeypatch.setattr(serve, "_fetch_agy_raw", lambda: ([row], [], []))
+    serve._invalidate_agy_cache()
+    monkeypatch.setattr(serve, "_remote_capture_pane", lambda host, user, name: (True, "x\n"))
+    calls = []
+    monkeypatch.setattr(serve, "_remote_tmux_input",
+                        lambda host, user, name, bursts: (calls.append(list(bursts)), (True, ""))[1])
+
+    async def scenario(ws):
+        await _collect(ws, lambda f: f.get("type") == "content")
+        for i, c in enumerate("abc"):
+            await ws.send_str(json.dumps({"type": "keys", "data": c, "seq": i}))
+        await ws.send_str(json.dumps({"type": "message", "data": "one\ntwo", "seq": 3}))
+        seqs = [f["seq"] for f in (await _collect(ws, lambda f: f.get("seq") == 3))[1] if f.get("type") == "ack"]
+        assert seqs == [0, 1, 2, 3]
+        return True
+
+    try:
+        assert _run(scenario, monkeypatch, hb=30) is True
+    finally:
+        serve._invalidate_agy_cache()
+    assert [b for c in calls for b in c] == [["-l", "--", c] for c in "abc"] + ["one\ntwo"]
+    assert len(calls) <= 2, calls
+
+
 def test_view_fanout_shares_single_capture_poller(monkeypatch):
     monkeypatch.setattr(serve, "list_panes", lambda: _panes())
     monkeypatch.setattr(serve, "VIEW_HEARTBEAT_SECS", 30)
@@ -929,44 +1245,6 @@ def test_view_fanout_shares_single_capture_poller(monkeypatch):
             # Give server-side finally blocks a tick to unsubscribe
             await asyncio.sleep(0.05)
             assert not [w for w in serve._pane_watchers.values() if w.session_name == SESSION]
-        finally:
-            await client.close()
-
-    asyncio.run(main())
-
-
-def test_handle_panes_includes_remote_agy_sessions(monkeypatch):
-    monkeypatch.setattr(serve, "list_panes", lambda: [{
-        "session": "local-cc", "target": "local-cc:0.0", "command": "claude",
-        "width": 120, "height": 40, "pane_id": "%1", "pane_pid": 123,
-    }])
-    monkeypatch.setattr(serve, "read_session_registry", lambda: [])
-    monkeypatch.setattr(serve, "capture_pane_tail", lambda target, lines=40: "local tail")
-    agy_row = {
-        "name": "e3n-agy", "host": "agybox", "user": "dev", "agy": 1,
-        "state": "decision", "substate": "decision", "project": "e3n",
-    }
-    monkeypatch.setattr(serve, "_fetch_agy_raw", lambda: ([agy_row], [], []))
-    serve._invalidate_agy_cache()
-    serve._panes_cache._keyed.clear()
-
-    async def main():
-        app = web.Application()
-        app.router.add_get("/api/panes", serve.handle_panes)
-        client = TestClient(TestServer(app))
-        await client.start_server()
-        try:
-            r = await client.get("/api/panes")
-            assert r.status == 200
-            rows = await r.json()
-            by = {x["session"]: x for x in rows}
-            assert "local-cc" in by and by["local-cc"]["agent"] == "cc"
-            assert "e3n-agy" in by
-            ag = by["e3n-agy"]
-            assert ag["agent"] == "agy" and ag["command"] == "agy"
-            assert ag["host"] == "agybox" and ag["remote"] is True
-            assert ag["project"] == "e3n" and ag["state"] == "waiting"
-            assert ag["substate"] == "decision"
         finally:
             await client.close()
 

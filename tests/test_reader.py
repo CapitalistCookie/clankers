@@ -42,14 +42,14 @@ def test_parse_units_roles_tools_and_noise_filtering():
         _mk_transcript(p)
         out = reader.parse_tail(p)
         roles = [u["role"] for u in out["units"]]
-        assert roles == ["user", "assistant", "result", "assistant", "user"]
+        assert roles == ["user", "assistant", "result", "note", "assistant", "user"]
         a = out["units"][1]
         assert "auth module" in a["text"] and "| a | b |" in a["text"]
         assert a["tools"] == [{"name": "Bash", "detail": "pytest tests/ -q"}]
         assert out["units"][2]["errors"] == 1
         # every tool_result now carries an expandable body (ok flag + text)
         assert out["units"][2]["bodies"] == [{"ok": False, "text": "boom"}]
-        assert out["units"][-1]["text"] == "/goal"   # command wrapper unwrapped
+        assert out["units"][-1]["text"] == "/goal x"   # command wrapper unwrapped
         assert out["reset"] is True and out["offset"] == out["size"]
 
 
@@ -77,8 +77,8 @@ def test_tool_result_bodies_expandable():
         assert out["units"][1]["errors"] == 1
         assert out["units"][1]["bodies"] == [
             {"ok": False, "text": "line one\n[non-text result]"}]
-        # (3) long output truncated to 1500 chars
-        assert len(out["units"][2]["bodies"][0]["text"]) == 1500
+        # (3) long output is cut, and says how long it was
+        assert out["units"][2]["bodies"] == [{"ok": True, "text": "x" * 1500, "cut": 4000}]
 
 
 def test_incremental_offset_and_partial_last_line():
@@ -105,6 +105,7 @@ def test_incremental_offset_and_partial_last_line():
 def test_backward_pagination_reaches_session_start(monkeypatch):
     # Small window so a 30-record transcript spans several pages.
     monkeypatch.setattr(reader, "TAIL_BYTES", 600)
+    monkeypatch.setattr(reader, "READ_BUDGET", 600)
     monkeypatch.setattr(reader, "MAX_UNITS", 1000)
     with tempfile.TemporaryDirectory() as tmp:
         p = os.path.join(tmp, "t.jsonl")
@@ -337,6 +338,7 @@ def test_parse_remote_tail_incremental_and_window_pagination(tmp_path, monkeypat
     calls = []
     monkeypatch.setattr(remote, "run", _local_remote_run_factory(tmp_path, calls))
     monkeypatch.setattr(reader, "TAIL_BYTES", 600)
+    monkeypatch.setattr(reader, "READ_BUDGET", 600)
     monkeypatch.setattr(reader, "MAX_UNITS", 1000)
     host = {"name": "box1", "address": "127.0.0.1", "user": "dev"}
 
@@ -402,3 +404,172 @@ def test_parse_remote_tail_incremental_and_window_pagination(tmp_path, monkeypat
     assert err_tail == {"units": [], "offset": 0, "start": 0, "size": 0, "reset": True}
     err_win = reader.parse_remote_window(host, "dev", str(p), 100)
     assert err_win == {"units": [], "start": 0, "at_start": True}
+
+
+# ─── Chat tells the truth (audit 2026-12-23: F01, F03, F08, F21, F22) ───
+
+def _read_all(p):
+    """Every unit, as an open Chat gets them (from byte 0 on) and as scrolling back gives them."""
+    on, off = [], 0
+    while off < os.path.getsize(p):
+        out = reader.parse_tail(p, off)
+        assert out["offset"] > off, "it stopped"
+        on, off = on + out["units"], out["offset"]
+    page = reader.parse_tail(p)
+    back, cur = page["units"], page["start"]
+    while cur > 0:
+        w = reader.parse_window(p, cur)
+        assert w["start"] < cur, "it stopped"
+        back, cur = w["units"] + back, w["start"]
+    return on, back
+
+
+def test_a_huge_record_stops_nothing_and_no_page_has_a_hole(tmp_path, monkeypatch):
+    p = str(tmp_path / "t.jsonl")
+    shot = {"type": "user", "message": {"content": [{"type": "tool_result", "content": [
+        {"type": "image", "source": {"data": "A" * 700_000}}]}]}}
+    with open(p, "w") as f:
+        for i in range(150):                                 # more than one page
+            _w(f, {"type": "user", "message": {"content": f"before {i}"}})
+        _w(f, shot)
+        _w(f, {"type": "user", "message": {"content": "after"}})
+    assert len(reader.parse_tail(p)["units"]) == reader.MAX_UNITS
+    on, back = _read_all(p)
+    want = [f"before {i}" for i in range(150)] + ["", "after"]
+    assert [u["text"] for u in on] == [u["text"] for u in back] == want
+    assert [u["at"] for u in on] == [u["at"] for u in back]
+    assert on[-2]["bodies"] == [{"ok": True, "text": "[non-text result]"}]
+    # one that is too large even for that: skipped, and said so
+    monkeypatch.setattr(reader, "LINE_MAX", 600_000)
+    on, back = _read_all(p)
+    assert [u["role"] for u in on[-3:]] == ["user", "note", "user"] and "not shown" in on[-2]["label"]
+    assert [u["at"] for u in on] == [u["at"] for u in back]
+    # and the same one while it is still being written: wait for its end
+    with open(p, "a") as f:
+        f.write(json.dumps(shot))
+    end = on[-1]["at"] + len(json.dumps({"type": "user", "message": {"content": "after"}})) + 1
+    assert reader.parse_tail(p, end)["offset"] == end and reader.parse_tail(p)["units"][-1]["text"] == "after"
+
+
+def test_a_page_goes_back_over_records_that_show_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(reader, "TAIL_BYTES", 4096)
+    monkeypatch.setattr(reader, "READ_BUDGET", 4096)
+    p = str(tmp_path / "t.jsonl")
+    with open(p, "w") as f:
+        _w(f, {"type": "user", "message": {"content": "the only message"}})
+        for _ in range(300):
+            _w(f, {"type": "api-request", "pad": "x" * 200})
+            _w(f, {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "hm"}]}})
+    assert [u["text"] for u in reader.parse_tail(p)["units"]] == ["the only message"]
+
+
+def test_a_rewritten_file_starts_again_even_when_it_is_longer(tmp_path):
+    p = str(tmp_path / "t.jsonl")
+    with open(p, "w") as f:
+        _w(f, {"type": "user", "message": {"content": "old"}})
+    off = reader.parse_tail(p)["offset"]
+    with open(p, "w") as f:
+        _w(f, {"type": "user", "message": {"content": "new, and longer than the old one was"}})
+    assert reader.parse_tail(p, off)["reset"] is True
+
+
+def _unit(d):
+    return reader._parse_line(json.dumps(d))
+
+
+def _user(text, **k):
+    return _unit({"type": "user", "message": {"content": text}, **k})
+
+
+def test_text_that_a_program_wrote_is_a_note_and_yours_is_yours():
+    for text, extra, label in (
+            ("<task-notification>\n<status>completed</status>\n<summary>Build done</summary>\n</task-notification>", {}, "Background task: Build done"),
+            ("This session is being continued", {"isCompactSummary": True}, "Summary of the earlier conversation"),
+            ("<local-command-stdout>Set model to X</local-command-stdout>", {}, "Command output: Set model to X"),
+            ("Stop hook feedback:\nidle", {"isMeta": True}, "Added by the program: Stop hook feedback:"),
+            ('Another Claude session sent a message:\n<agent-message from="scout">\nhi\n</agent-message>',
+             {"isMeta": True, "origin": {"kind": "peer"}}, "Message from scout"),
+            ("[Request interrupted by user]", {}, "You interrupted the agent")):
+        u = _user(text, **extra)
+        assert u["role"] == "note" and u["label"] == label, u
+    assert _user("<local-command-stdout></local-command-stdout>") is None
+    for text, extra, shown in (
+            ("fix <b>this</b>", {"origin": {"kind": "human"}}, "fix <b>this</b>"),
+            ("<bash-input>ls</bash-input>", {}, "!ls"),
+            ([{"type": "text", "text": "look"}, {"type": "image", "source": {}}], {}, "look\n[image]")):
+        u = _user(text, **extra)
+        assert (u["role"], u["text"]) == ("user", shown)
+    u = _user("x" * (reader.TEXT_MAX + 5))
+    assert u["cut"] == reader.TEXT_MAX + 5 and len(u["text"]) == reader.TEXT_MAX
+
+
+def test_a_message_sent_while_the_agent_works_is_shown():
+    """Claude writes no `user` record for it: a queue operation, then an attachment."""
+    q = _unit({"type": "queue-operation", "operation": "enqueue", "content": "and the docs too"})
+    assert (q["role"], q["text"]) == ("queued", "and the docs too")
+    assert _unit({"type": "queue-operation", "operation": "enqueue", "content": "<task-notification>x</task-notification>"}) is None
+    a = {"type": "queued_command", "prompt": "and the docs too", "commandMode": "prompt", "origin": {"kind": "human"}}
+    u = _unit({"type": "attachment", "attachment": a})
+    assert (u["role"], u["text"]) == ("user", "and the docs too")
+    assert _unit({"type": "attachment", "attachment": {"type": "date"}}) is None
+
+
+def test_questions_and_plans_come_whole():
+    def tool(name, inp):
+        return _unit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": inp}]}})["tools"][0]
+    t = tool("AskUserQuestion", {"questions": [{"question": "Which database?", "multiSelect": True, "options": [
+        {"label": "Postgres", "description": "a server"}, {"label": "SQLite"}]}]})
+    assert t["ask"] == [{"q": "Which database?", "multi": True, "options": [
+        {"label": "Postgres", "desc": "a server"}, {"label": "SQLite", "desc": ""}]}]
+    assert tool("ExitPlanMode", {"plan": "# Plan\n1. do it"})["plan"] == "# Plan\n1. do it"
+    # agy 1.6.3, as it wrote it on 2026-12-23
+    u = _unit({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "ask_question", "args": {
+        "questions": '[{"is_multi_select":false,"options":["red","blue"],"question":"Red or blue?"}]'}}]})
+    assert u["tools"][0]["ask"] == [{"q": "Red or blue?", "multi": False, "options": [
+        {"label": "red", "desc": ""}, {"label": "blue", "desc": ""}]}]
+    u = _unit({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content":
+               "<USER_REQUEST>\ndo it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: now.\n</ADDITIONAL_METADATA>"})
+    assert u["text"] == "do it"
+
+
+def test_find_looks_in_the_whole_conversation(tmp_path):
+    p = str(tmp_path / "t.jsonl")
+    with open(p, "w") as f:
+        _w(f, {"type": "user", "message": {"content": 'say "Héllo" to them'}})
+        for i in range(300):
+            _w(f, {"type": "user", "message": {"content": f"other {i}"}})
+        _w(f, {"type": "mode", "mode": "héllo"})
+    out = reader.find(p, '"HÉLLO"')
+    assert [(h["at"], h["role"]) for h in out["hits"]] == [(0, "user")] and not out["more"]
+    assert reader.find(p, "nothing like it")["hits"] == [] and reader.find(p, " ")["hits"] == []
+    assert reader.find(p, "other")["more"] is True
+
+
+def test_status_rows():
+    rule = "─" * 40
+    claude = f"text\n{rule}\n❯ typing\n{rule}\n  ctx 11%\n  in 5\n  opus\n  bypass\n\n"
+    assert reader.status_rows(claude) == "  ctx 11%\n  in 5\n  opus"
+    assert reader.status_rows("a\n\nb\nc\nd\n") == "b\nc\nd"
+    assert reader.status_rows("see \x1b]8;id=1;https://x.test/\x1b\\the docs\x1b]8;;\x1b\\ now") == "see the docs now"
+    assert reader.status_rows(reader.status_rows(claude)) == reader.status_rows(claude)
+
+
+def test_the_wait_on_an_agy_host_ends_with_news_or_a_question(tmp_path):
+    p, state = tmp_path / "t.jsonl", tmp_path / ".cache" / "agy-state" / "7.json"
+    p.write_text('{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hi"}\n')
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"state": {"agent_state": "tool_use"}}))
+
+    def ask(offset, was, wait, pane="%7"):
+        out = subprocess.run(reader.remote_wait_cmd(str(p), offset, pane, was, wait), shell=True, text=True,
+                             capture_output=True, timeout=30, env=dict(os.environ, HOME=str(tmp_path)))
+        return json.loads(out.stdout)
+    r = ask(0, False, 20)
+    assert [u["text"] for u in reader.news(r)["units"]] == ["hi"] and r["asks"] is False
+    end = r["offset"]
+    assert ask(end, False, 1)["rows"] == []                  # nothing happened: the time is over
+    state.write_text(json.dumps({"state": {"agent_state": "tool_use", "tool_confirmation_pending": True}}))
+    r = ask(end, False, 20)
+    assert r["asks"] is True and r["rows"] == [] and r["offset"] == end
+    assert ask(end, None, 1, pane=None)["asks"] is None      # its state is not known: only the file counts
+    assert ask(end + 1, None, 20)["reset"] is True
