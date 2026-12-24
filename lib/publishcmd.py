@@ -56,6 +56,30 @@ def _git(repo, *args, check=True, capture=True):
     return r.stdout if capture else ""
 
 
+# The push runs the mirror's own pre-push gate, its whole fast suite: 4 to 13 minutes on
+# a busy box (2026-12-24: 180 s ended two publishes, and the mirror stayed two commits behind).
+PUSH_TIMEOUT = 2400
+
+
+def _unpushed(public):
+    """Commits that an earlier failed push left behind (0 without a tracked branch)."""
+    return int(_git(public, "rev-list", "--count", "@{upstream}..HEAD", check=False).strip() or 0)
+
+
+def _push(public):
+    try:
+        r = subprocess.run(["git", "-C", public, "push", "origin", "HEAD"],
+                           capture_output=True, text=True, timeout=PUSH_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print(f"publish: PUSH FAILED: no result in {PUSH_TIMEOUT} s", file=sys.stderr)
+        return 1
+    if r.returncode != 0:
+        print(f"publish: PUSH FAILED: {(r.stderr.strip() or r.stdout.strip())[-600:]}", file=sys.stderr)
+        return 1
+    print("publish: pushed to origin")
+    return 0
+
+
 def _tracked(repo):
     return set(_git(repo, "ls-files").splitlines())
 
@@ -220,18 +244,11 @@ def publish(check_only=False, push=False):
 
     if not staged:
         print("publish: nothing to publish — public already in sync")
-        return 0
+        return _push(public) if push and _unpushed(public) else 0
     _git(public, "commit", "-q", "-m",
          f"publish: sync from clanker@{head}\n\n"
          f"{len(staged)} file(s) staged; {len(deletions)} stale removed. "
          f"Gates: publint clean" + (", gitleaks clean" if shutil.which("gitleaks") else "") + ".")
     print(f"publish: committed {len(staged)} file(s) "
           f"({len(deletions)} stale removed) in {public} [source clanker@{head}]")
-    if push:
-        r = subprocess.run(["git", "-C", public, "push", "origin", "HEAD"],
-                           capture_output=True, text=True, timeout=180)
-        if r.returncode != 0:
-            print(f"publish: PUSH FAILED: {r.stderr.strip()[:300]}", file=sys.stderr)
-            return 1
-        print("publish: pushed to origin")
-    return 0
+    return _push(public) if push else 0

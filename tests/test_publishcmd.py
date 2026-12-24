@@ -83,3 +83,27 @@ def test_dirty_public_refuses(monkeypatch):
             f.write("dirty\n")
         monkeypatch.setenv("CLANKER_PUBLIC_REPO", pub)
         assert publishcmd.publish() == 1
+
+
+def test_a_failed_push_is_told_and_the_next_publish_repeats_it(monkeypatch, tmp_path, capsys):
+    pub, origin = _mk_public(str(tmp_path)), str(tmp_path / "origin.git")
+    git = lambda *a, repo=pub: subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", origin], check=True)
+    git("remote", "add", "origin", origin)
+    git("push", "-q", "-u", "origin", "main")
+    monkeypatch.setenv("CLANKER_PUBLIC_REPO", pub)
+    os.makedirs(os.path.join(str(tmp_path), "hooks"))
+    hook = os.path.join(str(tmp_path), "hooks", "pre-push")
+    with open(hook, "w") as f:
+        f.write("#!/bin/sh\nexec sleep 30\n")
+    os.chmod(hook, 0o755)
+    git("config", "core.hooksPath", os.path.dirname(hook))
+    monkeypatch.setattr(publishcmd, "PUSH_TIMEOUT", 1)          # the mirror's gate takes too long
+    assert publishcmd.publish(push=True) == 1
+    assert "PUSH FAILED: no result in 1 s" in capsys.readouterr().err
+    assert git("rev-parse", "main", repo=origin) != git("rev-parse", "HEAD")
+    monkeypatch.setattr(publishcmd, "PUSH_TIMEOUT", 60)
+    with open(hook, "w") as f:
+        f.write("#!/bin/sh\nexit 0\n")
+    assert publishcmd.publish(push=True) == 0                   # nothing new to copy, and still pushed
+    assert git("rev-parse", "main", repo=origin) == git("rev-parse", "HEAD")
