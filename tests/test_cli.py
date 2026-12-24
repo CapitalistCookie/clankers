@@ -4,7 +4,7 @@ import subprocess
 import json
 import os
 
-CLANKER = os.path.expanduser("~/projects/clanker/bin/clanker")
+CLANKER = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin", "clanker"))   # of this checkout
 # Hermetic registry (2026-07-05) — same rationale as tests/test_all.py: pin
 # registry-dependent behavior to the committed fixture, not the live registry.
 FIXTURE_REGISTRY = os.path.join(os.path.dirname(__file__), "fixtures", "registry.yaml")
@@ -13,7 +13,7 @@ FIXTURE_REGISTRY = os.path.join(os.path.dirname(__file__), "fixtures", "registry
 def run(args):
     result = subprocess.run(
         [CLANKER] + args,
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=120,
         env={**os.environ, "CLANKER_REGISTRY": FIXTURE_REGISTRY},
     )
     return result

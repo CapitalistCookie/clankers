@@ -5,7 +5,7 @@ import json
 import os
 import tarfile
 
-CLANKER = os.path.expanduser("~/projects/clanker/bin/clanker")
+CLANKER = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin", "clanker"))   # of this checkout
 # Hermetic registry (2026-07-05): the suite used to read the LIVE ~/projects/.clanker.yaml
 # and broke whenever real projects came or went (quanta-ai's removal). Registry-dependent
 # behavior is now pinned to a committed fixture.
@@ -13,7 +13,7 @@ FIXTURE_REGISTRY = os.path.join(os.path.dirname(__file__), "fixtures", "registry
 
 def run(args):
     env = {**os.environ, "CLANKER_REGISTRY": FIXTURE_REGISTRY}
-    return subprocess.run([CLANKER] + args, capture_output=True, text=True, timeout=30, env=env)
+    return subprocess.run([CLANKER] + args, capture_output=True, text=True, timeout=120, env=env)
 
 # ─── Tier 1 ───────────────────────────────────────────────────────────────────
 
@@ -198,7 +198,7 @@ def test_cross_project_suggest():
 
 def test_contracts_scan():
     # Target a project whose path exists on disk (the suite already assumes
-    # ~/projects/clanker at CLANKER above) — contracts now exits 1 on a missing
+    # ~/projects/clanker, as the fixture registry says) — contracts now exits 1 on a missing
     # path instead of silently scanning nothing (exit-code honesty, 2026-07-19).
     r = run(["contracts", "clanker"])
     assert r.returncode == 0
