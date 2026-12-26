@@ -63,6 +63,7 @@ os.environ.update(
     # to the directory when the test removed it ("Directory not empty").
     GIT_TEMPLATE_DIR=os.path.join(_DATA.name, "git-template"),
 )
+os.environ.pop("CLANKER_NTFY_METRICS_URL", None)
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -162,6 +162,14 @@ def test_turn_structure_gate_catches_buried_question_on_agy(agy):
     assert got["decision"] == "continue" and "buried operator question" in got["reason"]
 
 
+def test_turn_structure_gate_allows_next_when_agy_background_task_started(agy):
+    agy.record("USER_INPUT", content="Run the test suite")
+    agy.record("PLANNER_RESPONSE", content="", tool_calls=[{"name": "run_command", "args": {"CommandLine": "pytest"}}])
+    agy.record("GENERIC", content="Tool is running as a background task with task id: ses/task-1")
+    agy.record("PLANNER_RESPONSE", content="Started the suite.\n\nNEXT: pytest task-1")
+    assert agy("Stop", terminationReason="NO_TOOL_CALL") is None
+
+
 def test_the_brief_at_a_start_a_resume_and_a_compaction(agy):
     got = agy("SessionStart")["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert got.startswith("clanker: demo · research · main@") and "PELICAN" in got

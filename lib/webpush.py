@@ -5,8 +5,11 @@ are passed dynamically at request time, never captured at import time).
 """
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from aiohttp import ClientSession, ClientTimeout, web
@@ -15,6 +18,151 @@ import pingledger
 import webpage
 
 log = logging.getLogger("clanker.webpush")
+
+_SUBSCRIBERS_METRIC_RX = re.compile(r"^ntfy_subscribers_total\s+([0-9]+(?:\.[0-9]+)?)\s*$", re.MULTILINE)
+_WEBPUSH_EXPIRY_SECS = 60 * 86400
+
+
+def _webpush_devices_path(data_dir=None):
+    base = data_dir or os.environ.get("CLANKER_DATA") or "/data/clanker"
+    return os.path.join(base, "webpush-devices.json")
+
+
+def record_webpush_enrollment(endpoint, topics, data_dir=None, now=None):
+    """Persist non-secret hashed browser Web Push topic coverage under $CLANKER_DATA."""
+    ep = (endpoint or "").strip()
+    if not ep:
+        return
+    ts = float(time.time() if now is None else now)
+    digest = hashlib.sha256(ep.encode("utf-8")).hexdigest()[:16]
+    path = _webpush_devices_path(data_dir)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        existing = {}
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    existing = raw
+            except (OSError, ValueError):
+                existing = {}
+        cutoff = ts - _WEBPUSH_EXPIRY_SECS
+        cleaned = {
+            k: v for k, v in existing.items()
+            if isinstance(v, dict) and float(v.get("at") or 0) >= cutoff
+        }
+        cleaned[digest] = {"topics": list(topics or []), "at": ts}
+        tmp = f"{path}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cleaned, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def read_webpush_enrollment(topics, data_dir=None, now=None):
+    """Read-only summary (total_devices, {topic: count}) without creating files."""
+    topic_list = [t for t in (topics or []) if t]
+    counts = {t: 0 for t in topic_list}
+    path = _webpush_devices_path(data_dir)
+    if not path or not os.path.exists(path):
+        return 0, counts
+    ts = float(time.time() if now is None else now)
+    cutoff = ts - _WEBPUSH_EXPIRY_SECS
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return 0, counts
+    if not isinstance(raw, dict):
+        return 0, counts
+    total = 0
+    for rec in raw.values():
+        if not isinstance(rec, dict) or float(rec.get("at") or 0) < cutoff:
+            continue
+        rec_topics = rec.get("topics")
+        if not isinstance(rec_topics, list):
+            continue
+        total += 1
+        for t in topic_list:
+            if t in rec_topics:
+                counts[t] += 1
+    return total, counts
+
+
+async def fetch_ntfy_subscribers(metrics_url=None, http=None, timeout=1.5):
+    """Read live ntfy_subscribers_total from loopback Prometheus /metrics (None when unconfigured)."""
+    url = (
+        metrics_url
+        if metrics_url is not None
+        else os.environ.get("CLANKER_NTFY_METRICS_URL", "")
+    ).strip()
+    if not url:
+        return None
+    owns_http = http is None
+    session = ClientSession() if owns_http else http
+    try:
+        async with session.get(url, timeout=ClientTimeout(total=timeout)) as resp:
+            if resp.status != 200:
+                return None
+            text = await resp.text()
+    except Exception:
+        return None
+    finally:
+        if owns_http:
+            await session.close()
+    m = _SUBSCRIBERS_METRIC_RX.search(text)
+    if not m:
+        return None
+    try:
+        return int(float(m.group(1)))
+    except ValueError:
+        return None
+
+
+def diagnose_subscribers(
+    *,
+    sessions_topic,
+    ops_topic,
+    ops_split,
+    stream_subscribers,
+    webpush_by_topic=None,
+    kind=None,
+):
+    """Return an actionable warning string when live metrics show missing subscriber coverage."""
+    if not sessions_topic or stream_subscribers is None:
+        return None
+    by_topic = webpush_by_topic or {}
+    wp_sess = int(by_topic.get(sessions_topic, 0) or 0)
+    wp_ops = int(by_topic.get(ops_topic, 0) or 0) if ops_topic else 0
+
+    if stream_subscribers <= 0:
+        if kind == "sessions" and wp_sess > 0:
+            return None
+        if kind == "ops" and wp_ops > 0:
+            return None
+        if kind is None and wp_sess > 0 and (not ops_split or wp_ops > 0):
+            return None
+        target = (
+            ops_topic if kind == "ops"
+            else sessions_topic if kind == "sessions"
+            else (f"{sessions_topic} & {ops_topic}" if ops_split else sessions_topic)
+        )
+        return (
+            f"0 live ntfy subscribers connected for {target} — tap 'Open App' to subscribe on this "
+            "server (check 'Use another server', not ntfy.sh) or enable Browser / PWA Push."
+        )
+
+    if ops_split and stream_subscribers < 2 and wp_ops == 0:
+        if kind == "sessions":
+            return None
+        return (
+            f"Only {stream_subscribers} of 2 topic streams connected — '{ops_topic}' has no active "
+            "subscriber yet. Tap 'Open App' on Ops Topic (or check 'Use another server' in ntfy, "
+            "not public ntfy.sh)."
+        )
+    return None
 
 
 def configured_topics(get_topic):
@@ -139,6 +287,7 @@ async def handle_subscribe(request, *, server, get_topic, get_token, http=None, 
             url, json=upstream_body, headers=headers, timeout=ClientTimeout(total=timeout)
         ) as resp:
             if resp.status == 200:
+                await asyncio.to_thread(record_webpush_enrollment, endpoint, topics)
                 return web.json_response({"ok": True, "topics": topics})
             snippet = (await resp.text())[:200]
             log.warning("ntfy /v1/webpush rejected (%s): %s", resp.status, snippet)
@@ -241,12 +390,14 @@ async def handle_ntfy_setup(
         owns_http = http is None
         session = ClientSession() if owns_http else http
         try:
-            ntfy_healthy, wp_cfg, ledger_info = await asyncio.gather(
+            ntfy_healthy, wp_cfg, ledger_info, stream_subs, wp_enrolled = await asyncio.gather(
                 fetch_ntfy_health(server_internal, token=token, http=session, timeout=health_timeout),
                 fetch_ntfy_webpush_config(
                     server_internal, topics, token=token, http=session, timeout=health_timeout
                 ),
                 asyncio.to_thread(read_ledger_summary),
+                fetch_ntfy_subscribers(http=session, timeout=min(health_timeout, 1.5)),
+                asyncio.to_thread(read_webpush_enrollment, topics),
             )
         finally:
             if owns_http:
@@ -254,7 +405,21 @@ async def handle_ntfy_setup(
     else:
         ntfy_healthy = False
         wp_cfg = {"enabled": False, "topics": []}
-        ledger_info = await asyncio.to_thread(read_ledger_summary)
+        ledger_info, wp_enrolled = await asyncio.gather(
+            asyncio.to_thread(read_ledger_summary),
+            asyncio.to_thread(read_webpush_enrollment, topics),
+        )
+        stream_subs = None
+
+    wp_total, wp_by_topic = wp_enrolled
+    sub_warning = diagnose_subscribers(
+        sessions_topic=sessions_topic,
+        ops_topic=ops_topic,
+        ops_split=ops_split,
+        stream_subscribers=stream_subs,
+        webpush_by_topic=wp_by_topic,
+        kind=None,
+    )
 
     return web.json_response({
         "configured": configured,
@@ -270,6 +435,9 @@ async def handle_ntfy_setup(
         "ntfy_healthy": bool(ntfy_healthy),
         "webpush_enabled": bool(wp_cfg.get("enabled")),
         "webpush_topics": list(wp_cfg.get("topics") or []),
+        "stream_subscribers": stream_subs,
+        "webpush_subscribers": wp_total,
+        "subscriber_warning": sub_warning,
         "ledger": ledger_info,
     })
 
@@ -321,6 +489,11 @@ async def handle_ntfy_test(
             status=400,
         )
 
+    sessions_topic = (get_topic("sessions") or "").strip()
+    ops_topic = (get_topic("ops") or "").strip()
+    ops_split = bool(ops_topic and sessions_topic and ops_topic != sessions_topic)
+    topics = configured_topics(get_topic)
+
     title = f"Clanker: test ping ({kind})"
     priority = "high" if kind == "ops" else "default"
     tags = "white_check_mark"
@@ -329,24 +502,44 @@ async def handle_ntfy_test(
     owns_http = http is None
     session = ClientSession() if owns_http else http
     try:
-        delivered, _ = await post_ntfy(
-            session,
-            title,
-            priority,
-            tags,
-            body,
-            time.time(),
-            0.0,
-            click=click_url,
-            topic_kind=kind,
-            wake=True,
+        (delivered, _), stream_subs, wp_enrolled = await asyncio.gather(
+            post_ntfy(
+                session,
+                title,
+                priority,
+                tags,
+                body,
+                time.time(),
+                0.0,
+                click=click_url,
+                topic_kind=kind,
+                wake=True,
+            ),
+            fetch_ntfy_subscribers(http=session, timeout=1.5),
+            asyncio.to_thread(read_webpush_enrollment, topics),
         )
     finally:
         if owns_http:
             await session.close()
 
     if delivered:
-        return web.json_response({"ok": True, "topic": topic, "kind": kind, "error": None})
+        _, wp_by_topic = wp_enrolled
+        warning = diagnose_subscribers(
+            sessions_topic=sessions_topic,
+            ops_topic=ops_topic,
+            ops_split=ops_split,
+            stream_subscribers=stream_subs,
+            webpush_by_topic=wp_by_topic,
+            kind=kind,
+        )
+        return web.json_response({
+            "ok": True,
+            "topic": topic,
+            "kind": kind,
+            "error": None,
+            "warning": warning,
+            "stream_subscribers": stream_subs,
+        })
 
     err_msg = (
         "test ping muted by CLANKER_NTFY_MUTE"

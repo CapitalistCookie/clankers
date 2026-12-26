@@ -316,9 +316,17 @@ def stop(d, cid):
         kind, text = r.get("type"), str(r.get("content") or "")
         if kind == "PLANNER_RESPONSE":
             answer = answer or text
-            lines.append({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+            blks = [{"type": "text", "text": text}] if text else []
+            for tc in (r.get("tool_calls") or []):
+                if isinstance(tc, dict) and tc.get("name"):
+                    blks.append({"type": "tool_use", "name": tc["name"],
+                                 "input": tc.get("args") if isinstance(tc.get("args"), dict) else {}})
+            if blks:
+                lines.append({"type": "assistant", "message": {"role": "assistant", "content": blks}})
         elif kind == "GENERIC":
             lines.append({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": text}]}})
+        elif kind == "USER_INPUT":
+            lines.append({"type": "user", "message": {"role": "user", "content": text}})
         if len(lines) == 400:
             break
     if not answer:

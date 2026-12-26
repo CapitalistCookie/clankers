@@ -219,7 +219,12 @@ def _record_has_bg_or_ask(rec):
                         has_bg = True
                 elif btype == "tool_result":
                     rc = str(blk.get("content") or "")
-                    if "Command running in background" in rc or "async_launched" in rc or "backgroundTaskId" in rc:
+                    if (
+                        "Command running in background" in rc
+                        or "Tool is running as a background task" in rc
+                        or "async_launched" in rc
+                        or "backgroundTaskId" in rc
+                    ):
                         has_bg = True
 
     t_res = rec.get("toolUseResult") or rec.get("tool_result")

@@ -1831,6 +1831,11 @@ def test_ntfy_setup_tab_deep_linking_platform_pills_copy_and_test_pings():
           html.includes('>Healthy<') && html.includes('>Configured<') && html.includes('>Active<') && html.includes('>Ready<') && html.includes('>2 due<'));
     check('interpolated server and topics in onboarding & runbook',
           html.includes('https://ntfy.example.test') && html.includes('fleet-sessions') && html.includes('fleet-ops') && html.includes('clanker doctor --compat'));
+    check('1-tap ntfy:// deep links & missing ops subscriber warning banner rendered',
+          html.includes('href="ntfy://ntfy.example.test/fleet-sessions"')
+          && html.includes('href="ntfy://ntfy.example.test/fleet-ops"')
+          && html.includes('id="ntfy-sub-warn"')
+          && html.includes('Use another server'));
 
     // Switching to All shows live + analytics + ntfy together and clears #ntfy hash
     sandbox.setViewTab('all');
@@ -1866,13 +1871,19 @@ def test_ntfy_setup_tab_deep_linking_platform_pills_copy_and_test_pings():
     check('copied sessions_topic to clipboard with Copied feedback',
           copiedText === 'fleet-sessions' && copyBtn.textContent.includes('Copied') && copyBtn.classList.contains('copied'));
 
-    // Test Sessions Ping & Test Ops Ping POST /api/ntfy/test and show inline receipt toast
+    // Test Sessions Ping (green) vs Test Ops Ping (amber warning when unsubscribed!)
     await sandbox.sendNtfyTest('sessions');
-    check('Test Sessions Ping POSTs kind=sessions and shows toast',
-          testPosts.length === 1 && testPosts[0].kind === 'sessions' && el('ntfy-toast').classList.contains('show') && el('ntfy-toast').textContent.includes('fleet-sessions'));
+    check('Test Sessions Ping POSTs kind=sessions and shows green toast',
+          testPosts.length === 1 && testPosts[0].kind === 'sessions'
+          && el('ntfy-toast').classList.contains('show')
+          && el('ntfy-toast').classList.contains('good')
+          && el('ntfy-toast').textContent.includes('fleet-sessions'));
     await sandbox.sendNtfyTest('ops');
-    check('Test Ops Ping POSTs kind=ops and shows toast',
-          testPosts.length === 2 && testPosts[1].kind === 'ops' && el('ntfy-toast').textContent.includes('fleet-ops'));
+    check('Test Ops Ping surfaces warn toast when ops has 0 subscribers',
+          testPosts.length === 2 && testPosts[1].kind === 'ops'
+          && el('ntfy-toast').classList.contains('warn')
+          && el('ntfy-toast').textContent.includes('fleet-ops')
+          && el('ntfy-toast').textContent.includes('Only 1 of 2'));
     """, """
     let setupCalls = 0, copiedText = '';
     const testPosts = [];
@@ -1898,6 +1909,9 @@ def test_ntfy_setup_tab_deep_linking_platform_pills_copy_and_test_pings():
             ntfy_healthy: true,
             webpush_enabled: true,
             webpush_topics: ['fleet-sessions', 'fleet-ops'],
+            stream_subscribers: 1,
+            webpush_subscribers: 0,
+            subscriber_warning: "Only 1 of 2 topic streams connected — 'fleet-ops' has no active subscriber yet.",
             ledger: { due_count: 2, last_sent_at: Math.floor(Date.now() / 1000) - 30 },
           }),
         });
@@ -1906,12 +1920,13 @@ def test_ntfy_setup_tab_deep_linking_platform_pills_copy_and_test_pings():
         const body = JSON.parse((opts && opts.body) || '{}');
         testPosts.push(body);
         const topic = body.kind === 'ops' ? 'fleet-ops' : 'fleet-sessions';
+        const warning = body.kind === 'ops' ? "Only 1 of 2 topic streams connected — 'fleet-ops' has no active subscriber yet." : null;
         return Promise.resolve({
           ok: true, status: 200,
-          json: () => Promise.resolve({ ok: true, topic, kind: body.kind, error: null }),
+          json: () => Promise.resolve({ ok: true, topic, kind: body.kind, error: null, warning, stream_subscribers: 1 }),
         });
       }
       return new Promise(() => {});
     };
     """)
-    assert out["total"] == 13
+    assert out["total"] == 14

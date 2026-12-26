@@ -154,13 +154,17 @@ snippets:
 - `GET /api/ntfy/setup` (authenticated) returns live non-secret diagnostics (`configured`,
   `server_internal`, `server_public`, `base_url`, `sessions_topic`, `ops_topic`, `ops_split`,
   `token_configured`, `mute_cc`, `mute_agy`, `ntfy_healthy`, `webpush_enabled`, `webpush_topics`,
-  and read-only `ledger` `{due_count, last_sent_at}`). Secret tokens are never exposed.
+  `stream_subscribers` from loopback `CLANKER_NTFY_METRICS_URL`, `webpush_subscribers`,
+  `subscriber_warning` when a split topic lacks an attached stream or Web Push device, and
+  read-only `ledger` `{due_count, last_sent_at}`). Secret tokens are never exposed.
 - `POST /api/ntfy/test` (authenticated, `{"kind": "sessions" | "ops"}`) dispatches an immediate
-  end-to-end test notification to the configured `sessions` or `ops` topic and reports upstream
-  delivery inline.
-- Interactive `Android` / `iOS / iPad` / `Desktop` onboarding pills and a 3-step self-hosted
-  `ntfy` + systemd runbook interpolate the active topics and public server URL (or clean
-  placeholders when bootstrapping a fresh install).
+  end-to-end test notification to the configured `sessions` or `ops` topic and checks live
+  subscriber coverage (`warning` + `stream_subscribers`) so unsubscribed `ops` topics surface
+  an actionable warning instead of a false-positive green delivery toast.
+- 1-tap `Open App` (`ntfy://<host>/<topic>`) deep-link buttons on both topic cards open the
+  native Android/iOS `ntfy` app with the self-hosted server and topic pre-selected (preventing
+  accidental subscriptions to public `ntfy.sh`), alongside interactive `Android` / `iOS / iPad` /
+  `Desktop` pills and a 3-step self-hosted `ntfy` + systemd runbook.
 
 ## What a tap opens
 

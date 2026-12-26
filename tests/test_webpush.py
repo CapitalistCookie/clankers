@@ -51,6 +51,7 @@ def _make_mock_ntfy():
         "webpush_status": 200,
         "publish_status": 200,
         "clear_status": 200,
+        "subscribers_metric": None,
     }
 
     async def handle_health(request):
@@ -104,9 +105,26 @@ def _make_mock_ntfy():
         })
         return web.json_response({"id": "msg-1"}, status=state["publish_status"])
 
+    async def handle_metrics(request):
+        state["requests"].append({
+            "method": request.method,
+            "path": request.path,
+            "headers": dict(request.headers),
+            "body": None,
+        })
+        if state["subscribers_metric"] is None:
+            return web.Response(text="not found", status=404)
+        body = (
+            "# HELP ntfy_subscribers_total Number of connected subscribers\n"
+            "# TYPE ntfy_subscribers_total gauge\n"
+            f"ntfy_subscribers_total {state['subscribers_metric']}\n"
+        )
+        return web.Response(text=body, content_type="text/plain")
+
     app = web.Application()
     app.router.add_get("/v1/health", handle_health)
     app.router.add_get("/v1/config", handle_config)
+    app.router.add_get("/metrics", handle_metrics)
     app.router.add_post("/v1/webpush", handle_webpush)
     app.router.add_put("/{topic}/{seq_id}/clear", handle_topic_ClearOrDelete)
     app.router.add_delete("/{topic}/{seq_id}", handle_topic_ClearOrDelete)
@@ -352,7 +370,8 @@ def test_post_ntfy_firebase_no_sequence_id_two_topics_and_clear_seq(monkeypatch)
     async def run():
         ntfy_app, ntfy_state = _make_mock_ntfy()
         async with TestServer(ntfy_app) as ntfy_srv:
-            monkeypatch.setenv("CLANKER_NTFY_SERVER", f"http://{ntfy_srv.host}:{ntfy_srv.port}")
+            ntfy_url = f"http://{ntfy_srv.host}:{ntfy_srv.port}"
+            monkeypatch.setenv("CLANKER_NTFY_SERVER", ntfy_url)
             async with ClientSession() as http:
                 # 1. wake=False sends Firebase: no (NEVER UnifiedPush!) + X-Sequence-ID to sessions topic
                 ok, muted = await serve._post_ntfy(
@@ -474,7 +493,8 @@ def test_cc_notifier_due_v2_always_no_wake_on_updates_and_processes_clears(monke
     async def run():
         ntfy_app, ntfy_state = _make_mock_ntfy()
         async with TestServer(ntfy_app) as ntfy_srv:
-            monkeypatch.setenv("CLANKER_NTFY_SERVER", f"http://{ntfy_srv.host}:{ntfy_srv.port}")
+            ntfy_url = f"http://{ntfy_srv.host}:{ntfy_srv.port}"
+            monkeypatch.setenv("CLANKER_NTFY_SERVER", ntfy_url)
             ledger = FakeLedgerV2()
             notifier = serve.CcNotifier(ledger=ledger)
             notifier.watcher = FakeWatcher()
@@ -633,6 +653,7 @@ def test_ntfy_setup_endpoint_diagnostics_law9_and_zero_token_leakage(tmp_path, m
     for var in (
         "CLANKER_NTFY_SERVER",
         "CLANKER_NTFY_PUBLIC_URL",
+        "CLANKER_NTFY_METRICS_URL",
         "CLANKER_BASE_URL",
         "CLANKER_NTFY_TOPIC",
         "CLANKER_NTFY_OPS_TOPIC",
@@ -721,8 +742,27 @@ def test_ntfy_setup_endpoint_diagnostics_law9_and_zero_token_leakage(tmp_path, m
                     "ntfy_healthy": True,
                     "webpush_enabled": True,
                     "webpush_topics": ["fleet-sessions", "fleet-ops"],
+                    "stream_subscribers": None,
+                    "webpush_subscribers": 0,
+                    "subscriber_warning": None,
                     "ledger": {"due_count": 1, "last_sent_at": 1700000500.5},
                 }
+
+                # 3b. Live subscriber diagnosis: 1 stream across 2 split topics warns about fleet-ops!
+                monkeypatch.setenv("CLANKER_NTFY_METRICS_URL", f"{ntfy_url}/metrics")
+                ntfy_state["subscribers_metric"] = 1
+                r_sub1 = await client.get("/api/ntfy/setup")
+                d_sub1 = await r_sub1.json()
+                assert d_sub1["stream_subscribers"] == 1
+                assert d_sub1["subscriber_warning"] and "fleet-ops" in d_sub1["subscriber_warning"]
+
+                # Once 2nd stream connects (or Web Push device enrolls for fleet-ops), warning clears!
+                ntfy_state["subscribers_metric"] = 2
+                r_sub2 = await client.get("/api/ntfy/setup")
+                d_sub2 = await r_sub2.json()
+                assert d_sub2["stream_subscribers"] == 2
+                assert d_sub2["subscriber_warning"] is None
+                monkeypatch.delenv("CLANKER_NTFY_METRICS_URL", raising=False)
 
                 # Single-topic fallback + unhealthy upstream + TOKEN_CMD check
                 ntfy_state["healthy"] = False
@@ -759,7 +799,8 @@ def test_ntfy_test_endpoint_sessions_ops_and_error_codes(tmp_path, monkeypatch):
     async def run():
         ntfy_app, ntfy_state = _make_mock_ntfy()
         async with TestServer(ntfy_app) as ntfy_srv:
-            monkeypatch.setenv("CLANKER_NTFY_SERVER", f"http://{ntfy_srv.host}:{ntfy_srv.port}")
+            ntfy_url = f"http://{ntfy_srv.host}:{ntfy_srv.port}"
+            monkeypatch.setenv("CLANKER_NTFY_SERVER", ntfy_url)
             app = serve.create_app()
             app.on_startup.clear()
             app.on_cleanup.clear()
@@ -787,6 +828,8 @@ def test_ntfy_test_endpoint_sessions_ops_and_error_codes(tmp_path, monkeypatch):
                     "topic": "fleet-sessions",
                     "kind": "sessions",
                     "error": None,
+                    "warning": None,
+                    "stream_subscribers": None,
                 }
                 req_s = ntfy_state["requests"][-1]
                 assert (req_s["method"], req_s["path"]) == ("POST", "/fleet-sessions")
@@ -797,7 +840,21 @@ def test_ntfy_test_endpoint_sessions_ops_and_error_codes(tmp_path, monkeypatch):
                 assert "Firebase" not in req_s["headers"]
                 assert req_s["body"] == "End-to-end ntfy test from Clanker Setup tab."
 
-                # 4. Valid ops test ping
+                # 4. Valid ops test ping with 1/2 live streams surfaces honest missing-subscriber warning
+                monkeypatch.setenv("CLANKER_NTFY_METRICS_URL", f"{ntfy_url}/metrics")
+                ntfy_state["subscribers_metric"] = 1
+                r_ops_warn = await client.post("/api/ntfy/test", json={"kind": "ops"})
+                assert r_ops_warn.status == 200
+                d_ops_warn = await r_ops_warn.json()
+                assert d_ops_warn["ok"] is True
+                assert d_ops_warn["topic"] == "fleet-ops"
+                assert d_ops_warn["stream_subscribers"] == 1
+                assert d_ops_warn["warning"] and "fleet-ops" in d_ops_warn["warning"]
+
+                # Sessions ping with 1/2 streams has no warning; ops ping with 2/2 streams clears warning
+                r_sess_ok = await client.post("/api/ntfy/test", json={"kind": "sessions"})
+                assert (await r_sess_ok.json())["warning"] is None
+                ntfy_state["subscribers_metric"] = 2
                 r_ops = await client.post("/api/ntfy/test", json={"kind": "ops"})
                 assert r_ops.status == 200
                 assert await r_ops.json() == {
@@ -805,12 +862,26 @@ def test_ntfy_test_endpoint_sessions_ops_and_error_codes(tmp_path, monkeypatch):
                     "topic": "fleet-ops",
                     "kind": "ops",
                     "error": None,
+                    "warning": None,
+                    "stream_subscribers": 2,
                 }
-                req_o = ntfy_state["requests"][-1]
+                req_o = [r for r in ntfy_state["requests"] if r["method"] == "POST"][-1]
                 assert (req_o["method"], req_o["path"]) == ("POST", "/fleet-ops")
                 assert req_o["headers"].get("Title") == "Clanker: test ping (ops)"
                 assert req_o["headers"].get("Priority") == "high"
                 assert req_o["headers"].get("Tags") == "white_check_mark"
+
+                # Web Push enrollment for fleet-ops also satisfies subscriber coverage even when streams == 0
+                ntfy_state["subscribers_metric"] = 0
+                r_zero = await client.post("/api/ntfy/test", json={"kind": "ops"})
+                assert (await r_zero.json())["warning"] is not None
+                sub_ok = await client.post("/api/webpush/subscribe", json={
+                    "endpoint": "https://fcm.googleapis.com/fcm/send/sub-ops-cover",
+                    "keys": {"auth": "a1", "p256dh": "p1"},
+                })
+                assert sub_ok.status == 200
+                r_covered = await client.post("/api/ntfy/test", json={"kind": "ops"})
+                assert (await r_covered.json())["warning"] is None
 
                 # 5. Upstream rejection -> 502
                 ntfy_state["publish_status"] = 500
