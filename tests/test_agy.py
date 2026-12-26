@@ -504,8 +504,9 @@ def test_launch_flags_and_resume_follow_the_cc_conventions(host):
 
 def test_launch_line_takes_the_hosts_launch_entry():
     h = {"command": "~/bin/agy", "launch": {"args": ["--sandbox"], "settings": {"toolPermission": "strict"}}}
-    assert agy.launch_line(h) == "$HOME/bin/agy --sandbox --settings '{\"toolPermission\":\"strict\"}'"
-    assert agy.launch_line({"launch": {"args": [], "settings": {}}}, "c1") == "$HOME/.local/bin/agy --conversation c1"
+    own = 'TMPDIR="${TMPDIR:-$(mktemp -d /tmp/ses-XXXXXXXX)}" '
+    assert agy.launch_line(h) == own + "$HOME/bin/agy --sandbox --settings '{\"toolPermission\":\"strict\"}'"
+    assert agy.launch_line({"launch": {"args": [], "settings": {}}}, "c1") == own + "$HOME/.local/bin/agy --conversation c1"
 
 
 def test_close_refuses_a_working_agy_and_needs_y_without_a_terminal(tmp_path):

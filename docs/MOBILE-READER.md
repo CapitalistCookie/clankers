@@ -70,6 +70,10 @@ shows one line with the reason.
   it into the page as CSS variables (`--pal-red`, `--ansi-1`). To copy your own palette into
   it, use `python3 lib/palette.py <file>`. To use another file without a copy, set
   `CLANKER_PALETTE` for the dashboard. The next load of the page has the new colours.
+- What the user wrote is bold blue (`--ansi-4`) in each session, as `agy` draws it. Chat: `.r-user` in `app.css`.
+  Terminals and tiles: Claude Code draws the message white (231) on dark grey (236), and it uses these two
+  colours together for nothing else. `isMine` in `utils.js` finds them for the text view, and `mineInBlue`
+  changes the same colours in the bytes that go to xterm.js.
 - Chat draws the text plain. `highlight.js` adds the colours when a unit is less than 700 px
   from the screen, in the time that the page has left between its frames. It reads each block one time.
 - A colour is a range in a CSS highlight (`::highlight(c-red)`), not an element: the text keeps its
@@ -97,7 +101,7 @@ shows one line with the reason.
 3. **Text of a program is not text of the person.** Task notices, summaries, hook
    text and command output are one grey line each. A tap opens the line.
 4. **A message is visible at once.** It has a mark until the transcript has it.
-5. **Transcript text is not trusted.** Markdown goes through DOMPurify. All other
+5. **Transcript text is not trusted.** Markdown goes through DOMPurify. Formulas and HTML: `docs/RICH-TEXT.md`. All other
    text goes into text nodes. The page uses no HTML of the highlighter, only the names of the parts.
 6. **Chat has no write path of its own.** Text and keys use `/ws/view`.
 7. **The page has a limit.** At the end of the feed it keeps at most 1500 units and

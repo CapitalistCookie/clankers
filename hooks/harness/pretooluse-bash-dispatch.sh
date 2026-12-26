@@ -18,7 +18,8 @@
 # 2026-09-24 rewire: the dispatcher now carries only the 4 GENERIC gates —
 # check-compute, gpu-vm-guard, pre-commit-verification, ssh-tunnel-port-guard
 # (budgets 5+15+5+10 = 35 s; settings timeout 60 s). 2026-11-20: gate 5,
-# tmux-server-guard (budget 10 s; 45 s in all). Project-specific gates moved
+# tmux-server-guard (budget 10 s; 45 s in all). 2026-12-25: gate 6, the copy guard
+# that harness.env names (budget 5 s; 50 s in all). Project-specific gates moved
 # to their repos' .claude/settings.json: check-git-target / deploy-gate /
 # backfill-safety -> eigenstate; the pwb commit + suite-green gates -> polymarket.
 # Retired: databento-native-completeness-guard (0 fires in 60 days) and the
@@ -66,6 +67,8 @@ HF="${CLANKER_HARNESS_ENV:-$HOME/.claude/harness.env}"
 if [ -f "$HF" ]; then
     . "$HF" 2>/dev/null || HF_RC=$?
 fi
+# Gate 6 is on only when its file is there: python3 answers 2 for a missing script, and 2 blocks the command.
+[[ -f "${COPY_GUARD:-}" ]] || COPY_GUARD=""
 
 # ── stdin, and the fast path (2026-12-24) ──────────────────────────────────────
 # Most commands concern no gate. For them this file ends here, without a fork:
@@ -84,6 +87,7 @@ no_gate() {
     fi
     case "$INPUT" in
         *'\u'*|*gpu-train*) return 1 ;;                # \u: a letter of a word may hide in it
+        *scp*|*sftp*|*rsync*) [[ -z $COPY_GUARD ]] || return 1 ;;&                         # gate 6
         *python*|*commit*|*ssh*|*tmux*) ;;
         *) return 0 ;;
     esac
@@ -311,6 +315,12 @@ fi
 #    `TMUX_TMPDIR=… tmux kill-server` inside the live tmux killed every session on the box.
 if [[ "$CMD" == *tmux* ]]; then
     run_gate tmux-server-guard 10 python3 -S "$H/tmux-server-guard.py"
+fi
+
+# 6. the copy guard (deny) — COPY_GUARD in harness.env names a script of the operator that reads the payload and
+#    exits 2 for a copy that must take another way (here: one-stream copies to machines that have a faster tool).
+if [[ -n "$COPY_GUARD" && ( "$CMD" == *scp* || "$CMD" == *sftp* || "$CMD" == *rsync* ) ]]; then
+    run_gate copy-guard 5 python3 -S "$COPY_GUARD"
 fi
 
 # ── merged advisory emit ────────────────────────────────────────────────────────

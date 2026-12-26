@@ -22,7 +22,7 @@ The unit of `timeout` is seconds. A value of 5000 gives the hook 83 minutes, not
 
 | Event | Matcher | Filter (`if`) | Script | Timeout (s) | Purpose |
 |---|---|---|---|---|---|
-| SessionStart | `startup`, `resume`, `clear`, `compact` | none | `clanker-dist/session-start.sh` | 10 | Gives the cold-start brief for the project. |
+| SessionStart | `startup`, `resume`, `clear`, `compact` | none | `clanker-dist/session-start.sh` | 10 | Gives the cold-start brief for the project. Gives the session its temp folder, and starts the clean-up (see "Temp folders"). |
 | PreToolUse | `Bash` | none | `pretooluse-bash-dispatch.sh` | 60 | Runs the four generic Bash gates (see the next table). |
 | PreToolUse | `Agent` | none | `clanker-dist/subagent-tier-gate.py` | 5 | Blocks an Agent call that has no explicit `model`. |
 | PreToolUse | `Agent` | none | `subagent-delivery-gate.py` | 10 | Blocks an Agent call whose prompt has no report contract. The contract depends on agent teams (see "Report contract"). Also blocks a brief that orders licence or legal research (rule 34), and a brief that orders tuning and does not name speed, quality and space (rule 35). |
@@ -113,6 +113,16 @@ Quoted text is not a claim. Measured on the sessions of three weeks: 8 of 4,250 
 
 The Antigravity CLI runs the same file from `~/.gemini/config/hooks.json` (`docs/ANTIGRAVITY.md`).
 
+## Temp folders
+
+Each session has a temp folder of its own: `/tmp/ses-XXXXXXXX`. `session-start.sh` sets `TMPDIR` to it for each command of a Claude Code session. The launch line of `clanker` does this for an `agy` session. Thus the files that a command makes with `mktemp`, `tempfile`, `os.tmpdir()` or a test framework have a known maker.
+
+- `session-temp.py sweep` empties these folders. `session-start.sh` starts it in the background, at most one time in an hour. It removes an entry that no process uses and that nobody read or changed for 24 hours. The limit is 240 hours while a job of that session runs for more than 24 hours.
+- The sweep also removes the marker files of these hooks after 72 hours. It does not touch other files in `/tmp`. It writes one line to `raw/health/session-temp.log` when it removed something.
+- `iron-law-check.sh` tells a session, one time in a day, when its commands left more than 100 entries. The session must repair the program that leaves them.
+- The start brief names the number of worktrees whose branch is merged, when there are 3 or more with a last commit older than 2 days.
+- To see what a sweep would remove, use `python3 ~/.claude/hooks/clanker-dist/session-temp.py sweep --dry`.
+
 ## Bash dispatcher
 
 The dispatcher reads the payload one time. It starts a gate only when the prefilter of that gate matches the command. Each prefilter is a superset of the trigger in its gate.
@@ -123,10 +133,12 @@ The dispatcher reads the payload one time. It starts a gate only when the prefil
 | 2 | `gpu-vm-guard.py` | 15 | `gpu-train`, or the `GPU_HOST` address | Deny for `nohup` on the GPU host, `scp` to `/data`, and `docker stop frigate`. Advice for other commands. |
 | 3 | `pre-commit-verification.sh` | 5 | `git`, then `commit` | Advice before a research commit, only in repos that have the registry archetype `research`. |
 | 4 | `ssh-tunnel-port-guard.py` | 10 | `ssh` with `-L` or `-D` | Deny for a local forward to a port that is in use. |
+| 5 | `tmux-server-guard.py` | 10 | `tmux` | Deny for a command that stops the tmux server of the box or all its sessions. |
+| 6 | the script that `COPY_GUARD` names | 5 | `scp`, `sftp` or `rsync` | The answer of that script. Without `COPY_GUARD`, or without its file, there is no gate 6. |
 
-The budgets add up to 35 seconds, and the timeout of the dispatcher is 60 seconds. A gate that exits with code 2 blocks the command. The dispatcher also blocks a payload that is not valid JSON.
+The budgets add up to 50 seconds, and the timeout of the dispatcher is 60 seconds. A gate that exits with code 2 blocks the command. The dispatcher also blocks a payload that is not valid JSON.
 
-The dispatcher reads `GPU_HOST` and `GPU_USER` from `~/.claude/harness.env`. Do not read `~/.claude/research.env` in a global hook. That file also holds API keys for third-party services.
+The dispatcher reads `GPU_HOST`, `GPU_USER` and `COPY_GUARD` from `~/.claude/harness.env`. `COPY_GUARD` is the full path of a Python script that uses standard modules only. The script gets the hook payload on stdin, and exit code 2 refuses the command. Use it when copies to some machines must go through another tool. Do not read `~/.claude/research.env` in a global hook. That file also holds API keys for third-party services.
 
 ## Project hooks that came from this directory
 

@@ -113,7 +113,8 @@ class Ledger:
             return out
         body = "\n".join(f"{t}: {b}".replace("\n", " ")[:160] for t, _p, _g, b, _k in out[:12])
         more = f"\n(+{len(out) - 12} more)" if len(out) > 12 else ""
-        return [(f"{len(out)} sessions need you", max((o[1] for o in out), key=rank), "bell", body + more,
+        news = all(o[0].endswith(": update") for o in out)
+        return [(f"{len(out)} sessions {'have news' if news else 'need you'}", max((o[1] for o in out), key=rank), "bell", body + more,
                  [k for o in out for k in o[4]])]
 
     def whose(self, keys):

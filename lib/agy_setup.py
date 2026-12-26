@@ -52,7 +52,7 @@ WantedBy=default.target
 """.format(agy.BOOT_SCRIPT[2:])
 GPU_GATE = "gpu-vm-guard.py"
 # What hooks/agy-hook.py runs. check-compute.sh, the dispatcher's gate 1, is about the operator's own box: it is not sent.
-HOOK_FILES = ["hooks/agy-hook.py", "hooks/session-start.sh", "hooks/context-gauge.py",
+HOOK_FILES = ["hooks/agy-hook.py", "hooks/session-start.sh", "hooks/session-temp.py", "hooks/context-gauge.py",
               "hooks/subagent-tier-gate.py"] + ["hooks/harness/" + n for n in (
     "pretooluse-bash-dispatch.sh", "gpu-vm-guard.py", "pre-commit-verification.sh", "ssh-tunnel-port-guard.py",
     "tmux-server-guard.py", "watch-gate.py", "subagent-delivery-gate.py", "pareto-gate.py", "iron-law-check.sh", "last-assistant-msg.py",

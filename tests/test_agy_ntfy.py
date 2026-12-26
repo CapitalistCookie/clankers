@@ -128,22 +128,22 @@ def test_an_answer_while_work_goes_on_and_the_end_of_all_work(box):
     s.wake(60).say(62, "One of two is through.", state="working", substate="tasks", tasks=1)
     box.tick(63)
     box.tick(80)
-    assert len(box.posted) == 1                             # it goes on by itself
+    assert box.posted[1:] == [("p-agy: update", "One of two is through.")]                # once
     s.wake(100).say(102, "All green.", state="done", substate="", tasks=0)
     box.tick(103)
-    assert len(box.posted) == 1                             # settling
+    assert len(box.posted) == 2                             # settling
     box.tick(116)
-    assert box.titles()[1:] == ["p-agy finished — your turn"]
+    assert box.titles()[2:] == ["p-agy finished — your turn"]
 
 
-def test_a_question_after_a_wake_comes_once(box):
+def test_a_question_that_a_wake_repeats_asks_again_when_the_session_waits(box):
     s = Session(box, "p-agy", "c1").human(1).say(2, "I start.")
     box.tick(3)
     for at in (50, 100):
         s.wake(at, sender="other-conversation").say(at + 2, "Shall I deploy the build to the box?", state="waiting")
         box.tick(at + 3)
         box.tick(at + 20)
-    assert box.titles() == ["p-agy finished — your turn", "p-agy: asks you"]
+    assert box.titles() == ["p-agy finished — your turn", "p-agy: asks you", "p-agy: asks you"]
 
 
 def test_a_dialog_pings_once_also_after_a_restart(box):

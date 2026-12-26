@@ -122,6 +122,16 @@ def test_back_closes_the_session_without_an_entry_in_the_history():
                  "longer": False, "app": True, "wall": False}
 
 
+def test_the_ping_of_a_sign_in_opens_the_sign_out_and_leaves_one_tab():
+    o = _tabs("""
+      const old = tab(); old.w.document.hidden = true;
+      const ping = tab({ hash: '#signout' });
+      const app = tab({ app: true }); let n = 0; app.w.openSignOut = () => { n++; };
+      app.launch('https://c/#signout'); app.launch('https://c/#s=a');
+      out.r = [old.closed, ping.closed, n, app.opened];""")
+    assert o == {"r": [True, False, 1, ["a"]]}
+
+
 def test_the_installed_app_shows_the_session_of_the_link_without_a_reload():
     o = _tabs("""
       const app = tab({ hash: '#s=a', app: true });
@@ -178,7 +188,8 @@ def test_login_pages_do_not_pile_up_and_leave_a_tab_with_drafts_alone():
     o = _tabs("""
       const old = tab({ drafts: { a: 'half' } }); old.w.document.hidden = true;
       const login = (hash) => {
-        const t = { closed: false }, w = { location: { hash }, document: { hidden: false, querySelector: () => ({ action: '' }) }, close() { t.closed = true; } };
+        const el = { action: '', checked: false, addEventListener() {}, classList: { toggle() {} } }; el.form = el;
+        const t = { closed: false }, w = { location: { hash }, CSS: { supports: () => true }, document: { hidden: false, querySelector: () => el }, close() { t.closed = true; } };
         w.window = w;
         w.BroadcastChannel = class { constructor() { this.tab = t; channel.push(this); } postMessage(m) { channel.forEach(c => { if (c !== this && !c.tab.closed) c.onmessage({ data: m }); }); } };
         vm.runInNewContext(SCRIPT, w); return Object.assign(t, { w });

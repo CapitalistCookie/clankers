@@ -109,7 +109,7 @@ const sandbox = {
   console, setTimeout, clearTimeout, setInterval, clearInterval,
   JSON, Math, Date, Set, Map, Promise, Object, Array, String, Number,
   RegExp, Error, parseInt, parseFloat, isNaN, encodeURIComponent,
-  decodeURIComponent, WebSocket: FakeSocket,
+  decodeURIComponent, TextDecoder, WebSocket: FakeSocket,
   requestAnimationFrame: (fn) => { setTimeout(fn, 0); return 1; },
   cancelAnimationFrame: () => {},
   ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
@@ -815,7 +815,7 @@ const sandbox = {
   console, setTimeout, clearTimeout, setInterval, clearInterval,
   JSON, Math, Date, Set, Map, Promise, Object, Array, String, Number,
   RegExp, Error, parseInt, parseFloat, isNaN, encodeURIComponent,
-  decodeURIComponent, WebSocket: FakeSocket, Notification: FakeNotification,
+  decodeURIComponent, TextDecoder, WebSocket: FakeSocket, Notification: FakeNotification,
   requestAnimationFrame: (fn) => { setTimeout(fn, 0); return 1; },
   cancelAnimationFrame: () => {},
   ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
@@ -981,6 +981,57 @@ def test_the_list_comes_by_its_socket_and_the_page_counts_the_ages():
     check('seen again: at once', FakeSocket.last !== again && FakeSocket.last.url === again.url);
     """)
     assert out["total"] == 13
+
+
+def test_a_new_version_is_loaded_when_nothing_of_yours_is_in_the_page():
+    """The first frame of the list socket names the version of the page (live.js, heardBuild)."""
+    out = _run_full_js("""
+    let loads = 0, nav = 'navigate', active = false, open = null, field = null;
+    const button = () => el('new-version').classList.contains('show');
+    const run = (code) => vm.runInContext(code, sandbox);
+    sandbox.BUILD = 'one';
+    sandbox.location.reload = () => { loads++; };
+    sandbox.performance = { getEntriesByType: () => [{ type: nav }] };
+    sandbox.navigator.userActivation = { get isActive() { return active; } };
+    sandbox.document.querySelector = (s) => s === 'dialog[open]' ? open : null;
+    sandbox.document.querySelectorAll = (s) => s === 'input, textarea' && field ? [field] : [];
+    const hear = (b) => { loads = 0; listSocket.deliver({ build: b }); return [loads, button()].join(); };
+    check('the same version: nothing', hear('one') === '0,false');
+    check('a new one: it is loaded', hear('two') === '1,false');
+    active = true;
+    check('not while you touch the page', hear('two') === '0,true');
+    active = false; open = {};
+    check('not with a dialog', hear('two') === '0,true');
+    open = null; field = { value: 'x', defaultValue: '', offsetParent: {} };
+    check('not with text in a field', hear('two') === '0,true');
+    field.offsetParent = null;
+    check('a field that nobody sees does not count', hear('two') === '1,false');
+    field = null;
+    run("_setDraft('b', 'half a thought')");
+    check('not with a draft', hear('two') === '0,true');
+    run("_setDraft('b', ''); _box('b').stash = 'aside'");
+    check('not with a text put aside', hear('two') === '0,true');
+    sandbox.loadNewPage();
+    check('the button loads it, the text becomes the draft', loads === 1 && run("_box('b').draft") === 'aside');
+    run("_setDraft('b', ''); _box('b').stash = ''; leaving.add(1)");
+    check('not while a message is on its way', hear('two') === '0,true');
+    sandbox.loadNewPage();
+    check('and the button waits for it too', loads === 0);
+    run('leaving.clear()');
+    await new Promise(r => setTimeout(r, 150));
+    check('then it goes on', loads === 1);
+    loads = 0; active = true;
+    run("liveName = 'b'");
+    check('not with an open session', hear('two') === '0,true');
+    sandbox.closeTerminal();
+    check('at once when you close it', loads === 1);
+    check('the server went back: the button goes', hear('one') === '0,false');
+    active = false; nav = 'reload'; run('heardBefore = false');
+    check('a reload that did not help is not done again', hear('two') === '0,true' && hear('two') === '0,true');
+    sandbox.FOREIGN = {};
+    check('no button on a device that is not yours', hear('two') === '0,false');
+    """)
+    assert out["total"] == 17
 
 
 def test_a_card_that_does_not_change_stays_in_the_page():
@@ -1656,3 +1707,29 @@ def test_a_card_opens_from_the_keyboard_and_a_shell_can_be_ended_on_it():
     check('a shell is no Claude session', el('live-sessions').innerHTML.includes('>shell</span>'));
     """, _WALL)
     assert out["total"] == 3
+
+
+# ── What you wrote is bold blue ──
+
+def test_what_you_wrote_in_claude_code_is_blue_and_nothing_else_is():
+    with open(os.path.join(os.path.dirname(__file__), "fixtures", "rich", "cc-110.ansi"), encoding="utf-8") as f:
+        screen = f.read()
+    text = screen + "\n".join([
+        "", "\x1b[38;5;248m\x1b[48;5;236m❯\x1b[39m \x1b[38;5;231mone é ❯ line\x1b[39m", "  \x1b[38;5;231mand the next\x1b[39m",
+        "\x1b[38;5;231m\x1b[49m● \x1b[39man answer \x1b[1;2;38;5;231mbold \x1b[48;5;236mmine\x1b[49m and dim\x1b[22m plain\x1b[0m",
+        "  \x1b[38;5;114m\x1b[48;5;22m 6 +\x1b[38;5;231madded\x1b[39m\x1b[49m \x1b[48;2;1;2;3mx\x1b[m \x1b[1m\x1b[34m> agy\x1b[0m"])
+    _run_full_js("const text = " + json.dumps(text) + r""";
+    const U = sandbox.ClankerUtils, blue = (s) => s.fg === 'var(--ansi-4)' && s.bold;
+    const mine = (t) => U.parseAnsiToSegments(t).filter(blue).map(s => s.text);
+    check('only your messages: ' + mine(text), JSON.stringify(mine(text)) === JSON.stringify(['show the sample', 'one é ❯ line', 'and the next', 'mine', '> agy']));
+    const cells = (t) => JSON.stringify(U.parseAnsiToSegments(t).flatMap(s => [...s.text].map(c => [c, s.fg, s.bg, s.bold, s.dim, s.italic, s.underline])));
+    const want = cells(text), all = Buffer.from(text);
+    let same = 0;
+    for (let i = 0; i <= all.length; i++) {                      // the stream can be cut at each byte
+      const to = U.mineInBlue();
+      if (cells(to(all.subarray(0, i)) + to(all.subarray(i))) === want) same++;
+    }
+    check('xterm gets the same colours, wherever a frame ends: ' + same + ' of ' + (all.length + 1), same === all.length + 1);
+    const to = U.mineInBlue(), other = '\x1b[?25l\x1b[>4;1m\x1b[31mred\x1b[m \x1b]8;;u\x07l\x1b]8;;\x07 é\x1b[3;1H';
+    check('a stream without your messages stays as it is', to(Buffer.from(other)) === other);
+    """)

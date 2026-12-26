@@ -330,12 +330,12 @@ def test_updates_leave_the_wakes_of_an_iphone_to_the_questions(cc, monkeypatch):
     monkeypatch.setattr(serve, "_send_ntfy", send)
     monkeypatch.setattr(serve, "UPDATE_WAKES", 1)
     a = cc.session("a").status("shell", 1).task(1).say(3, "One.")
-    cc.until(4, 200, 20)
+    cc.tick(4)
     cc.session("b").status("shell", 201).task(201).say(203, "Two.")
-    cc.until(204, 420, 20)
+    cc.tick(204)
     a.task(430).say(432, "May I delete volume B?")
     cc.tick(434)
-    assert wakes == [("a still working", True), ("b still working", False), ("a: asks you", True)]
+    assert wakes == [("a: update", True), ("b: update", False), ("a: asks you", True)]
 
 
 def test_the_same_answer_twice_is_two_pings(cc):
@@ -383,7 +383,7 @@ def test_a_local_command_is_no_turn_of_the_operator(cc):
     s.line(1, type="user", message={"role": "user", "content": "<local-command-stdout>Set model</local-command-stdout>"})
     s.task(5).say(6, "Still running.").status("shell", 6)
     cc.until(7, 40)
-    assert cc.posted == []
+    assert cc.titles() == ["a1: update"]                    # not "answered"
 
 
 # ── Dialogs, errors, limits ─────────────────────────────────────────────────
@@ -425,14 +425,32 @@ def test_the_same_limit_at_every_wake_pings_once(cc):
     assert len(cc.posted) == 1
 
 
-# ── Wakes: silence, unless the operator is needed or all is over ────────────
+# ── Wakes: every message is a ping ─────────────────────────────────────────
 
-def test_wakes_that_go_on_by_themselves_are_silent(cc):
+def test_every_message_of_a_session_that_works_by_itself_pings_at_once(cc):
+    # 2026-12-25: "it messaged me in the chat and nothing came". 810 messages of that day were silent.
+    said = ["**The clear railing glass is live since 02:30 UTC.**\n\nAll files match.\n\n- Next: the headset pictures, at 07:00.",
+            "The packer found the cause.\n\nThe fix is in testing.", "Go-live is planned for 03:05."]
     s = cc.session("w1").status("shell", 1)
-    for at in range(10, 200, 20):
-        s.status("busy", at).task(at).say(at + 2, "The next part runs. Nothing is waiting on you.").status("shell", at + 2)
-        cc.until(at + 3, at + 18)
-    assert cc.posted == [] and {r["reason"] for r in cc.rows()} == {"it goes on by itself"}
+    for i, text in enumerate(said):
+        at = 10 + 60 * i
+        s.status("busy", at).task(at).say(at + 2, text).status("shell", at + 2)
+        cc.tick(at + 3)
+        assert len(cc.posted) == i + 1                      # on the next look, not minutes later
+        cc.until(at + 6, at + 50)
+    assert cc.posted == [("w1: update", "default", "hammer_and_wrench", b) for b in (
+        "The clear railing glass is live since 02:30 UTC.\nNext: the headset pictures, at 07:00.",
+        "The packer found the cause.\nThe fix is in testing.", "Go-live is planned for 03:05.")]
+    cc.until(200, 5000, 100)
+    assert len(cc.posted) == 3                              # and once
+
+
+def test_messages_that_follow_each_other_at_once_all_arrive(cc):
+    s = cc.session("w1").status("busy", 1)
+    for at in (1, 3, 5):
+        s.task(at).say(at + 1, f"Part {at} is in.", agents=1)
+    cc.tick(7)
+    assert cc.posted == [("w1: update", "default", "hammer_and_wrench", "Part 1 is in.\nPart 3 is in.\nPart 5 is in.")]
 
 
 def test_a_wake_that_needs_the_operator_pings_once_per_question(cc):
@@ -442,50 +460,37 @@ def test_a_wake_that_needs_the_operator_pings_once_per_question(cc):
     for i, text in enumerate(said):
         s.peer(10 * i + 1).say(10 * i + 3, text, agents=2)
         cc.tick(10 * i + 4)
-    assert [p[3] for p in cc.posted] == ['Waiting on you: "approve GC-005".', "May I move the 62 GB disk to the SSD?"]
+    assert [(p[0], p[3]) for p in cc.posted] == [
+        ("w1: asks you", 'Waiting on you: "approve GC-005".'),
+        ("w1: update", "One more part is done. GC-005 still needs your approval."),       # asked before
+        ("w1: asks you", "May I move the 62 GB disk to the SSD?")]
     s.human(50, "no").say(52, "Fine.", agents=2)
     s.peer(60).say(62, "GC-005 still needs your approval.", agents=2)     # they wrote since: ask again
     cc.until(53, 63, 10)
     assert cc.titles()[-1] == "w1: asks you"
 
 
-def test_a_session_that_stays_quiet_with_work_open_tells_where_it_is(cc):
-    # 2026-12-24: 122 turns in 16 hours, 2 pings, because a command or an agent always ran
-    s = cc.session("w1").status("shell", 1).task(1).say(3, "**Part 1 is in.**\n\nDetails.\n\nPart 2 runs.")
-    cc.until(4, 180, 6)
-    assert cc.posted == []
-    cc.until(184, 1200, 60)
-    assert cc.posted == [("w1 still working", "default", "hammer_and_wrench", "Part 1 is in.\nPart 2 runs.")]
-    s.task(1300).say(1302, "Part 2 is in.")                 # 18 min after the last ping
-    cc.until(1303, 1970, 60)
-    assert len(cc.posted) == 1
-    cc.until(1984, 9000, 300)                               # 30 min after it, and once
-    assert [p[3] for p in cc.posted[1:]] == ["Part 2 is in."]
-
-
-def test_no_word_from_a_quiet_session_that_works_ended_or_was_answered(cc):
-    a = cc.session("a").status("shell", 1).task(1).say(3, "One.")
-    b = cc.session("b").status("shell", 1).task(1).say(3, "One.")
-    c = cc.session("c").status("shell", 1).task(1).say(3, "One.")
-    cc.tick(20)
-    a.task(100)                                             # a long turn runs
-    b.human(100).say(102, "Yes.")
-    cc.tick(103)
-    cc.sessions.remove(c)
-    cc.until(110, 1000, 30)
-    assert sorted(cc.titles()) == ["b answered — work goes on", "c vanished mid-work"]
-
-
-def test_the_word_of_a_quiet_session_survives_a_restart_and_can_be_muted(cc, monkeypatch):
-    cc.session("w1").status("shell", 1).task(1).say(3, "One.")
-    cc.tick(20)
+def test_a_message_that_came_while_the_dashboard_was_down_pings_and_updates_can_be_muted(cc, monkeypatch):
+    s = cc.session("w1").status("shell", 1)
+    cc.tick(2)
+    s.task(10).say(12, "One.")                              # nobody looks
     cc.start(100)
-    cc.until(100, 300, 20)
-    assert cc.titles() == ["w1 still working"]
-    monkeypatch.setenv("CLANKER_NTFY_MUTE", "still working")
-    cc.sessions[0].task(3000).say(3002, "Two.")
-    cc.until(3020, 3400, 20)
-    assert len(cc.posted) == 1 and cc.rows("quiet:%")[-1]["status"] == "dropped"
+    cc.tick(101)
+    assert cc.posted == [("w1: update", "default", "hammer_and_wrench", "One.")]
+    monkeypatch.setenv("CLANKER_NTFY_MUTE", ": update")
+    s.task(200).say(202, "Two.")
+    s.task(210).say(212, "May I delete volume B?")
+    cc.tick(213)
+    assert cc.titles()[1:] == ["w1: asks you"] and [r["status"] for r in cc.rows()] == ["sent", "dropped", "sent"]
+
+
+def test_a_wake_without_a_message_is_silent_while_work_goes_on(cc):
+    s = cc.session("w1").status("shell", 1).task(1).tool(2, "Bash", {"command": "x"}).over(3)
+    cc.until(4, 60)
+    assert cc.posted == [] and [r["reason"] for r in cc.rows()] == ["it wrote no message, and its work goes on"]
+    s.task(100).say(102, "Built.").status("idle", 102)
+    cc.until(103, 130)
+    assert cc.titles() == ["w1 finished — your turn"]
 
 
 def test_another_question_with_the_same_words_is_news(cc):
@@ -496,13 +501,14 @@ def test_another_question_with_the_same_words_is_news(cc):
                      (600, "May I delete volume B?"), (640, "May I delete volume C?")):
         s.peer(at).say(at + 1, text, agents=1)
         cc.tick(at + 2)
-    assert len(cc.posted) == 4 and cc.posted[2][3] == "May I delete volume B?"
+    asked = lambda: [p[3] for p in cc.posted if p[0] == "w1: asks you"]
+    assert len(asked()) == 4 and asked()[2] == "May I delete volume B?"
     s.peer(700).say(701, "May I delete volume C?", agents=1)
     cc.tick(702)
-    assert len(cc.posted) == 4
+    assert len(asked()) == 4 and cc.titles()[-1] == "w1: update"
     s.peer(2600).say(2601, "May I delete volume C?", agents=1)                           # still open after half an hour
     cc.tick(2602)
-    assert len(cc.posted) == 5
+    assert len(asked()) == 5
 
 
 def test_the_end_of_all_work_waits_until_it_is_the_end(cc):
@@ -510,13 +516,13 @@ def test_the_end_of_all_work_waits_until_it_is_the_end(cc):
     cc.tick(5)
     s.status("busy", 8).task(8, "b2").say(10, "All parts are in.").status("idle", 10)
     cc.until(11, 40)
-    assert [p[3] for p in cc.posted] == ["All parts are in."]
+    assert [(p[0], p[3]) for p in cc.posted] == [("w1: update", "Part one is in."), ("w1 finished — your turn", "All parts are in.")]
 
 
-def test_a_peers_message_to_a_session_at_rest_is_silent(cc):
+def test_an_answer_to_a_peer_pings_too(cc):
     cc.session("p1").peer(1).say(3, "Told them.").status("idle", 3)
     cc.until(4, 40)
-    assert cc.posted == []
+    assert cc.posted == [("p1 finished — your turn", "default", "robot", "Told them.")]
 
 
 def test_a_stop_hook_that_sends_the_turn_back_is_not_an_end(cc):
@@ -622,6 +628,10 @@ def test_many_at_once_are_one_ping(cc):
     cc.tick(4)
     assert cc.titles() == ["6 sessions need you"] and "m5 finished — your turn: done 5" in cc.posted[0][3]
     assert [r["status"] for r in cc.rows()] == ["sent"] * 6
+    for i in range(5):
+        cc.session(f"n{i}").status("shell", 10).task(10).say(12, f"part {i}")
+    cc.tick(13)
+    assert cc.titles()[1:] == ["5 sessions have news"]
 
 
 def test_a_line_that_is_still_being_written_waits(cc):

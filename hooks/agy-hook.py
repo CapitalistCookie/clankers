@@ -386,6 +386,8 @@ def main():
     env = {"CLANKER_DATA": DATA, "CLANKER_HOOKS_DIR": HERE, "CLANKER_HARNESS_ENV": os.path.join(HERE, "harness.env"),
            "CLANKER_REGISTRY": os.path.join(HERE, "registry.yaml"), "CLANKER_HOOK_LOG": os.path.join(DATA, "iron-law.jsonl")}
     os.environ.update(env)
+    if re.fullmatch(r"/tmp/ses-\w{8}", os.environ.get("TMPDIR", "")):
+        os.makedirs(os.environ["TMPDIR"], 0o700, exist_ok=True)      # the sweep removes an empty one after 10 days
     try:
         d = json.load(sys.stdin)
         HOOK_ERR.update(session_id=str(d.get("conversationId") or ""), cwd=str(d.get("cwd") or ""))

@@ -257,12 +257,13 @@ def test_reset_is_a_guess_while_sessions_run(box):
 
 # ─── what the views get ────────────────────────────────────────────────────
 
-def test_every_view_has_the_fresh_figure_and_no_cached_warning(box):
+def test_every_view_has_the_fresh_figure_and_no_cached_warning(box, monkeypatch):
     from test_session_accounts import _import_serve
     serve = _import_serve()
-    now = time.time()
-    box.push(answered=int(now) - 20)
-    box.endpoint(int(now) - 100)
+    now = NOW
+    monkeypatch.setattr(time, "time", lambda: float(NOW))      # the views read the clock; the recorded week ends on 2026-12-29
+    box.push(answered=now - 20)
+    box.endpoint(now - 100)
     sl, err = accounts.slots_display()
     assert err is None
     a1 = accounts.get("a1", sl)

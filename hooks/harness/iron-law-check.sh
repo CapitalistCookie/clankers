@@ -230,17 +230,35 @@ if [ -n "$pareto" ]; then
   fi
 fi
 
+# --- Pattern 6: files that the commands of this session left in its temp folder (global rule 37) ---
+# One time in a day. TMPDIR: agy has it from its launch line; a Claude Code hook takes the folder of its session.
+leftovers="" tmp_root="${CLANKER_TMP_ROOT:-/tmp}"
+ses="${TMPDIR:-}"
+[[ "$ses" == "$tmp_root"/ses-* ]] || ses="$tmp_root/ses-${session_guard:0:8}"
+shopt -s nullglob dotglob; left=("$ses"/*); shopt -u nullglob dotglob
+if [ "${#left[@]}" -gt 100 ]; then
+  printf -v today '%(%F)T' -1
+  if ! fired_marker "left-$today"; then
+    mark_fired "left-$today"
+    kinds=$(printf '%s\n' "${left[@]##*/}" | sed -E 's/[A-Za-z0-9_]{8}$|[A-Za-z0-9]{6}$|[0-9a-f]{8,}|[0-9]+/*/g' | sort | uniq -c | sort -rn \
+      | head -4 | awk '{n=$1; $1=""; printf "%s%s (%s)", (NR>1 ? ", " : ""), substr($0,2), n}')
+    leftovers="LEFTOVERS (global rule 37): the commands of this session left ${#left[@]} entries in $ses. Most: $kinds.
+Find the program that leaves them and make it clean up after itself (a test: tmp_path or afterEach; a script: trap 'rm -rf \"\$d\"' EXIT). Then delete them: they are yours, you do not have to ask. If a job that still runs needs them, say so in one line and go on."
+  fi
+fi
+
 # Telemetry: log every fire (silent or violating) to JSONL for efficacy tracking.
 LOG="${CLANKER_HOOK_LOG:-$HOME/.claude/.self-improving-log.jsonl}"
 session_id=$(printf '%s' "$input" | jq -r '.session_id // "unknown"' 2>/dev/null || echo unknown)
 ts=$(date -u +%FT%TZ)
 n="${#violations[@]}"
-printf '{"ts":"%s","hook":"iron-law-check","session_id":"%s","violations":%d,"pareto":%d}\n' "$ts" "$session_id" "$n" "$([ -n "$pareto" ] && echo 1 || echo 0)" >> "$LOG" 2>/dev/null \
+printf '{"ts":"%s","hook":"iron-law-check","session_id":"%s","violations":%d,"pareto":%d,"left":%d}\n' "$ts" "$session_id" "$n" "$([ -n "$pareto" ] && echo 1 || echo 0)" "${#left[@]}" >> "$LOG" 2>/dev/null \
   || hook_err $? "append $LOG"
 
 # No violations → silent success.
-[ "$n" -eq 0 ] && [ -z "$pareto" ] && exit 0
+[ "$n" -eq 0 ] && [ -z "$pareto$leftovers" ] && exit 0
 [ -n "$pareto" ] && printf '%s\n' "$pareto" >&2
+[ -n "$leftovers" ] && printf '%s\n' "$leftovers" >&2
 [ "$n" -eq 0 ] && exit 2
 
 # Emit violations on STDERR + exit 2 — the Stop-hook contract feeds stderr back

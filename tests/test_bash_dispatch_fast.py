@@ -99,3 +99,19 @@ def test_a_long_command_with_an_accent_in_it_costs_no_more(tmp_path):
     assert run(long, tmp_path) == (0, False)
     b = resource.getrusage(resource.RUSAGE_CHILDREN)
     assert b.ru_utime - a.ru_utime < 0.5
+
+
+@pytest.mark.parametrize("command, asked", [
+    ("scp a h:/x", True), ("cd /x && rsync -a a h:/x", True), ("sftp h", True), ("rsync -a a b; python3 x.py", True), ("cp a b", False), ("ssh h", False)])
+def test_the_copy_guard_of_the_operator_gets_each_copy_command(command, asked, tmp_path):
+    guard = tmp_path / "my-guard.py"
+    guard.write_text(f"import sys\nopen({str(tmp_path / 'got')!r}, 'w').write(sys.stdin.read())\nsys.stderr.write('use the other way\\n')\nsys.exit(2)\n")
+    r = call(bash(command), tmp_path, COPY_GUARD=str(guard))
+    assert (r.returncode, r.stderr.decode()) == ((2, "use the other way\n") if asked else (0, ""))
+    assert (tmp_path / "got").exists() == asked and (not asked or (tmp_path / "got").read_text() == bash(command))
+
+
+@pytest.mark.parametrize("guard", ["", "gone.py", "."])
+def test_without_a_copy_guard_a_copy_command_passes(guard, tmp_path):
+    r = call(bash("rsync -a a h:/x"), tmp_path, COPY_GUARD=guard and str(tmp_path / guard))
+    assert (r.returncode, r.stdout, r.stderr) == (0, b"", b"") and not (tmp_path / "jq-ran").exists()

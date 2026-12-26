@@ -30,7 +30,7 @@ by hand. It stops and tells you to use `--force`.
 | File | Installed wiring | Purpose |
 |---|---|---|
 | `README.md` | none (document) | The layout of the global hooks and the hook contract. |
-| `pretooluse-bash-dispatch.sh` | PreToolUse `Bash`, timeout 60 s | Runs the four generic Bash gates. See the gate table. |
+| `pretooluse-bash-dispatch.sh` | PreToolUse `Bash`, timeout 60 s | Runs the generic Bash gates. See the gate table. |
 | `gpu-vm-guard.py` | dispatcher gate 2 | Deny or advice for commands to the GPU host. Inert when `GPU_HOST` is empty, except for `gpu-train`. |
 | `pre-commit-verification.sh` | dispatcher gate 3 | Advice before a commit, only in a repo that the clanker registry lists with the archetype `research`. |
 | `ssh-tunnel-port-guard.py` | dispatcher gate 4 | Deny for a local forward to a port that is in use. |
@@ -56,7 +56,7 @@ by hand. It stops and tells you to use `--force`.
 | Source in this repo | Installed as | Label in `sync --check` |
 |---|---|---|
 | `hooks/context-gauge.py` | `~/.claude/hooks/context-gauge.py` | `gauge` |
-| `hooks/session-start.sh`, `hooks/session-end.sh`, `hooks/skill-tracker.sh`, `hooks/subagent-tier-gate.py` | `~/.claude/hooks/clanker-dist/<name>` | `repo-run` |
+| `hooks/session-start.sh`, `hooks/session-end.sh`, `hooks/session-temp.py`, `hooks/skill-tracker.sh`, `hooks/subagent-tier-gate.py` | `~/.claude/hooks/clanker-dist/<name>` | `repo-run` |
 
 `lib/synccmd.py` holds the lists that sync uses. Sync does not copy `lib/`, so a hook
 must not import the repo's `lib` modules. A test in `tests/test_synccmd.py` enforces this rule.
@@ -70,11 +70,12 @@ must not import the repo's `lib` modules. A test in `tests/test_synccmd.py` enfo
 | 3 | `pre-commit-verification.sh` | 5 | Yes |
 | 4 | `ssh-tunnel-port-guard.py` | 10 | Yes |
 | 5 | `tmux-server-guard.py` | 10 | Yes |
+| 6 | the script that `COPY_GUARD` in `harness.env` names | 5 | No. It is a script of the operator. |
 
 CAUTION: Install the dispatcher together with its three Python gates. The dispatcher starts a
 Python gate with `python3 <path>`. If the file is missing, `python3` exits with code 2, and the
 dispatcher blocks the command. If a Bash gate is missing, `bash` exits with code 127, and the
-dispatcher skips that gate.
+dispatcher skips that gate. If the file of gate 6 is missing, the dispatcher skips gate 6.
 
 ## Antigravity hosts
 

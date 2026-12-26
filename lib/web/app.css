@@ -527,7 +527,7 @@ body.overlay-open:not(.split-view-active) { overflow: hidden; }
 }
 
 .live-terminal-pre {
-  font-family: var(--font-mono);
+  font-family: var(--font-term);
   font-size: 14px;
   line-height: 1.35;
   color: #FAFAF9;
@@ -550,7 +550,7 @@ body.overlay-open:not(.split-view-active) { overflow: hidden; }
 .live-terminal-pre:focus { box-shadow: inset 0 0 0 1px var(--accent-terracotta); }
 .live-terminal-pre.tui-view { overflow-y: auto; touch-action: pinch-zoom; overscroll-behavior: contain; }
 .live-terminal-pre .tline { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.15em; }
-.live-terminal-pre .tline.rule { white-space: nowrap; overflow: hidden; }
+.live-terminal-pre .tline.rule { white-space: pre; overflow: hidden; }
 .live-terminal-pre .tline.tfoot { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
 .live-terminal-pre .tline.todo-sum { opacity: 0.72; font-style: italic; }
 
@@ -573,6 +573,16 @@ body.overlay-open:not(.split-view-active) { overflow: hidden; }
   letter-spacing: 0.03em;
 }
 .jump-live.show { display: block; }
+
+/* A new version of the page waits (live.js, takeNewPage) */
+.new-version {
+  position: fixed; left: 14px; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); z-index: 1060; display: none;
+  min-height: 40px; padding: 0 18px; border: 1px solid var(--accent-olive); border-radius: 20px; cursor: pointer;
+  background: var(--bg-surface); color: var(--text-primary); font-family: var(--font-mono); font-size: 12px; font-weight: 700;
+  box-shadow: 0 2px 10px rgba(0,0,0,0.5);
+}
+.new-version.show { display: block; }
+body.overlay-open .new-version { left: 50%; bottom: auto; top: calc(62px + env(safe-area-inset-top, 0px)); transform: translateX(-50%); }
 
 .live-terminal-pre::-webkit-scrollbar { width: 6px; }
 .live-terminal-pre::-webkit-scrollbar-track { background: transparent; }
@@ -826,6 +836,16 @@ body.overlay-open:not(.split-view-active) { overflow: hidden; }
 }
 
 /* ─── New-session & Account Switch Modals ─── */
+.signout { margin: auto; width: min(420px, calc(100vw - 32px)); box-sizing: border-box; padding: 0; background: var(--bg-panel); color: var(--text-primary); border: 1px solid var(--border); border-top: 3px solid var(--accent-terracotta); }
+.signout form { padding: 20px; }
+.signout::backdrop { background: rgba(0, 0, 0, 0.7); }
+.signout h3 { margin: 0 0 12px; font-family: var(--font-display); font-weight: 400; font-size: 24px; color: var(--accent-cream); }
+.signout button { display: block; width: 100%; margin-top: 10px; padding: 12px 14px; text-align: left; background: none; border: 1px solid var(--border); color: inherit; font: inherit; font-size: 13px; line-height: 1.45; cursor: pointer; }
+.signout button:hover, .signout button:focus-visible { border-color: var(--accent-terracotta); outline: none; }
+.signout button b { display: block; color: var(--accent-cream); font-weight: 500; }
+.signout button span { color: var(--text-secondary); font-size: 12px; }
+.signout button.cancel { text-align: center; }
+
 .newsess-overlay {
   position: fixed;
   inset: 0;
@@ -1327,9 +1347,9 @@ body.tiles-under #terminal-split-btn { display: none; }
 .tile-header .session-badge { margin-left: auto; padding: 2px 6px; }
 .tile-btn { min-height: 26px; padding: 2px 8px; }
 .tile-body { position: relative; flex: 1; min-height: 0; }
-.tile-pre { height: 100%; margin: 0; padding: 4px 10px; overflow-x: hidden; overflow-y: auto; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.35; color: var(--text-primary); scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.tile-pre { height: 100%; margin: 0; padding: 4px 10px; overflow-x: hidden; overflow-y: auto; font-family: var(--font-term); font-size: 11.5px; line-height: 1.35; color: var(--text-primary); scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 .tile-pre > div { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.35em; }
-.tile-pre > .rule { white-space: nowrap; overflow: hidden; }
+.tile-pre > .rule { white-space: pre; overflow: hidden; }
 .tile-pre > .tfoot { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
 .tile-wait { display: none; position: absolute; left: 0; right: 0; top: 0; padding: 5px 10px; background: var(--bg-panel); color: var(--accent-amber); font-family: var(--font-mono); font-size: 11px; }
 .tile-wait.show { display: block; }
@@ -1454,8 +1474,10 @@ body.tiles-under #terminal-split-btn { display: none; }
 .reader-live { border-top-color: var(--pal-bg5); }
 
 /* text */
-.reader-feed, .reader-feed .r-user, .reader-feed .r-tool .tn, .reader-feed .r-ask-q { color: var(--pal-text); }
-.reader-feed .r-user::before { color: var(--pal-blue); }
+.reader-feed, .reader-feed .r-tool .tn, .reader-feed .r-ask-q { color: var(--pal-text); }
+/* what you wrote: the bold blue of agy (in the terminals: isMine in utils.js) */
+.reader-feed .r-user, .reader-feed .r-user::before { color: var(--ansi-4); font-weight: 700; }
+.reader-feed .r-user > :not(mark) { font-weight: 400; }
 .reader-feed .r-asst p::before { color: var(--pal-text); }
 .reader-feed .r-asst strong, .reader-feed .r-tool .tn { color: var(--pal-text-bright); font-weight: 700; }
 .reader-feed .r-asst h1 { color: var(--pal-orange); }
@@ -1518,3 +1540,61 @@ body.tiles-under #terminal-split-btn { display: none; }
 .reader-feed mark.rs-hit { color: var(--pal-text-bright); background: var(--pal-bg-visual-yellow); box-shadow: 0 1px 0 var(--pal-yellow); }
 .reader-feed mark.rs-hit.rs-hit-cur { color: var(--pal-bg0); background: var(--pal-yellow); }
 .reader-feed mark.rs-hit { padding: 0; border-radius: 0; }
+
+/* ─── Formulas and HTML in what a session writes (rich.js) ─── */
+/* JuliaMono has the signs that JetBrains Mono does not have, each one cell wide (vendor/fonts.css) */
+:root { --font-term: 'JetBrains Mono', 'JuliaMono', 'Courier New', monospace; }
+.reader-feed .r-asst pre, .reader-feed .r-res-full, .rl-rows { font-family: var(--font-term); }
+
+.r-math { letter-spacing: 0; }
+.r-math .katex { font-size: 1.12em; }
+.r-math.disp { display: block; }
+.r-math .katex-display { margin: 0.55em 0; padding: 2px 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+.r-math.raw { color: var(--pal-orange); }
+.reader-feed .r-asst .r-formula::before { content: none; }
+.reader-feed .r-asst :is(table, th) .katex { white-space: nowrap; }
+
+.reader-feed .r-asst :is(h5, h6) { font-size: 13px; font-weight: 700; margin: 10px 0 4px; }
+.reader-feed .r-asst :is(sub, sup) { font-size: 0.75em; line-height: 0; }
+.reader-feed .r-asst kbd { padding: 0 5px; font: inherit; font-size: 0.92em; color: var(--pal-text-bright); background: var(--pal-bg1); border: 1px solid var(--pal-bg5); border-bottom-width: 2px; }
+.reader-feed .r-asst mark:not(.rs-hit) { padding: 0 2px; color: var(--pal-text-bright); background: var(--pal-bg-visual-yellow); }
+.reader-feed .r-asst :is(del, s) { color: var(--pal-grey2); }
+.reader-feed .r-asst img { max-width: 100%; height: auto; }
+.reader-feed .r-asst details { margin: 6px 0; padding: 4px 10px; background: var(--pal-bg-dim); border: 1px solid var(--pal-bg3); }
+.reader-feed .r-asst summary { min-height: 28px; line-height: 28px; cursor: pointer; color: var(--pal-text-bright); }
+.reader-feed .r-asst details[open] > summary { margin-bottom: 4px; border-bottom: 1px solid var(--pal-bg3); }
+.reader-feed .r-asst :is(details, figure, dd) p::before { content: none; }
+.reader-feed .r-asst .r-task { list-style: none; }
+.reader-feed .r-asst .r-task input { margin: 0 6px 0 -18px; vertical-align: -2px; accent-color: var(--pal-green); }
+.reader-feed .r-asst .r-alert { --kind: var(--pal-blue); padding: 6px 10px; background: var(--pal-bg-dim); border-left: 3px solid var(--kind); }
+.reader-feed .r-asst .r-alert-head { font-weight: 700; color: var(--kind); }
+.reader-feed .r-asst .r-al-tip { --kind: var(--pal-green); }
+.reader-feed .r-asst .r-al-important { --kind: var(--pal-purple); }
+.reader-feed .r-asst .r-al-warning { --kind: var(--pal-yellow); }
+.reader-feed .r-asst .r-al-caution { --kind: var(--pal-red); }
+
+/* on the screen of a terminal: the rest of a line follows its formula, the cells of a table keep their width */
+.tline .r-math .katex, .tile-pre .r-math .katex { font-size: 1.05em; line-height: 1; }
+.t-off { display: none !important; }
+.t-cell { display: inline-block; width: calc(var(--n) * var(--cell, 1ch)); white-space: pre; vertical-align: bottom; }
+.t-html :is(sub, sup) { font-size: 0.75em; line-height: 0; }
+.t-html mark { color: inherit; background: var(--pal-bg-visual-yellow); }
+.t-html code { font: inherit; color: var(--pal-blue); }
+.t-br { color: var(--pal-grey1); }
+.t-block { padding-left: calc(var(--a) * var(--cell, 1ch)); }
+.t-block .katex-display { margin: 0; padding: 0.3em 0; text-align: left; }
+.t-hr { display: inline-block; width: 40ch; max-width: 80%; vertical-align: middle; border-top: 1px solid var(--pal-grey1); }
+.t-table { white-space: normal; overflow-x: auto; }
+.t-table, .t-block .katex-display { touch-action: pan-x pinch-zoom; }
+.t-table table { border-collapse: collapse; margin: 2px 0; }
+.t-table :is(th, td) { padding: 3px 7px; text-align: left; vertical-align: top; overflow-wrap: break-word; border: 1px solid var(--pal-bg5); }
+.t-table th { color: var(--pal-yellow); background: var(--pal-bg-dim); }
+.t-table code { font: inherit; color: var(--pal-blue); }
+.t-block .katex-display > .katex { text-align: left; }
+.live-terminal-pre .t-block, .tile-pre .t-block { padding-block: 4px; }
+.term-rich { position: absolute; inset: 0; z-index: 6; overflow: hidden; pointer-events: none; font-family: var(--font-term); color: var(--ansi-foreground); }
+.term-rich .tline { position: absolute; left: 0; right: 0; white-space: pre; background: var(--ansi-background); }
+.term-rich .t-block { display: flex; align-items: center; }
+.term-rich .t-block .katex-display { padding: 0; overflow: visible; }
+.term-rich .t-cells { visibility: hidden; }                 /* the lines of the table stay those of the canvas */
+.term-rich .t-cells .t-cell { visibility: visible; background: var(--ansi-background); }

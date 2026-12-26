@@ -34,6 +34,7 @@
 # Kept: the /clear hand-off of the previous transcript to session-end.sh
 # (telemetry), the P7 heartbeat stub row, and the CLAUDE_ENV_FILE exports of
 # CLANKER_PROJECT (read by skill-tracker.sh) and CLANKER_ARCHETYPE.
+# 2026-12-25: also TMPDIR, a temp folder for this session (session-temp.py).
 #
 # PERF: one python3 interpreter started with -I (isolated: skips the user
 # site's .pth files, the bulk of interpreter start-up here), no jq, four git
@@ -577,9 +578,15 @@ if session_id:
 
 # --- 3. env vars for downstream hooks -------------------------------------------
 envf = E.get("CLAUDE_ENV_FILE")
-if envf and name and os.path.isfile(REGISTRY):
+lines = ""
+if name and os.path.isfile(REGISTRY):
+    lines = f"export CLANKER_PROJECT={shlex.quote(name)}\nexport CLANKER_ARCHETYPE={shlex.quote(archetype)}\n"
+if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f-]{27}", session_id or "") and not E.get("TMPDIR"):
+    # A temp folder of its own (session-temp.py empties it). A session that another one started has TMPDIR from it.
+    tmp = shlex.quote(os.path.join(E.get("CLANKER_TMP_ROOT") or "/tmp", "ses-" + session_id[:8]))
+    lines += f"[ -d {tmp} ] || mkdir -m 700 {tmp} 2>/dev/null; [ -d {tmp} ] && export TMPDIR={tmp}\n"
+if envf and lines:
     try:
-        lines = f"export CLANKER_PROJECT={shlex.quote(name)}\nexport CLANKER_ARCHETYPE={shlex.quote(archetype)}\n"
         # Every Bash command of the session runs this file, and it stays over each resume and compaction:
         # one had the two lines 392 times, 4 ms of every command (2026-12-24).
         had = ""
@@ -673,10 +680,20 @@ try:
 except Exception as e:
     hook_err(1, "count alerts", e)
     n_alerts = "? (unreadable)"
+# Worktrees that somebody left behind (global rule 37): the branch is merged and its last commit is older than 2 days.
+left = 0
+try:
+    refs = git(root, "for-each-ref", "--merged", "HEAD", "--format=%(committerdate:unix) %(worktreepath)", "refs/heads") if st is not None else ""
+    for ln in (refs or "").splitlines():
+        when, _, path = ln.partition(" ")
+        left += bool(path) and path != top and int(when) < time.time() - 2 * 86400
+except Exception as e:
+    hook_err(1, "merged worktrees", e)
 state_line = ("state: " + (f"STATUS.md ({status_size} B)" if status_size is not None
                            else "no STATUS.md")
               + (f" · {now_age}" if now_age else "")
-              + f" · index: {index}" + (f" · alerts: {n_alerts} (`clanker alert list`)" if n_alerts else ""))
+              + f" · index: {index}" + (f" · alerts: {n_alerts} (`clanker alert list`)" if n_alerts else "")
+              + (f" · {left} worktrees of merged branches: remove yours (`git worktree list`)" if left > 2 else ""))
 
 
 def render(now, git_lines):
@@ -724,5 +741,9 @@ PY
 # steps log themselves.
 { brief_err=$(brief 2>&1 1>&3 3>&-); brief_rc=$?; } 3>&1
 [ "$brief_rc" -eq 0 ] || hook_err "$brief_rc" "brief (python)" "$brief_err"
+
+# The clean-up of the sessions' temp folders, in the background and with no output: at most one time in an hour.
+[ -f "$CLANKER_HOOK_DIR/session-temp.py" ] \
+    && { setsid nice python3 -I -S "$CLANKER_HOOK_DIR/session-temp.py" sweep </dev/null >/dev/null 2>&1 & }
 
 exit 0

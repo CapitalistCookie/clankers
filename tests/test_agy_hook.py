@@ -44,7 +44,7 @@ class Agy:
              "transcriptPath": str(self.transcript), "modelName": "gemini-4-carbon-high", **more}
         if tool:
             d["toolCall"] = {"id": "1", "name": tool, "args": args or {}}
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLANKER_", "CLAUDE_", "TMUX", "GIT_"))}
+        env = {k: v for k, v in os.environ.items() if k == "CLANKER_TMP_ROOT" or not k.startswith(("CLANKER_", "CLAUDE_", "TMUX", "GIT_"))}
         p = subprocess.run([sys.executable, "-I", "-S", str(self.hooks / "agy-hook.py")], input=json.dumps(d), text=True,
                            capture_output=True, env={**env, "HOME": str(self.home)}, timeout=60)
         assert p.returncode == 0, p.stderr

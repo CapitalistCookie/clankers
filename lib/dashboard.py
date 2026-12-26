@@ -112,6 +112,7 @@ def _build_html(data_json):
     </nav>
   </div>
   <div class="header-right">
+    <button type="button" class="header-link" id="signout-btn" onclick="openSignOut()">Sign out</button>
     <div id="header-notif-slot" class="header-notif-slot"></div>
     <div class="header-meta" id="meta"></div>
   </div>

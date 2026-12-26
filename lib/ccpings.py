@@ -20,13 +20,11 @@ import turnwatch
 GONE_SECS = 600            # an ended session's transcript is read for so long after its record went
 SAVE_SECS = 60             # the place read is stored so often when no turn ended
 TICK_SAVE_SECS = 30        # the heartbeat (pingledger.TICK_STALE_SECS is 6 times that)
-QUIET_SECS = 180           # a session with work open that says nothing for so long: tell the operator where it is
-UPDATE_SECS = 1800         # but not sooner than this after the last ping of the session
 DIALOG_TEXT_SECS = 4       # the dialog's tool call reaches the transcript a moment after the status
 TITLES = {                 # what -> (title, priority, tags), for cc and agy
     "finished": ("{} finished — your turn", "default", "robot"),
     "answered": ("{} answered — work goes on", "default", "speech_balloon"),
-    "update": ("{} still working", "default", "hammer_and_wrench"),
+    "update": ("{}: update", "default", "hammer_and_wrench"),
     "question": ("{}: asks you", "high", "question"),
     "decision": ("{}: decision needed", "max", "warning"),
     "limit": ("{}: usage limit hit", "default", "hourglass_flowing_sand"),
@@ -60,38 +58,23 @@ def decide_all(st, found, status, now, sid, name, muted, nothing_said):
         turn["next"] = turn["next"] or later["by"]       # a whole turn passed since
     for turn in ends:
         verdict, reason, what, ask = turnwatch.decide(turn, st, status, now)
-        if verdict != "wait":
-            st["quiet"] = {k: turn[k] for k in ("key", "t", "by", "text")} if reason == turnwatch.GOES_ON else None
         if verdict == "wait":
             waiting.append(turn)
         elif verdict == "ping":
             body = ask or turns.last_line(turn["text"]) or nothing_said
+            if what == "update":                             # what it reports, and what comes next
+                body = "\n".join(dict.fromkeys((turns.first_line(turn["text"]), body)))
             rows.append(ping_row(turn["key"], sid, name, turn["t"], turn["by"], what, body, reason, now))
-            st["pinged"] = now
         else:
             rows.append({"key": turn["key"], "sid": sid, "name": name, "t_end": turn["t"], "by": turn["by"],
                          "status": "skip", "reason": reason, "body": turns.last_line(turn["text"])[:120],
                          "decided_at": now})
     if waiting:
         st["wait"] = waiting
-    elif _quiet(st, status, now):
-        q, st["quiet"], st["pinged"] = st["quiet"], None, now
-        first, last = turns.first_line(q["text"]), turns.last_line(q["text"])
-        rows.append(ping_row("quiet:" + q["key"], sid, name, q["t"], q["by"], "update",
-                             first if last == first else first + "\n" + last, "quiet, and its work goes on", now))
     for row in rows:
         if row["status"] == "due" and muted(row["title"]):
             row.update(status="dropped", reason="muted")
     return rows, waiting
-
-
-def _quiet(st, status, now):
-    """True when the operator should hear where the session is. Its last turn was silent, because
-    its own work goes on. That can take hours: on 2026-12-24 one session ended 122 turns
-    in 16 hours with 2 pings."""
-    q = st.get("quiet")
-    return bool(q and status not in (None, "waiting") and not st["by"] and st["human_t"] <= q["t"]
-                and now >= max(q["t"] + QUIET_SECS, st.get("pinged", 0) + UPDATE_SECS))
 
 
 class Watcher:

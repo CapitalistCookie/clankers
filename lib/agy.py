@@ -1167,7 +1167,9 @@ def launch_line(h, resume=None, prompt=None):
     launch = h.get("launch") or {}
     args = launch.get("args") if isinstance(launch.get("args"), list) else DEFAULT_ARGS
     settings = launch.get("settings") if isinstance(launch.get("settings"), dict) else DEFAULT_SETTINGS
-    words = ([f"python3 {DEVICE_PY} run"] if h.get("works_on") else [agy_path(h)]) + [remote.q(a) for a in args]
+    # its own temp folder: hooks/session-temp.py empties it (a device has one already)
+    words = ([f"python3 {DEVICE_PY} run"] if h.get("works_on") else
+             ['TMPDIR="${TMPDIR:-$(mktemp -d /tmp/ses-XXXXXXXX)}"', agy_path(h)]) + [remote.q(a) for a in args]
     if settings:
         words += ["--settings", remote.q(json.dumps(settings, separators=(",", ":")))]
     if resume is True:

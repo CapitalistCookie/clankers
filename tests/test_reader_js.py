@@ -11,6 +11,7 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node not i
 _CHAT = r"""
     const asked = [];                       // each request, with the function that answers it
     sandbox.marked = { parse: (t) => t }; sandbox.DOMPurify = { sanitize: (t) => t };
+    sandbox.ClankerRich = { render: (box, t) => { box.innerHTML = t; }, hasMath: () => false, onLate() {} };     // rich.js: test_rich_js.py
     sandbox.fetch = (url) => new Promise(done => url.includes('/api/reader/') && asked.push({ url, answer: (d) => done({ ok: true, status: 200, json: async () => d }) }));
     const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(d => setTimeout(d, 1)); };
     const news = async () => {              // the next request of the open chat

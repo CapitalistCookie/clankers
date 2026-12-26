@@ -48,12 +48,14 @@ def _build(_files):
     script = "\n;".join(read_web(f"{n}.js") for n in SCRIPTS)
     style = _read(os.path.join(VENDOR, "fonts.css")) + read_web("app.css")
     digest = hashlib.sha256()
-    for text in (script, style, read_web("app.js"), read_web("highlight-worker.js")):
+    page_only = [read_web(n) for n in ("first.css", "list.html", "list.js", "live.html", "foreign.js")] + [_read(os.path.join(HERE, "dashboard.py"))]
+    for text in (script, style, read_web("app.js"), read_web("highlight-worker.js"), read_web("rich.js"), *page_only):
         digest.update(text.encode())
     return digest.hexdigest()[:12], {"page.js": script.encode(), "page.css": style.encode()}
 
 
 def build_id():
+    """The version of the page. An open page compares it with its own (live.js, heardBuild)."""
     return _build(state())[0]
 
 
@@ -93,6 +95,17 @@ def page(base, rest, analytics, about):
     start, end = base.index("<script>\nconst D = "), base.index("</body>")
     base = f'{base[:start]}{rest}\n<script defer src="/app/page.js?v={build}"></script>\n{base[end:]}'
     return tuple(base.split("@@list@@"))
+
+
+TITLE = "<title>CLANKER — Harness Dashboard</title>"
+
+
+def foreign(before, left, idle):
+    """The first part of the page for a device that is not the user's: web/foreign.js comes before each other script."""
+    if before.count(TITLE) != 1:
+        raise ValueError("the page has no title to replace")
+    return before.replace(TITLE, f"<title>Dashboard</title>\n<script>\nconst FOREIGN = {script_data({'left': round(left), 'idle': idle})};\n"
+                                 f"{_small_js(read_web('foreign.js'))}\n</script>")
 
 
 def asset(root, name):
@@ -158,6 +171,6 @@ class Stream:
 if __name__ == "__main__":                          # pack_files
     import brotli
     os.nice(10)
-    files = [(WEB, n) for n in ("page.js", "page.css", "app.js", "highlight-worker.js")] + [
+    files = [(WEB, n) for n in ("page.js", "page.css", "app.js", "highlight-worker.js", "rich.js")] + [
         (VENDOR, n) for n in sorted(os.listdir(VENDOR)) if n.endswith((".js", ".css"))]
     sys.stdout.buffer.write(pickle.dumps({(root, n, key): brotli.compress(data) for root, n in files for data, _type, key in [asset(root, n)]}))

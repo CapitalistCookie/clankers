@@ -127,7 +127,6 @@ def feed(st, r, cid):
         if st["end"]:
             out.append(turnwatch._finish(st, why))
         st["by"] = st["by"] or why
-        st["owed"] = st["owed"] or why == "task"
     elif status == "CANCELED":
         # the operator stopped it with their own hand: nothing to tell them
         out.append({"key": key, "t": t, "text": "", "err": None, "agents": 0, "by": "interrupt", "human": False,
@@ -141,13 +140,9 @@ def feed(st, r, cid):
         if text.strip():
             st["said"] = text
         st["last_id"] = key
-        if "invoke_subagent" in (r.get("n") or []):
-            st["owed"] = True
         st["end"] = None if r.get("n") else {"key": key, "t": t, "text": st["said"], "err": None, "agents": 0}
     elif typ == "GENERIC":
         st["end"] = None
-        if status == "RUNNING":
-            st["owed"] = True                    # a command that goes on in the background
     return out
 
 
@@ -267,7 +262,6 @@ class Watcher:
         status, found, st["ends"] = status_of(row), st["ends"], []
         if st["end"] and settled(row) or st["end"] and not st["end"]["err"] and now - st["end"]["t"] >= turnwatch.UNCONFIRMED_BUSY_SECS:
             st["end"].update(done=now, agents=int((row or {}).get("agents") or 0) + int((row or {}).get("tasks") or 0))
-            st["owed"] = st["owed"] or bool(st["end"]["agents"])
             found.append(turnwatch._finish(st, None))
         first = p in self.fresh
         if first:

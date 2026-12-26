@@ -40,7 +40,8 @@ Security model:
     domain-separated subkey. A proxy cookie from vhost A cannot auth to vhost B or Clanker.
   - `allowed_users` limits a vhost to named users: `/go/<slug>` mints no ticket for a different
     user, and each proxied request checks the list again (a change of the list applies at once).
-  - Clanker `/auth/logout` calls `revoke_user(user)` to immediately invalidate all
+  - A proxy cookie names the Clanker sign-in that it came from and ends with it (lib/signin.py).
+    `revoke_user(user)` immediately invalidates all
     previously issued `clanker_proxy_session` cookies for that user.
 """
 
@@ -60,6 +61,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 import aiohttp
 from aiohttp import web
+
+import signin
 
 log = logging.getLogger("clanker.vhost")
 
@@ -118,7 +121,7 @@ _NON_HTML_PREFIXES = (
 
 # Server-side single-use SSO tickets (tid -> entry) and per-user revocation watermarks (us).
 _SSO_TICKETS = {}
-_USER_REVOKED_US = {}
+_USER_REVOKED_US = signin.before          # "sign out all other devices" ends these cookies too
 
 # Hot-path caches (100% Law 9 live-reload safe):
 # - VHost config cache keyed on (raw CLANKER_VHOST_PROXIES, CLANKER_BASE_URL)
@@ -563,21 +566,29 @@ def revoke_user(user):
         _USER_REVOKED_US[user] = max(now, prev + 1)
 
 
-def sign_proxy_cookie(cookie_secret, slug, host, user, ttl=None):
-    """Issue an HMAC-signed, host+slug-bound proxy session cookie value."""
+def sign_proxy_cookie(cookie_secret, slug, host, user, ttl=None, by=None):
+    """Issue an HMAC-signed, host+slug-bound proxy session cookie value. `by`: the signin.SignIn that it comes from."""
     ttl_s = _cookie_ttl() if ttl is None else int(ttl)
     now_us = _now_us()
     revoked = _USER_REVOKED_US.get(user, 0)
     iat_us = max(now_us, revoked + 1)
     exp = int(time.time()) + ttl_s
     payload = f"vhost:{slug}:{host.lower()}:{user}:{iat_us}:{exp}"
+    if by:
+        payload = f"vhost:{slug}:{host.lower()}:{user}:{iat_us}:{min(exp, int(by.until))}:{by.id}:{'f' if by.foreign else 'o'}"
     sig = hmac.new(_subkey(cookie_secret, "clanker-vhost-cookie-v1"),
                    payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return base64.urlsafe_b64encode(f"{payload}:{sig}".encode("utf-8")).decode("ascii")
 
 
 def verify_proxy_cookie(cookie_secret, cookie, slug, host):
-    """Verify a vhost proxy cookie against exact (slug, host) and revocation state."""
+    """The user of a vhost proxy cookie that is good for exactly this (slug, host) now, or None."""
+    s = read_proxy_cookie(cookie_secret, cookie, slug, host)
+    return s.user if s else None
+
+
+def read_proxy_cookie(cookie_secret, cookie, slug, host):
+    """The same as a signin.SignIn, with the id of the Clanker sign-in that it came from."""
     if not cookie or not cookie_secret:
         return None
     try:
@@ -588,18 +599,14 @@ def verify_proxy_cookie(cookie_secret, cookie, slug, host):
         if not hmac.compare_digest(sig, expected):
             return None
         parts = payload.split(":")
-        if len(parts) != 6 or parts[0] != "vhost":
+        if len(parts) not in (6, 8) or parts[0] != "vhost":
             return None
-        _, c_slug, c_host, user, iat_str, exp_str = parts
+        _, c_slug, c_host, user, iat_str, exp_str = parts[:6]
+        by, kind = parts[6:] or ("", "o")
         if c_slug != slug or c_host != host.lower() or not user:
             return None
-        iat_us = int(iat_str)
-        exp = int(exp_str)
-        if exp < time.time():
-            return None
-        if iat_us <= _USER_REVOKED_US.get(user, 0):
-            return None
-        return user
+        s = signin.SignIn(user, by, int(iat_str), int(exp_str), kind == "f")
+        return s if signin.alive(s) else None
     except Exception:
         return None
 
@@ -614,7 +621,7 @@ def _prune_tickets(now=None):
         _SSO_TICKETS.pop(oldest, None)
 
 
-def mint_sso_ticket(cookie_secret, slug, host, user, next_path="/", ttl=SSO_TICKET_TTL):
+def mint_sso_ticket(cookie_secret, slug, host, user, next_path="/", ttl=SSO_TICKET_TTL, by=None):
     """Mint a short-lived single-use CSPRNG+HMAC ticket bound to (slug, host, user)."""
     _prune_tickets()
     tid = secrets.token_urlsafe(32)
@@ -633,6 +640,7 @@ def mint_sso_ticket(cookie_secret, slug, host, user, next_path="/", ttl=SSO_TICK
         "iat_us": iat_us,
         "exp": exp,
         "sig": sig,
+        "by": by,
     }
     return f"{tid}.{sig}"
 
@@ -651,7 +659,7 @@ def consume_sso_ticket(cookie_secret, raw_ticket, slug, host):
         return None
     if entry["slug"] != slug or entry["host"] != host.lower():
         return None
-    if entry["iat_us"] <= _USER_REVOKED_US.get(entry["user"], 0):
+    if entry["iat_us"] <= _USER_REVOKED_US.get(entry["user"], 0) or (entry["by"] and not signin.alive(entry["by"])):
         return None
     body = (f"sso:{tid}:{entry['slug']}:{entry['host']}:"
             f"{entry['user']}:{entry['iat_us']}:{entry['exp']}")
@@ -1081,7 +1089,8 @@ async def handle_go(request, cookie_secret, is_https_fn):
         raise web.HTTPForbidden(text="Your Clanker account has no access to this page.")
 
     next_path = safe_next_path(request.query.get("next", "/"))
-    ticket = mint_sso_ticket(cookie_secret, cfg["slug"], cfg["host"], user, next_path=next_path)
+    by = request.get("signin")
+    ticket = mint_sso_ticket(cookie_secret, cfg["slug"], cfg["host"], user, next_path=next_path, by=by)
 
     base = clanker_base_url()
     if is_https_fn(request) or base.startswith("https://"):
@@ -1092,7 +1101,51 @@ async def handle_go(request, cookie_secret, is_https_fn):
     resp = web.Response(status=302, headers={"Location": target})
     resp.headers["Cache-Control"] = "no-store, must-revalidate"
     resp.headers["Referrer-Policy"] = "no-referrer"
+    opened = sites_of(request)
+    if slug not in opened:
+        resp.set_cookie(SITES_COOKIE, ".".join([*opened, slug]), httponly=True, samesite="Lax", secure=scheme == "https",
+                        max_age=None if by and by.foreign else 90 * 86400)
     return resp
+
+
+# ── "Sign out and erase": a site can only erase its own data, so the browser goes through each site that it opened ──
+SITES_COOKIE = "clanker_sites"               # the slugs that this browser opened through /go/
+ERASE = '"cache", "cookies", "storage"'      # Clear-Site-Data
+
+
+def sites_of(request):
+    return [s for s in request.cookies.get(SITES_COOKIE, "").split(".") if find_by_slug(s)]
+
+
+def erase_token(cookie_secret, slugs):
+    """Good for 2 minutes. Without it another page could erase what a visitor has."""
+    body = f"{int(time.time()) + 120}.{'.'.join(slugs)}"
+    return f"{body}.{_erase_sig(cookie_secret, body)}"
+
+
+def _erase_sig(cookie_secret, body):
+    return hmac.new(_subkey(cookie_secret, "clanker-erase-v1"), body.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def read_erase_token(cookie_secret, token):
+    """The slugs of a good token, or None."""
+    body, _, sig = (token or "").rpartition(".")
+    if not hmac.compare_digest(sig.encode("utf-8"), _erase_sig(cookie_secret, body).encode("utf-8")):
+        return None
+    until, *slugs = body.split(".")
+    return [s for s in slugs if s] if int(until) >= time.time() else None
+
+
+def erase_next(token, slugs, after=None, is_https=True):
+    """The URL that erases after the site `after`: the next site, or the last page on Clanker."""
+    base = clanker_base_url()
+    if after:
+        slugs = slugs[slugs.index(after) + 1:] if after in slugs else []
+    for slug in slugs:
+        cfg = find_by_slug(slug)
+        if cfg and base:
+            return f"{'https' if is_https else 'http'}://{cfg['host']}/_clanker_erase?t={token}"
+    return f"{base}/auth/erased?t={token}"
 
 
 def _should_redirect_to_login(request):
@@ -1141,13 +1194,14 @@ def make_vhost_middleware(get_cookie_secret, is_https_fn, build_id):
                 resp.headers["Cache-Control"] = "no-store, must-revalidate"
                 _apply_vhost_security_headers(resp, build_id, is_https)
                 return resp
-            cookie_val = sign_proxy_cookie(secret, cfg["slug"], cfg["host"], entry["user"])
+            by = entry["by"]
+            cookie_val = sign_proxy_cookie(secret, cfg["slug"], cfg["host"], entry["user"], by=by)
             resp = web.Response(status=302, headers={"Location": entry["next"]})
             # Strictly host-only cookie (NO Domain= attribute) scoped to this vhost.
             resp.set_cookie(
                 PROXY_COOKIE_NAME,
                 cookie_val,
-                max_age=_cookie_ttl(),
+                max_age=None if by and by.foreign else _cookie_ttl(),
                 path="/",
                 httponly=True,
                 secure=is_https,
@@ -1166,9 +1220,21 @@ def make_vhost_middleware(get_cookie_secret, is_https_fn, build_id):
             _apply_vhost_security_headers(resp, build_id, is_https)
             return resp
 
+        if request.path == "/_clanker_erase":
+            token = request.query.get("t", "")
+            slugs = read_erase_token(secret, token)
+            resp = web.Response(status=302, headers={"Location": f"{base}/auth/login" if slugs is None else erase_next(token, slugs, cfg["slug"], is_https)})
+            if slugs is not None:
+                resp.headers["Clear-Site-Data"] = ERASE
+                resp.del_cookie(PROXY_COOKIE_NAME, path="/")
+            resp.headers["Cache-Control"] = "no-store, must-revalidate"
+            _apply_vhost_security_headers(resp, build_id, is_https)
+            return resp
+
         # 3. Fail-closed verification of host+slug-scoped proxy cookie.
         cookie = request.cookies.get(PROXY_COOKIE_NAME, "")
-        user = verify_proxy_cookie(secret, cookie, cfg["slug"], cfg["host"])
+        who = read_proxy_cookie(secret, cookie, cfg["slug"], cfg["host"])
+        user = who.user if who else None
         if not user:
             if _should_redirect_to_login(request) and base:
                 nxt = safe_next_path(request.raw_path)
@@ -1190,7 +1256,8 @@ def make_vhost_middleware(get_cookie_secret, is_https_fn, build_id):
 
         # 4. Authenticated — proxy WS or streaming HTTP/SSE to upstream.
         if _is_ws_request(request):
-            return await _proxy_websocket(request, cfg, public_scheme, build_id)
+            with signin.socket(who):
+                return await _proxy_websocket(request, cfg, public_scheme, build_id)
         return await _proxy_http(request, cfg, public_scheme, build_id)
 
     return vhost_middleware

@@ -35,7 +35,7 @@ STOPPED_SECS = 4                     # turn_duration follows the summary of the 
 UNCONFIRMED_SECS = 20                # a final message without the turn_duration line, session at rest
 UNCONFIRMED_BUSY_SECS = 90           # the same while the registry says busy (stop hooks may run)
 STATUS_LAG_SECS = 4                  # the registry's status can lag the transcript by a second or two
-SETTLE_SECS = 12                     # a wake that leaves nothing running: the session stays quiet this long
+SETTLE_SECS = 12                     # a wake that leaves nothing running: "finished" only when it stays at rest this long
 TAKEN_SECS = 3                       # a message taken from the queue starts the next turn within 2 s
 _WANTED = (b'"type":"user"', b'"type":"assistant"', b'"type":"system"', b'"type":"attachment"', b'"type":"queue-operation"')
 _SPACED = tuple(w.replace(b":", b": ") for w in _WANTED)
@@ -43,7 +43,7 @@ _SPACED = tuple(w.replace(b":", b": ") for w in _WANTED)
 
 def new_state(path, pos=0):
     return {"path": path, "pos": pos, "by": None, "human": False, "human_t": 0.0,
-            "said": "", "last_id": None, "end": None, "owed": False, "asked": [], "cmd": None, "taken": False}
+            "said": "", "last_id": None, "end": None, "asked": [], "cmd": None, "taken": False}
 
 
 def when(entry):
@@ -97,12 +97,6 @@ def _finish(st, following):
     return turn
 
 
-def _starts_work(entry):
-    r = entry.get("toolUseResult")
-    return isinstance(r, dict) and bool(r.get("backgroundTaskId") or r.get("isAsync")
-                                        or r.get("status") in ("async_launched", "teammate_spawned"))
-
-
 def feed(st, entry):
     """Take one transcript entry; return the turns it shows as finished (0 or 1)."""
     if entry.get("isSidechain"):
@@ -133,8 +127,6 @@ def feed(st, entry):
             # no final message: the turn ended on a silent tool call
             st["end"] = st["end"] or {"key": st["last_id"], "t": when(entry) or 0.0, "text": st["said"], "err": None}
             st["end"]["agents"] = (entry.get("pendingBackgroundAgentCount") or 0) + (entry.get("pendingWorkflowCount") or 0)
-            if st["end"]["agents"]:
-                st["owed"] = True
             st["end"]["done"] = when(entry) or st["end"]["t"]
             out.append(_finish(st, None))
     elif kind == "queue-operation":
@@ -152,8 +144,6 @@ def feed(st, entry):
         content = (entry.get("message") or {}).get("content")
         if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             st["end"] = None
-            if _starts_work(entry):
-                st["owed"] = True
             return out
         text = _text(entry)
         why = cause(entry, text)
@@ -178,8 +168,6 @@ def feed(st, entry):
             out.append(_finish(st, why))
         st["cmd"] = (st["by"], st["human"]) if text.lstrip().startswith("<command-name>") else None
         st["by"] = why
-        if why == "task":
-            st["owed"] = True
         if why == "human":
             _operator(st, entry)
     return out
@@ -243,7 +231,6 @@ def first_read(path):
 
 # ─── ping or silence ──────────────────────────────────────────────────────────
 
-GOES_ON = "it goes on by itself"
 REPEAT_SECS = 300          # the same thing asked in other words so soon after is no news
 REMIND_SECS = 1800         # and the same question is told again after this
 _WORD = re.compile(r"[a-z0-9][\w'-]{2,}")
@@ -276,16 +263,17 @@ def _asked_before(st, text, now, remind=REMIND_SECS):
 def decide(turn, st, status, now):
     """(verdict, reason, what, ask): verdict "ping", "skip" or "wait" (ask again next tick).
 
-    The operator's own message was answered       -> ping, always, whatever still runs
-    a usage limit or an API error                 -> ping
-    a wake whose last message needs the operator  -> ping, once per question
-    a wake after which nothing runs any more      -> ping: all work is over
-    any other wake                                -> silence: the session goes on by itself
-                                                     (until it stays quiet: ccpings._quiet)
+    Every message that ends a turn is a ping; the case only selects its title. Until
+    2026-12-25 a wake after which work went on was silent: 810 messages in 24 hours, "it is
+    live now" among them, and three times the operator asked where their pings were.
+
+    Silent are: a turn that the operator interrupted or has answered since, the same error
+    at the next wake, and a wake that wrote no message while work goes on.
 
     `status`: the registry's word for the session now ("busy" also means that agents run,
     "shell" that a background command does), None when it has ended.
-    `what`: "finished", "answered" (work goes on), "question", "limit", "error"."""
+    `what`: "finished", "answered" (work goes on), "update" (a wake, work goes on),
+    "question", "limit", "error"."""
     if turn["by"] == "interrupt":
         return "skip", "the operator interrupted it", None, None
     if turn["next"] == "human" or st["human_t"] > turn["t"]:
@@ -300,26 +288,23 @@ def decide(turn, st, status, now):
         _remember(st, turn["text"], now)
         return "ping", turn["err"], turn["err"], None
     ask = turns.asks(turn["text"]) or turns.needs_you(turn["text"])
+    news = bool(ask) and (turn["human"] or not _asked_before(st, ask, now))
+    if status == "busy" and not (news or went_on or turn["agents"]) and age < STATUS_LAG_SECS:
+        return "wait", "is it at rest, or do agents run?", None, None
+    running = went_on or bool(turn["agents"]) or status not in ("idle", "waiting", None)
     if turn["human"]:
-        if status == "busy" and not (ask or went_on or turn["agents"]) and age < STATUS_LAG_SECS:
-            return "wait", "is it at rest, or do agents run?", None, None
-        running = went_on or bool(turn["agents"]) or status not in ("idle", "waiting", None)
-        st["owed"] = running
         if ask:
             _remember(st, ask, now)
         return "ping", "the operator's message is answered", "question" if ask else "answered" if running else "finished", ask
-    if ask and not _asked_before(st, ask, now):
+    if news:
         _remember(st, ask, now)
         return "ping", "it needs the operator", "question", ask
-    if went_on:
-        return "skip", GOES_ON, None, None
+    if running:
+        if not turn["text"].strip():
+            return "skip", "it wrote no message, and its work goes on", None, None
+        return "ping", "a message, and its work goes on", "update", None
     if age < SETTLE_SECS:
         return "wait", "settling", None, None
-    if status not in ("idle", "waiting", None):
-        return "skip", GOES_ON, None, None
-    if not st["owed"]:
-        return "skip", f"woken by {turn['by']}, no work was open", None, None
-    st["owed"] = False
     return "ping", "all work is over", "question" if ask else "finished", ask
 
 

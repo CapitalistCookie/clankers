@@ -43,10 +43,13 @@ for sub in (
     # for session state — an empty dir, so no test ever reads the live fleet's records.
     "claude-sessions",
     "git-template/hooks",
+    "tmp-root",
 ):
     os.makedirs(os.path.join(_DATA.name, sub))
 os.environ.update(
     CLANKER_DATA=_DATA.name,
+    # 2026-12-25: session-start.sh starts the sweep of the sessions' temp folders: not in the real /tmp.
+    CLANKER_TMP_ROOT=os.path.join(_DATA.name, "tmp-root"),
     CLANKER_CLAUDE_SESSIONS_DIR=os.path.join(_DATA.name, "claude-sessions"),
     # 2026-10-29: the registry spans every account slot, and the slots come
     # from the box accounts command (claude-acct). Single-slot mode here, so

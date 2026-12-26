@@ -86,6 +86,11 @@ def test_a_file_is_kept_until_one_changes(served, monkeypatch, tmp_path):
     with open(web / "tiled.js", "a") as f:
         f.write("\n// one more line\n")
     assert webpage.build_id() != build and webpage.build_id() in served(("/", {}))[2].decode()
+    for name in sorted(os.listdir(web)):             # an open page hears of each change (live.js, heardBuild)
+        build = webpage.build_id()
+        with open(web / name, "a") as f:
+            f.write("\n")
+        assert webpage.build_id() != build, name
     assert served(("/app/page.js", {}))[2].endswith(b"") and b"// one more line" in served(("/app/page.js", {}))[2]
     data = served(("/analytics.js?v=v1", {}), ("/analytics.js?v=v0", {}))
     assert "immutable" in data[0][1]["Cache-Control"] and "no-store" in data[1][1]["Cache-Control"]

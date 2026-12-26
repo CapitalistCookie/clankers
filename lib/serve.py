@@ -28,7 +28,7 @@ import uuid
 import weakref
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlencode, quote
+from urllib.parse import urlencode, quote, urlsplit
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -113,6 +113,7 @@ import livelist
 import webpage
 import pingledger
 import promptbox
+import signin
 import tmuxctl
 import usage_figures
 import vhost_proxy
@@ -136,11 +137,13 @@ def _cookie_secret():
     secret_path = os.path.join(ddir, ".cookie_secret")
     if os.path.exists(secret_path):
         with open(secret_path) as f:
+            if os.fstat(f.fileno()).st_mode & 0o077:    # who reads it can sign in as anybody
+                os.fchmod(f.fileno(), 0o600)
             sec = f.read().strip()
     else:
         sec = secrets.token_hex(32)
         os.makedirs(os.path.dirname(secret_path), exist_ok=True)
-        with open(secret_path, "w") as f:
+        with os.fdopen(os.open(secret_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w") as f:
             f.write(sec)
     _cookie_secret_cache[ddir] = sec
     return sec
@@ -171,12 +174,16 @@ _SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 # Auth: HMAC-signed cookies (session + short-lived TOTP-setup token)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _sign_cookie(subject):
-    """Create an HMAC-signed 7-day session cookie for an authenticated user."""
-    expires = int(time.time()) + 86400 * 7  # 7 days
-    payload = f"{subject}:{expires}"
-    sig = hmac.new(_cookie_secret().encode(), payload.encode(), hashlib.sha256).hexdigest()
-    return base64.urlsafe_b64encode(f"{payload}:{sig}".encode()).decode()
+def _sign_cookie(subject, **more):
+    """Create an HMAC-signed session cookie for an authenticated user (lib/signin.py)."""
+    return signin.make(_cookie_secret(), subject, **more)
+
+
+def _put_cookie(request, resp, user, foreign=False, until=None):
+    resp.set_cookie(
+        "clanker_session", _sign_cookie(user, foreign=foreign, until=until),
+        max_age=None if foreign else int(until - time.time()) if until else signin.OWN,     # none: gone with the browser window
+        httponly=True, samesite="Lax", secure=_is_https(request))
 
 
 def _sign_setup(username, ttl=600):
@@ -206,18 +213,8 @@ def _verify_setup(cookie):
 
 def _verify_cookie(cookie):
     """Verify and decode a signed session cookie. Returns username or None."""
-    try:
-        decoded = base64.urlsafe_b64decode(cookie).decode()
-        payload, sig = decoded.rsplit(":", 1)
-        expected = hmac.new(_cookie_secret().encode(), payload.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected):
-            return None
-        user, expires_str = payload.rsplit(":", 1)
-        if int(expires_str) < time.time():
-            return None
-        return user
-    except Exception:
-        return None
+    s = signin.read(_cookie_secret(), cookie)
+    return s.user if s else None
 
 
 def _is_https(request):
@@ -227,15 +224,45 @@ def _is_https(request):
     return bool(BASE_URL) and BASE_URL.startswith("https")
 
 
+def _signed_out_file():
+    return os.path.join(_data_dir(), ".signed-out.json")
+
+
 async def handle_logout(request):
-    cookie = request.cookies.get("clanker_session")
-    if cookie:
-        user = _verify_cookie(cookie)
-        if user:
-            vhost_proxy.revoke_user(user)
-    response = web.HTTPFound("/auth/login")
-    response.del_cookie("clanker_session")
-    raise response
+    """POST /auth/logout, how=out|erase|others: the three buttons of the page. A GET is how=out (the proxy's helper)."""
+    s = signin.read(_cookie_secret(), request.cookies.get("clanker_session", ""))
+    how = "out"
+    if request.method == "POST":
+        if urlsplit(request.headers.get("Origin", "")).netloc.lower() != request.host.lower():
+            raise web.HTTPForbidden(text="This request came from another site.")
+        how = (await request.post()).get("how", "out")
+    if how == "others":
+        if not s:
+            raise web.HTTPUnauthorized(text="Not authenticated")
+        signin.end_others(s, _signed_out_file())
+        log.info("Sign-out of all other devices: %s", s.user)
+        resp = web.json_response({"ok": True})
+        _put_cookie(request, resp, s.user, s.foreign, s.until)
+        return resp
+    if s:
+        signin.end(s, _signed_out_file())
+        log.info("Sign-out: %s", s.user)
+    to = "/auth/login"
+    if how == "erase" or (s and s.foreign):
+        sites = vhost_proxy.sites_of(request)
+        to = vhost_proxy.erase_next(vhost_proxy.erase_token(_cookie_secret(), sites), sites, is_https=_is_https(request))
+    resp = web.HTTPFound(to)
+    resp.del_cookie("clanker_session")
+    raise resp
+
+
+async def handle_erased(request):
+    """GET /auth/erased: the last step of "Sign out and erase", and what the page cannot do."""
+    if vhost_proxy.read_erase_token(_cookie_secret(), request.query.get("t", "")) is None:
+        raise web.HTTPFound("/auth/login")
+    resp = web.Response(text=_erased_html(), content_type="text/html", headers={"Clear-Site-Data": vhost_proxy.ERASE})
+    resp.del_cookie(vhost_proxy.SITES_COOKIE)
+    return resp
 
 
 async def handle_go(request):
@@ -259,9 +286,12 @@ async def auth_middleware(request, handler):
 
     cookie = request.cookies.get("clanker_session")
     if cookie:
-        user = _verify_cookie(cookie)
-        if user:
-            request["user"] = user
+        s = signin.read(_cookie_secret(), cookie)
+        if s:
+            request["user"], request["signin"] = s.user, s
+            if request.headers.get("Upgrade", "").lower() == "websocket":
+                with signin.socket(s):
+                    return await handler(request)
             return await handler(request)
 
     if request.path.startswith("/ws/") or request.path.startswith("/api/"):
@@ -336,7 +366,26 @@ def _record_fail(username):
     _login_fails[username] = rec
 
 
-def _login_html(error="", info="", next_path="", info_html=""):
+def _erased_html():
+    return '''<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Signed out</title>
+<style>
+body { background: #0C0A09; color: #FAFAF9; font: 15px/1.6 ui-monospace, monospace; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
+div { background: #1C1917; padding: 32px; max-width: 460px; border-top: 3px solid #C2410C; }
+h1 { font-size: 20px; color: #FEF3C7; margin: 0 0 12px; }
+a { color: #FB923C; }
+</style></head><body><div>
+<h1>Signed out and erased</h1>
+<p>The sign-in is dead on the server too. This browser has no cookies, saved texts or files of this site any more.</p>
+<p>A web page cannot erase the browser&#39;s history. <b>Close this window now.</b> If it was not a private window, first delete the history of the last hour (Ctrl+Shift+Delete).</p>
+<p><a href="/auth/login">Sign in again</a></p>
+</div>
+<script>try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} history.replaceState(null, '', '/auth/login');</script>
+</body></html>'''
+
+
+def _login_html(error="", info="", next_path="", info_html="", foreign=False):
     err = f'<div class="msg err">{_html.escape(error, quote=True)}</div>' if error else ""
     if info_html:
         nfo = f'<div class="msg info">{info_html}</div>'
@@ -366,6 +415,10 @@ button:hover {{ background: #a33a0a; }}
 .err {{ color: #FCA5A5; border-left: 2px solid #DC2626; background: rgba(220,38,38,0.08); }}
 .info {{ color: #FCD34D; border-left: 2px solid #C2410C; background: rgba(194,65,12,0.08); }}
 .hint {{ color: #A39D94; font-size: 10px; margin-top: 14px; line-height: 1.5; }}
+label.foreign {{ display: flex; gap: 10px; align-items: flex-start; text-transform: none; letter-spacing: 0; font-size: 12px; line-height: 1.5; margin-bottom: 16px; cursor: pointer; }}
+label.foreign b {{ color: #FAFAF9; font-weight: 500; display: block; }}
+label.foreign input {{ width: 18px; height: 18px; margin: 0; flex: none; accent-color: #C2410C; }}
+.masked {{ -webkit-text-security: disc; }}
 </style></head><body>
 <div class="login">
   <h1>CL<span style="color:#C2410C">A</span>NKER</h1>
@@ -379,6 +432,8 @@ button:hover {{ background: #a33a0a; }}
     <label>Authenticator code <span style="text-transform:none;letter-spacing:0">or backup code</span></label>
     <input id="code" type="text" name="code" autocomplete="one-time-code"
            maxlength="12" placeholder="000000">
+    <label class="foreign"><input type="checkbox" name="foreign" value="1"{" checked" if foreign else ""}>
+      <span><b>This is not my device</b>Keeps nothing in this browser, and signs out after 10 minutes without use and after 1 hour at most.</span></label>
     <button type="submit">Sign in</button>
   </form>
   <div class="hint">Username + password + 6-digit code from Google Authenticator (or a one-time backup code).<br>
@@ -387,6 +442,17 @@ button:hover {{ background: #a33a0a; }}
 <script>
 // a ping's link names a session after the #: the browser carries it through the redirects, not through a form
 document.querySelector('form').action += location.hash;
+// not my device: the browser does not offer to keep the name and the password, and sends them to no spelling service
+const foreign = document.querySelector('[name=foreign]'), pass = document.querySelector('[name=password]');
+const plain = () => {{
+  const on = foreign.checked, name = document.querySelector('[name=username]');
+  if (CSS.supports('-webkit-text-security', 'disc')) {{ pass.type = on ? 'text' : 'password'; pass.classList.toggle('masked', on); }}
+  pass.autocomplete = on ? 'off' : 'current-password';
+  name.autocomplete = foreign.form.autocomplete = on ? 'off' : 'on';
+  for (const box of [pass, name]) {{ box.spellcheck = !on; box.autocapitalize = 'off'; }}
+}};
+foreign.addEventListener('change', plain);
+plain();
 // one login page, however many pings are tapped (app: web/onetab.js)
 const tabs = new BroadcastChannel('clanker-tabs');
 tabs.onmessage = (e) => {{ if (e.data.is === 'new' && document.hidden) window.close(); }};
@@ -406,7 +472,7 @@ async def handle_login(request):
             content_type="text/html")
     err = "Invalid username, password, or code." if request.query.get("error") else ""
     next_path = vhost_proxy.safe_clanker_next(request.query.get("next", ""))
-    return web.Response(text=_login_html(error=err, next_path=next_path), content_type="text/html")
+    return web.Response(text=_login_html(error=err, next_path=next_path, foreign="foreign" in request.query), content_type="text/html")
 
 
 def _authenticate_login(username, password, code):
@@ -420,6 +486,26 @@ def _authenticate_login(username, password, code):
     return "fail"
 
 
+async def _tell_sign_in(request, user, foreign=False):
+    """A ping for each new sign-in. It goes through the ledger of the pings: tried until the server took it, also after a restart."""
+    who = signin.device(request.headers)
+    log.info("Login OK: %s%s: %s", user, " (not their device)" if foreign else "", who)
+    title, now = "clanker: new sign-in", time.time()
+    key = f"signin:{user}:{now:.3f}"
+    row = {"key": key, "sid": key, "name": "sign-in", "t_end": now, "by": "sign-in", "reason": "each new sign-in is a ping",
+           "status": "dropped" if not NTFY_TOPIC or _ntfy_muted(title) else "due", "title": title, "prio": "high", "tags": "key", "decided_at": now,
+           "body": f"{user}: {who}{' (not my device: 1 hour at most)' if foreign else ''}\n"
+                   f"Not you? Tap here and select \"Sign out all other devices\". Then: clanker serve-user passwd {user}"}
+
+    def put():
+        with contextlib.closing(pingledger.Ledger()) as ledger:
+            ledger.commit(None, None, None, [row], now)
+    try:
+        await asyncio.to_thread(put)
+    except Exception as e:                       # the sign-in goes on
+        log.error("no ping for the sign-in: %s: %s", type(e).__name__, e)
+
+
 async def handle_login_submit(request):
     """POST /auth/login — verify all three factors, issue session cookie."""
     data = await request.post()
@@ -427,11 +513,12 @@ async def handle_login_submit(request):
     password = data.get("password") or ""
     code = (data.get("code") or "").strip().replace(" ", "")
     next_path = vhost_proxy.safe_clanker_next(data.get("next", ""))
+    foreign = bool(data.get("foreign"))
 
     wait = _lock_remaining(username)
     if wait:
         return web.Response(
-            text=_login_html(error=f"Too many attempts — wait {wait}s and retry.", next_path=next_path),
+            text=_login_html(error=f"Too many attempts — wait {wait}s and retry.", next_path=next_path, foreign=foreign),
             content_type="text/html", status=429)
 
     outcome = await asyncio.to_thread(_authenticate_login, username, password, code)
@@ -439,12 +526,9 @@ async def handle_login_submit(request):
     # Activated user: full three-factor login.
     if outcome == "ok":
         _login_fails.pop(username, None)
-        log.info("Login OK: %s", username)
+        await _tell_sign_in(request, username, foreign)
         resp = web.HTTPFound(next_path)
-        resp.set_cookie(
-            "clanker_session", _sign_cookie(username),
-            max_age=86400 * 7, httponly=True, samesite="Lax",
-            secure=_is_https(request))
+        _put_cookie(request, resp, username, foreign)
         raise resp
 
     # Password correct but authenticator not yet set up → first-time enrollment.
@@ -460,7 +544,7 @@ async def handle_login_submit(request):
     _record_fail(username)
     log.warning("Login FAIL: user=%r", username or "(blank)")
     fail_url = (f"/auth/login?error=1&next={quote(next_path, safe='')}"
-                if next_path != "/" else "/auth/login?error=1")
+                if next_path != "/" else "/auth/login?error=1") + ("&foreign=1" if foreign else "")
     raise web.HTTPFound(fail_url)
 
 
@@ -564,13 +648,12 @@ async def handle_setup_submit(request):
     recovery_codes = await asyncio.to_thread(webauth.activate_totp, username, code)
     if recovery_codes:
         log.info("TOTP activated: %s", username)
+        await _tell_sign_in(request, username)
         # Log them in now, but show the one-time backup codes before the dashboard.
         resp = web.Response(
             text=_recovery_codes_html(recovery_codes, username=username),
             content_type="text/html")
-        resp.set_cookie(
-            "clanker_session", _sign_cookie(username),
-            max_age=86400 * 7, httponly=True, samesite="Lax", secure=_is_https(request))
+        _put_cookie(request, resp, username)
         resp.del_cookie("clanker_setup")
         return resp
     secret, uri = webauth.setup_info(username)
@@ -684,7 +767,10 @@ def _security_headers(request, resp):
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    if request.get("keeps"):                    # its name changes when its bytes do; private: it needs the login
+    s = request.get("signin")
+    if s and s.foreign:
+        resp.headers["Cache-Control"] = "no-store"
+    elif request.get("keeps"):                    # its name changes when its bytes do; private: it needs the login
         resp.headers["Cache-Control"] = "private, max-age=31536000, immutable"
     elif request.path.startswith("/vendor/"):
         resp.headers["Cache-Control"] = "public, max-age=604800"
@@ -1740,6 +1826,9 @@ async def handle_index(request):
     """The page, with the session list in it (lib/webpage.py). What is before the list goes out at once."""
     look = asyncio.ensure_future(_first_list())
     before, after = _page_shell()
+    s = request.get("signin")
+    if s and s.foreign:
+        before = webpage.foreign(before, s.until - time.time(), signin.FOREIGN_IDLE)
     stream = webpage.Stream(request.headers.get("Accept-Encoding", ""))
     resp = web.StreamResponse(headers={"Content-Type": "text/html; charset=utf-8", "Vary": "Accept-Encoding"})
     if stream.gz:
@@ -2111,6 +2200,7 @@ async def handle_list(request):
         return web.Response(status=403, text="Origin not allowed")
     ws = PageSocket(heartbeat=30, compress=True)
     await ws.prepare(request)
+    await ws.send_str(json.dumps({"build": webpage.build_id()}))      # an older page loads itself again
     loop = asyncio.get_running_loop()
     feed = _list_feeds.setdefault(loop, livelist.Feed(_list_look))
     if not feed.watchers:
@@ -4636,6 +4726,8 @@ class CcNotifier:
         (paneless_sessions)."""
         import session_flow
         sid, name = self.ledger.whose(keys) or (None, None)
+        if str(sid).startswith("signin:"):
+            return "cc", BASE_URL.rstrip("/") + "/#signout" if BASE_URL else None
         if str(sid).startswith("agy:") or session_flow.agent_of(name) == "agy":
             return "agy", _session_link(name)
         if name not in self.names.values():
@@ -4650,7 +4742,7 @@ class CcNotifier:
         """One look and what it found to send. True when a ping went out."""
         run, sent = asyncio.get_running_loop().run_in_executor, False
         for title, prio, tags, body, keys, agent, link in await run(self.thread, self.look, clock, touched):
-            wake = not keys[0].startswith("quiet:") or await run(self.thread, self.ledger.sent_today, clock()) < UPDATE_WAKES
+            wake = not title.endswith(": update") or await run(self.thread, self.ledger.sent_today, clock()) < UPDATE_WAKES
             ok, self.muted_until = await _send_ntfy(http, title, prio, tags, body, clock(), self.muted_until,
                                                     agent=agent, click=link,      # each agent has its own mute
                                                     **({} if wake else {"wake": False}))
@@ -5004,6 +5096,7 @@ def create_app():
     middlewares = [socket_middleware, vhost_mw, security_middleware, auth_middleware]
 
     app = web.Application(middlewares=middlewares)
+    signin.load(_signed_out_file())
     app.router.add_get("/", handle_index)
     app.router.add_get("/go/{slug}", handle_go)
     app.router.add_get("/healthz", handle_healthz)   # unauthenticated (see auth_middleware)
@@ -5044,6 +5137,8 @@ def create_app():
     app.router.add_get("/auth/setup", handle_setup)
     app.router.add_post("/auth/setup", handle_setup_submit)
     app.router.add_get("/auth/logout", handle_logout)
+    app.router.add_post("/auth/logout", handle_logout)
+    app.router.add_get("/auth/erased", handle_erased)
 
     # M2 (watchyourclankers merge): mount the read-only IDE-spectator at /wyc/.
     # Graceful no-op if wyc isn't installed (see lib/wyc_mount.py); clanker's

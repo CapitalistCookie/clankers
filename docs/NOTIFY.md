@@ -20,19 +20,38 @@ and what to do when a ping is missing.
 The registry status is not the source. It stays `shell` while a background command runs, and
 `busy` while an agent runs.
 
-| Event | Result |
+Each message that ends a turn is a ping. The event selects only the title:
+
+| Event | Title of the ping |
 |---|---|
-| The session answered your message | Ping, also when work continues |
-| A dialog holds the session | Ping immediately, or after 4 seconds if the transcript does not say what the dialog asks |
-| A usage limit or an API error | Ping |
-| The session continued by itself, and its message asks you for something | Ping, one time for each question. An open question comes again after 30 minutes if a later message repeats it |
-| The session continued by itself, and no work remains | Ping after 12 seconds of rest |
-| The session continued by itself, and work remains | Silence, until the session is quiet for 3 minutes. Then a ping "still working", 30 minutes or more after the last ping of that session |
-| You wrote to the session after the turn, or you interrupted it | Silence |
-| Claude took your next message from its queue before the turn ended | Silence. The session waits for that turn 3 seconds maximum |
+| The session answered your message | `finished — your turn`, or `answered — work goes on` |
+| The session asks you for something | `asks you` (high priority) |
+| The session continued by itself and wrote a message, and work remains | `update`, with the first and the last line of the message |
+| The session continued by itself, and no work remains | `finished — your turn`, after 12 seconds of rest |
+| A dialog holds the session | `decision needed`, immediately, or after 4 seconds if the transcript does not say what the dialog asks |
+| A usage limit or an API error | `usage limit hit`, `erroring` |
+
+These events are silent:
+
+- You wrote to the session after the turn, or you interrupted it.
+- The same error or usage limit occurs again when the session continues by itself.
+- The session continued by itself and wrote no message, and work remains.
+- The session writes text between two steps of a turn that is not at its end. The ping comes when the turn ends.
 
 A question is a repeat when it has the same words as an earlier question (`_asked_before` in `lib/turnwatch.py`).
-When there is doubt, it is a new question. To stop the "still working" pings, add `still working` to `CLANKER_NTFY_MUTE`.
+While work remains, its ping has the title `update`. When there is doubt, it is a new question. An open question gets the title
+`asks you` again after 30 minutes if a later message repeats it.
+
+If you want fewer pings, add `: update` to `CLANKER_NTFY_MUTE`. For one session only, add its name: `my-app-cc: update`.
+Before 2026-12-25, a rule selected which of these messages were important. It kept 810 messages silent in 24 hours,
+and "it is live now" was one of them.
+
+## New sign-ins
+
+Each new sign-in to the dashboard sends one ping with high priority: `clanker: new sign-in`. It names the account, the browser,
+the system, the country and the address (the last two only behind Cloudflare). A tap opens the sign-out choices of the page.
+The ping uses the same database, so it is tried again until the server accepts it. A sign-in that fails sends no ping.
+To stop these pings, add `new sign-in` to `CLANKER_NTFY_MUTE`.
 
 ## agy sessions
 
@@ -106,7 +125,7 @@ Web push needs a server of your own with `web-push-public-key`, `web-push-privat
 4. Open the page again at least one time in 55 days. The server removes a device that did not open it for 60 days.
 
 For the ntfy app on an iPhone, the wakes are kept for questions and answers: after 150 pings in a day (UTC), the
-"still working" pings do not wake that app (`UPDATE_WAKES` in `lib/serve.py`). They are in its list, and all other
+"update" pings do not wake that app (`UPDATE_WAKES` in `lib/serve.py`). They are in its list, and all other
 devices get them immediately.
 
 ## A ping is missing
@@ -118,8 +137,8 @@ devices get them immediately.
    python3 lib/pingledger.py clanker-cc
    ```
 
-2. If the status is `skip`, the rule selected silence. Change `needs_you` or `asks` in `lib/turns.py`,
-   and add the message to `tests/test_turns.py`.
+2. If the status is `skip`, the row tells you which of the silent events it was. If a question has the title `update`,
+   change `needs_you` or `asks` in `lib/turns.py`, and add the message to `tests/test_turns.py`.
 3. If the status is `due`, the ntfy server did not accept the ping. Read the dashboard log.
 4. If there is no row, the watchdog raises the alert `pings-missed` and sends a ping.
 

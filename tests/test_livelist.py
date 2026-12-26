@@ -99,9 +99,11 @@ def test_a_page_hears_a_change_at_once_and_nothing_while_nothing_changes(monkeyp
         app.router.add_get("/ws/sessions", serve.handle_list)
         async with TestClient(TestServer(app)) as c:
             one = await c.ws_connect("/ws/sessions")
+            assert await one.receive_json(timeout=5) == {"build": serve.webpage.build_id()}
             first = await one.receive_json(timeout=5)
             assert first["all"].keys() == {"a", "b"} and first["top"] == {"accounts": False}
             two = await c.ws_connect("/ws/sessions")
+            assert "build" in await two.receive_json(timeout=5)
             assert (await two.receive_json(timeout=5))["all"] == first["all"]
             cards[1]["state"] = "working"
             serve._list_touch()

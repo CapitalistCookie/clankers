@@ -5,6 +5,8 @@
   <span>sys</span>
 </button>
 
+<button type="button" class="new-version" id="new-version" onclick="loadNewPage()" title="Your text and the open session stay">New version</button>
+
 <!-- Native System Monitor overlay -->
 <div class="sysmon-overlay" id="sysmon-overlay" role="dialog" aria-modal="true" aria-label="System Monitor">
   <div class="sysmon-header">
@@ -164,6 +166,17 @@
     </div>
   </div>
 </div>
+
+<!-- Sign out (lib/signin.py); a device that is not the user's: foreign.js -->
+<dialog id="signout" class="signout" aria-labelledby="signout-h">
+  <form method="post" action="/auth/logout" onsubmit="signOut(event)">
+    <h3 id="signout-h">Sign out</h3>
+    <button name="how" value="out"><b>Sign out</b><span>This browser. Your drafts and settings stay in it.</span></button>
+    <button name="how" value="erase"><b>Sign out and erase</b><span>For a device that is not yours: also removes all that this site, and each site that you opened from it, keep in this browser.</span></button>
+    <button name="how" value="others"><b>Sign out all other devices</b><span>You stay signed in here.</span></button>
+    <button type="button" class="cancel" onclick="closeSignOut()">Close</button>
+  </form>
+</dialog>
 
 <!-- Tiled View (tiled.js) -->
 <div class="tiled-overlay" id="tiled-overlay" role="dialog" aria-modal="true" aria-label="Tiled View">

@@ -54,7 +54,7 @@ def _claude_dir():
 # agent-resume-surface.sh, subagent-resume-detect.py, prompt-check.sh and
 # status-stale-nudge.sh were unwired, then removed (git history keeps them).
 REPO_RUN = [
-    "session-start.sh", "session-end.sh", "skill-tracker.sh",
+    "session-start.sh", "session-end.sh", "session-temp.py", "skill-tracker.sh",
     "subagent-tier-gate.py",
 ]
 
