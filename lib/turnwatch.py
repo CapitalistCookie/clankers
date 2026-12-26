@@ -260,7 +260,7 @@ def _asked_before(st, text, now, remind=REMIND_SECS):
     return False
 
 
-def decide(turn, st, status, now):
+def decide(turn, st, status, now, status_at=None):
     """(verdict, reason, what, ask): verdict "ping", "skip" or "wait" (ask again next tick).
 
     Every message that ends a turn is a ping; the case only selects its title. Until
@@ -272,7 +272,8 @@ def decide(turn, st, status, now):
 
     `status`: the registry's word for the session now ("busy" also means that agents run,
     "shell" that a background command does), None when it has ended.
-    `what`: "finished", "answered" (work goes on), "update" (a wake, work goes on),
+    `status_at`: optional epoch seconds when `status` was last updated.
+    `what`: "finished", "answered" (work goes on), "milestone", "update" (a wake, work goes on),
     "question", "limit", "error"."""
     if turn["by"] == "interrupt":
         return "skip", "the operator interrupted it", None, None
@@ -287,15 +288,30 @@ def decide(turn, st, status, now):
             return "skip", "the same error again", None, None
         _remember(st, turn["text"], now)
         return "ping", turn["err"], turn["err"], None
-    ask = turns.asks(turn["text"]) or turns.needs_you(turn["text"])
+    tag = turns.structured_tag(turn["text"])
+    ask = (tag[1] if tag and tag[0] == "question"
+           else (turns.asks(turn["text"]) or turns.needs_you(turn["text"])))
+    if tag and tag[0] == "milestone" and not ask:
+        return "ping", "milestone", "milestone", tag[1]
     news = bool(ask) and (turn["human"] or not _asked_before(st, ask, now))
     if status == "busy" and not (news or went_on or turn["agents"]) and age < STATUS_LAG_SECS:
         return "wait", "is it at rest, or do agents run?", None, None
-    running = went_on or bool(turn["agents"]) or status not in ("idle", "waiting", None)
+    if status == "shell" and not went_on and not turn["agents"]:
+        if turn["human"]:
+            shell_busy = not (status_at is not None and status_at < turn["t"] - 2)
+        else:
+            if not turn["text"].strip():
+                return "skip", "it wrote no message, and its work goes on", None, None
+            shell_busy = False
+    else:
+        shell_busy = status not in ("idle", "waiting", None)
+    running = went_on or bool(turn["agents"]) or shell_busy
+    done_note = tag[1] if (tag and tag[0] == "done" and not running and not ask) else ask
     if turn["human"]:
         if ask:
             _remember(st, ask, now)
-        return "ping", "the operator's message is answered", "question" if ask else "answered" if running else "finished", ask
+        return ("ping", "the operator's message is answered",
+                "question" if ask else "answered" if running else "finished", done_note)
     if news:
         _remember(st, ask, now)
         return "ping", "it needs the operator", "question", ask
@@ -305,7 +321,7 @@ def decide(turn, st, status, now):
         return "ping", "a message, and its work goes on", "update", None
     if age < SETTLE_SECS:
         return "wait", "settling", None, None
-    return "ping", "all work is over", "question" if ask else "finished", ask
+    return "ping", "all work is over", "question" if ask else "finished", done_note
 
 
 def _remember(st, text, now):

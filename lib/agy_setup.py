@@ -55,7 +55,8 @@ GPU_GATE = "gpu-vm-guard.py"
 HOOK_FILES = ["hooks/agy-hook.py", "hooks/session-start.sh", "hooks/session-temp.py", "hooks/context-gauge.py",
               "hooks/subagent-tier-gate.py"] + ["hooks/harness/" + n for n in (
     "pretooluse-bash-dispatch.sh", "gpu-vm-guard.py", "pre-commit-verification.sh", "ssh-tunnel-port-guard.py",
-    "tmux-server-guard.py", "watch-gate.py", "subagent-delivery-gate.py", "pareto-gate.py", "iron-law-check.sh", "last-assistant-msg.py",
+    "tmux-server-guard.py", "daemon-shell-guard.py", "watch-gate.py", "subagent-delivery-gate.py", "pareto-gate.py",
+    "turn-structure-gate.py", "iron-law-check.sh", "last-assistant-msg.py",
     "closure-claim-verifier.sh", "post-build-review-reminder.sh", "governance-gates-autorun.sh", "session-notice.py")]
 
 

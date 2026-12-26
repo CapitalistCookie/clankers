@@ -634,7 +634,7 @@ def test_pane_state_ignores_a_payload_from_an_older_pane_with_the_same_id():
     ({"agent_state": "idle"}, "waiting"),
     ({"agent_state": "working"}, "working"),
     ({"agent_state": "tool_use"}, "working"),
-    ({"agent_state": "reviewing"}, "working"),
+    ({"agent_state": "reviewing"}, "waiting"),
     ({"agent_state": "initializing"}, "starting"),
     ({"agent_state": "authenticating"}, "decision"),
     ({"agent_state": "error"}, "error"),
@@ -1278,3 +1278,34 @@ def test_authenticating_and_confirm_fallback_and_tail_boundary(tmp_path):
     _write_agy_state(tmp_path, 20, {"agent_state": "idle", "conversation_id": "c-big"})
     r = _row_from_poll(tmp_path, 20)
     assert (r["state"], r["detail"]) == ("done", "Tail entry parsed cleanly.")
+
+
+def test_reviewing_state_reads_turn_and_sets_review_substate(tmp_path):
+    # 1. reviewing + finished plan -> state="done", substate="review"
+    _write_agy_transcript(tmp_path, "c-rev-done", [
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "draft plan"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+         "content": "Implementation plan is ready for review."},
+    ])
+    _write_agy_state(tmp_path, 31, {"agent_state": "reviewing", "conversation_id": "c-rev-done"})
+    r1 = _row_from_poll(tmp_path, 31)
+    assert (r1["state"], r1["substate"], r1["detail"]) == (
+        "done", "review", "Implementation plan is ready for review."
+    )
+
+    # 2. reviewing without transcript yet -> state="waiting", substate="review"
+    _write_agy_state(tmp_path, 32, {"agent_state": "reviewing", "conversation_id": "c-rev-missing"})
+    r2 = _row_from_poll(tmp_path, 32)
+    assert (r2["state"], r2["substate"]) == ("waiting", "review")
+
+    # 3. reviewing + explicit NEEDS-YOU or question -> state="waiting", substate="question"
+    _write_agy_transcript(tmp_path, "c-rev-ask", [
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "draft plan"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+         "content": "NEEDS-YOU: Approve Option 1 or Option 2"},
+    ])
+    _write_agy_state(tmp_path, 33, {"agent_state": "reviewing", "conversation_id": "c-rev-ask"})
+    r3 = _row_from_poll(tmp_path, 33)
+    assert (r3["state"], r3["substate"], r3["detail"]) == (
+        "waiting", "question", "Approve Option 1 or Option 2"
+    )

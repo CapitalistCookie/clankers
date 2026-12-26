@@ -73,6 +73,10 @@ def agy(tmp_path):
 def test_a_command_goes_through_the_gates(agy):
     got = agy.run("tmux kill-server")
     assert got["decision"] == "deny" and "kill-server" in got["reason"]
+    bg = agy.run("uvicorn app:app --port 8000 &")
+    assert bg["decision"] == "deny" and "systemd-run --user" in bg["reason"]
+    assert agy.run("systemd-run --user --unit=demo-dev uvicorn app:app") is None
+    assert agy.run("python3 -m http.server 18123 & p=$!; kill $p") is None
     assert agy.run("ls -la") is None and agy.run("tmux -S /tmp/mine.sock kill-server") is None
     assert agy.run("python3 train.py") is None          # gate 1, check-compute.sh, is not installed: skipped, no error
     assert agy.errors() == []
@@ -146,6 +150,16 @@ def test_evidence_in_the_output_of_a_tool_is_enough(agy):
     agy.record("GENERIC", content="To github.com:x/y\n   1..2  main -> main\n")
     agy.record("PLANNER_RESPONSE", content="The change is pushed to origin.")
     assert agy("Stop", terminationReason="NO_TOOL_CALL") is None
+
+
+def test_turn_structure_gate_catches_buried_question_on_agy(agy):
+    agy.record(
+        "PLANNER_RESPONSE",
+        source="MODEL",
+        content="Should I deploy this migration now?\n- step 1\n- step 2\n- step 3\n- step 4.",
+    )
+    got = agy("Stop", terminationReason="NO_TOOL_CALL")
+    assert got["decision"] == "continue" and "buried operator question" in got["reason"]
 
 
 def test_the_brief_at_a_start_a_resume_and_a_compaction(agy):

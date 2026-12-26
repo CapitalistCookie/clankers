@@ -88,6 +88,8 @@ no_gate() {
     case "$INPUT" in
         *'\u'*|*gpu-train*) return 1 ;;                # \u: a letter of a word may hide in it
         *scp*|*sftp*|*rsync*) [[ -z $COPY_GUARD ]] || return 1 ;;&                         # gate 6
+        *vite*|*next*|*uvicorn*|*gunicorn*|*http.server*|*socat*|*tailscale*)
+            [[ $INPUT != *'&'* && $INPUT != *'"run_in_background":'*'true'* && $INPUT != *'"IsDaemon":'*'true'* ]] || return 1 ;;& # gate 7
         *python*|*commit*|*ssh*|*tmux*) ;;
         *) return 0 ;;
     esac
@@ -96,7 +98,7 @@ no_gate() {
         [[ ! $INPUT =~ $re ]] || return 1
     fi
     [[ $INPUT != *git*commit* ]] || return 1                                              # gate 3
-    [[ $INPUT != *ssh* || $INPUT != *-[LD]* ]] || return 1                                # gate 4
+    [[ $INPUT != *ssh* || ( $INPUT != *-[LDNR]* && $INPUT != *-f*[NLR]* && $INPUT != *-v*[NLR]* && $INPUT != *-[46]*[NLR]* ) ]] || return 1 # gates 4 & 7
     [[ $INPUT != *tmux* ]] || return 1                                                    # gate 5
 }
 proved() {
@@ -322,6 +324,20 @@ fi
 if [[ -n "$COPY_GUARD" && ( "$CMD" == *scp* || "$CMD" == *sftp* || "$CMD" == *rsync* ) ]]; then
     run_gate copy-guard 5 python3 -S "$COPY_GUARD"
 fi
+
+# 7. daemon-shell-guard (deny) — standing dev server / port forwarder launched as a raw background subshell
+#    instead of systemd-run --user (global rule 22).
+re_ssh_bg='(^|[[:space:];&|()])ssh[[:space:]][^;&|]*-[fnTtvq46AaCgKkMsVXxYy]*[NLR]([[:space:]0-9:]|$)'
+case "$CMD" in
+    *vite*|*next*|*uvicorn*|*gunicorn*|*http.server*|*socat*|*tailscale*)
+        if [[ "$CMD" == *'&'* || "$INPUT" == *'"run_in_background":'*'true'* || "$INPUT" == *'"IsDaemon":'*'true'* ]]; then
+            run_gate daemon-shell-guard 5 python3 -S "$H/daemon-shell-guard.py"
+        fi ;;
+    *ssh*)
+        if [[ ( "$CMD" == *'&'* || "$INPUT" == *'"run_in_background":'*'true'* || "$INPUT" == *'"IsDaemon":'*'true'* ) && "$CMD" =~ $re_ssh_bg ]]; then
+            run_gate daemon-shell-guard 5 python3 -S "$H/daemon-shell-guard.py"
+        fi ;;
+esac
 
 # ── merged advisory emit ────────────────────────────────────────────────────────
 if (( ${#CTX[@]} > 0 || ${#SYS[@]} > 0 )); then

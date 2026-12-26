@@ -327,3 +327,14 @@ def test_no_distributed_hook_imports_repo_lib():
             if os.path.exists(src) and pat.search(open(src, errors="ignore").read()):
                 offenders.append(os.path.relpath(src, synccmd.REPO_ROOT))
     assert offenders == []
+
+
+def test_is_managed_and_new_harness_selftests():
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _mk_repo(tmp)
+        claude = os.path.join(tmp, "claude")
+        assert synccmd.is_managed(claude) is False
+        assert synccmd.apply(repo, claude) == 0
+        assert synccmd.is_managed(claude) is True
+    for name in ("daemon-shell-guard.py", "turn-structure-gate.py"):
+        assert synccmd._selftest(os.path.join(synccmd.REPO_ROOT, "hooks", "harness", name)) is True

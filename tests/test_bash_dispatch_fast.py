@@ -12,7 +12,10 @@ OK = json.dumps({"session_id": "s", "tool_name": "Bash", "tool_input": {"command
                 ensure_ascii=False, separators=(",", ":"))
 
 
-GATES = ("check-compute.sh", "gpu-vm-guard.py", "pre-commit-verification.sh", "ssh-tunnel-port-guard.py", "tmux-server-guard.py")
+GATES = (
+    "check-compute.sh", "gpu-vm-guard.py", "pre-commit-verification.sh",
+    "ssh-tunnel-port-guard.py", "tmux-server-guard.py", "daemon-shell-guard.py",
+)
 
 
 def call(payload, tmp_path, answer="exit 0", **more):
@@ -58,7 +61,8 @@ def test_a_payload_that_jq_refuses_is_blocked(payload, tmp_path):
     ("git commit -m x", "pre"), ("git -C /x -c a=b commit;", "pre"), ("a\ngit commit\nb", "pre"), ("(git-commit)", "pre"), ("git é commit", ""),
     ("git log -1 | grep commitment", ""), ("git push; echo commit", ""),
     ("ssh -N -L 1:a:2 h", "ssh"), ("ssh -D9 h", "ssh"), ("ssh h", ""), ("ssh h -L", ""), ("tmux ls", "tmux"), ('echo "tmux" \\ é', "tmux"),
-    ("gpu-train python x.py; tmux ls", "check gpu tmux")])
+    ("gpu-train python x.py; tmux ls", "check gpu tmux"),
+    ("echo next step", ""), ("npx vite build", ""), ("uvicorn app:app &", "daemon")])
 def test_the_gates_that_a_command_needs_run_with_its_payload(command, gates, tmp_path):
     p = bash(command)
     r = call(p, tmp_path)

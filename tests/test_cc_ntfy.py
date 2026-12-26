@@ -9,9 +9,11 @@ does. The record shapes below are copied from Claude Code 2.1.354.
 `CcNotifier.tick` runs whole, with its thread and a fake clock. No tmux, no network.
 """
 import asyncio
+import atexit
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,7 +24,9 @@ from datetime import datetime, timezone
 import pytest
 
 _OLD_DATA = os.environ.get("CLANKER_DATA")
-os.environ["CLANKER_DATA"] = tempfile.mkdtemp(prefix="clk-ccntfy-test-")
+_IMPORT_TMP = tempfile.mkdtemp(prefix="clk-ccntfy-test-")
+atexit.register(shutil.rmtree, _IMPORT_TMP, True)
+os.environ["CLANKER_DATA"] = _IMPORT_TMP
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 import pingledger  # noqa: E402
 import serve  # noqa: E402
@@ -248,18 +252,23 @@ def test_a_question_carries_its_text_and_high_priority(cc):
 def test_the_card_asks_too_while_other_work_goes_on(cc, monkeypatch):
     monkeypatch.setenv("CLANKER_DATA", os.path.dirname(cc.db))
     cards = lambda: {c["session"]: (c["state"], c["substate"], c["detail"])
-                     for c in serve._collect_local_status()[0] if c["session"] in ("q1", "q2", "w1")}
+                     for c in serve._collect_local_status()[0] if c["session"] in ("q1", "q2", "w1", "w2")}
     monkeypatch.setattr(serve.claude_registry, "read_all", lambda *a: cc.registry())
     monkeypatch.setattr(serve, "account_fields", lambda *a, **k: {})
     q = cc.session("q1").status("busy", 1).human(1).background(3).say(5, "Built. Shall I deploy it?").status("shell", 5)
     cc.session("q2", pane=False).status("busy", 1).human(1).say(5, "Which one do you want?", agents=1)
     cc.session("w1").status("busy", 1).human(1).background(3).say(5, "Started it.").status("shell", 5)
+    cc.session("w2").status("busy", 1).human(1).say(5, "Agents running.", agents=1).status("busy", 5)
     cc.tick(6)
-    asks = ("waiting", "question", "Shall I deploy it?")
     monkeypatch.setattr(serve, "paneless_sessions", lambda reg, matched, annotate: [
         {"session": r["name"], "state": serve.record_state(r), "substate": "", "detail": "", **annotate(r)}
         for r in reg if not r.get("pane_id")])
-    assert cards() == {"q1": asks, "q2": ("waiting", "question", "Which one do you want?"), "w1": ("working", "", "")}
+    assert cards() == {
+        "q1": ("waiting", "shells", "Shall I deploy it?"),
+        "q2": ("waiting", "question", "Which one do you want?"),
+        "w1": ("done", "shells", "Started it."),
+        "w2": ("working", "", ""),
+    }
     q.human(20, "yes").status("busy", 20)                   # answered: it works again, on the next tick
     cc.tick(21)
     assert cards()["q1"] == ("working", "", "")
@@ -277,7 +286,7 @@ def test_a_session_without_a_pane_tells_why_it_rests(cc):
 def test_a_tap_on_a_ping_opens_its_session(cc, monkeypatch):
     links = []
 
-    async def send(http, title, prio, tags, body, now, muted_until, agent="cc", click=None):
+    async def send(http, title, prio, tags, body, now, muted_until, agent="cc", click=None, **kw):
         links.append((title, click))
         return True, muted_until
 
@@ -316,26 +325,26 @@ def test_the_link_goes_out_as_ntfys_click_header(monkeypatch):
         assert asyncio.run(serve._send_ntfy(Http(), "t", "high", "x", "b", 0, 0, click=click))[0]
     assert seen[0]["Click"] == "https://dash.example/#s=a" and "Click" not in seen[1]
     assert asyncio.run(serve._send_ntfy(Http(), "t", "high", "x", "b", 0, 0, wake=False))[0]
-    assert seen[2]["UnifiedPush"] == "1" and "UnifiedPush" not in seen[0]
+    assert seen[2]["Firebase"] == "no" and "Firebase" not in seen[0] and "UnifiedPush" not in seen[2]
 
 
 def test_updates_leave_the_wakes_of_an_iphone_to_the_questions(cc, monkeypatch):
     # ntfy.sh wakes the iPhone app 250 times a day at most
     wakes = []
 
-    async def send(http, title, prio, tags, body, now, muted, agent="cc", click=None, wake=True):
+    async def send(http, title, prio, tags, body, now, muted, agent="cc", click=None, wake=True, **kw):
         wakes.append((title, wake))
         return True, muted
 
     monkeypatch.setattr(serve, "_send_ntfy", send)
     monkeypatch.setattr(serve, "UPDATE_WAKES", 1)
-    a = cc.session("a").status("shell", 1).task(1).say(3, "One.")
+    a = cc.session("a").status("busy", 1).task(1).say(3, "One.", agents=1)
     cc.tick(4)
-    cc.session("b").status("shell", 201).task(201).say(203, "Two.")
+    cc.session("b").status("busy", 201).task(201).say(203, "Two.", agents=1)
     cc.tick(204)
-    a.task(430).say(432, "May I delete volume B?")
+    a.task(430).say(432, "May I delete volume B?", agents=1)
     cc.tick(434)
-    assert wakes == [("a: update", True), ("b: update", False), ("a: asks you", True)]
+    assert wakes == [("a: update", False), ("b: update", False), ("a: asks you", True)]
 
 
 def test_the_same_answer_twice_is_two_pings(cc):
@@ -378,10 +387,10 @@ def test_an_interrupted_turn_is_silent(cc):
 
 
 def test_a_local_command_is_no_turn_of_the_operator(cc):
-    s = cc.session("a1").status("shell", 1)
+    s = cc.session("a1").status("busy", 1)
     s.line(1, type="user", message={"role": "user", "content": "<command-name>/model</command-name>"})
     s.line(1, type="user", message={"role": "user", "content": "<local-command-stdout>Set model</local-command-stdout>"})
-    s.task(5).say(6, "Still running.").status("shell", 6)
+    s.task(5).say(6, "Still running.", agents=1).status("busy", 6)
     cc.until(7, 40)
     assert cc.titles() == ["a1: update"]                    # not "answered"
 
@@ -414,7 +423,7 @@ def test_an_api_error_and_a_usage_limit_ping(cc):
     cc.tick(4)
     assert sorted(cc.posted) == [
         ("e1: erroring", "high", "rotating_light", "API Error: 529 overloaded"),
-        ("l1: usage limit hit", "default", "hourglass_flowing_sand", "You've hit your weekly limit · resets 12am (UTC)")]
+        ("l1: usage limit hit", "high", "hourglass_flowing_sand", "You've hit your weekly limit · resets 12am (UTC)")]
 
 
 def test_the_same_limit_at_every_wake_pings_once(cc):
@@ -431,14 +440,14 @@ def test_every_message_of_a_session_that_works_by_itself_pings_at_once(cc):
     # 2026-12-25: "it messaged me in the chat and nothing came". 810 messages of that day were silent.
     said = ["**The clear railing glass is live since 02:30 UTC.**\n\nAll files match.\n\n- Next: the headset pictures, at 07:00.",
             "The packer found the cause.\n\nThe fix is in testing.", "Go-live is planned for 03:05."]
-    s = cc.session("w1").status("shell", 1)
+    s = cc.session("w1").status("busy", 1)
     for i, text in enumerate(said):
         at = 10 + 60 * i
-        s.status("busy", at).task(at).say(at + 2, text).status("shell", at + 2)
+        s.status("busy", at).task(at).say(at + 2, text, agents=1)
         cc.tick(at + 3)
         assert len(cc.posted) == i + 1                      # on the next look, not minutes later
         cc.until(at + 6, at + 50)
-    assert cc.posted == [("w1: update", "default", "hammer_and_wrench", b) for b in (
+    assert cc.posted == [("w1: update", "low", "hammer_and_wrench", b) for b in (
         "The clear railing glass is live since 02:30 UTC.\nNext: the headset pictures, at 07:00.",
         "The packer found the cause.\nThe fix is in testing.", "Go-live is planned for 03:05.")]
     cc.until(200, 5000, 100)
@@ -450,7 +459,7 @@ def test_messages_that_follow_each_other_at_once_all_arrive(cc):
     for at in (1, 3, 5):
         s.task(at).say(at + 1, f"Part {at} is in.", agents=1)
     cc.tick(7)
-    assert cc.posted == [("w1: update", "default", "hammer_and_wrench", "Part 1 is in.\nPart 3 is in.\nPart 5 is in.")]
+    assert cc.posted == [("w1: update", "low", "hammer_and_wrench", "Part 1 is in.\nPart 3 is in.\nPart 5 is in.")]
 
 
 def test_a_wake_that_needs_the_operator_pings_once_per_question(cc):
@@ -471,15 +480,15 @@ def test_a_wake_that_needs_the_operator_pings_once_per_question(cc):
 
 
 def test_a_message_that_came_while_the_dashboard_was_down_pings_and_updates_can_be_muted(cc, monkeypatch):
-    s = cc.session("w1").status("shell", 1)
+    s = cc.session("w1").status("busy", 1)
     cc.tick(2)
-    s.task(10).say(12, "One.")                              # nobody looks
+    s.task(10).say(12, "One.", agents=1)                    # nobody looks
     cc.start(100)
     cc.tick(101)
-    assert cc.posted == [("w1: update", "default", "hammer_and_wrench", "One.")]
+    assert cc.posted == [("w1: update", "low", "hammer_and_wrench", "One.")]
     monkeypatch.setenv("CLANKER_NTFY_MUTE", ": update")
-    s.task(200).say(202, "Two.")
-    s.task(210).say(212, "May I delete volume B?")
+    s.task(200).say(202, "Two.", agents=1)
+    s.task(210).say(212, "May I delete volume B?", agents=1)
     cc.tick(213)
     assert cc.titles()[1:] == ["w1: asks you"] and [r["status"] for r in cc.rows()] == ["sent", "dropped", "sent"]
 
@@ -629,7 +638,7 @@ def test_many_at_once_are_one_ping(cc):
     assert cc.titles() == ["6 sessions need you"] and "m5 finished — your turn: done 5" in cc.posted[0][3]
     assert [r["status"] for r in cc.rows()] == ["sent"] * 6
     for i in range(5):
-        cc.session(f"n{i}").status("shell", 10).task(10).say(12, f"part {i}")
+        cc.session(f"n{i}").status("busy", 10).task(10).say(12, f"part {i}", agents=1)
     cc.tick(13)
     assert cc.titles()[1:] == ["5 sessions have news"]
 
@@ -1042,3 +1051,150 @@ def test_without_a_topic_nothing_leaves_the_box(monkeypatch):
     monkeypatch.setattr(serve, "NTFY_TOPIC", "")
     http = types.SimpleNamespace(post=lambda *a, **k: pytest.fail("a post without a topic"))
     assert asyncio.run(serve._post_ntfy(http, "t", "3", "x", "body", 100, 0, agent="agy")) == (False, 0)
+
+
+# ── Notify v2: standing shell settling, structured markers, seq_id & auto-clear ──
+
+def test_standing_shell_settles_to_finished_for_human_and_autonomous_wakes(cc):
+    # 1. Human turn when shell was ALREADY standing (status_at < turn["t"] - 2) -> finished
+    h = cc.session("stand").status("shell", 1)
+    h.human(10, "fix typo").say(15, "Fixed the typo.")       # statusUpdatedAt stayed at t=1
+    cc.tick(16)
+    assert cc.posted == [("stand finished — your turn", "default", "robot", "Fixed the typo.")]
+
+    # 2. Autonomous wake when status == "shell" and agents == 0:
+    #    - If another wake arrives within SETTLE_SECS (12s), first wake emits "update"
+    #    - Once no new turn starts for SETTLE_SECS (12s), final wake settles to "finished"!
+    cc.posted.clear()
+    w = cc.session("daemon").status("shell", 20)
+    w.task(25, "b1").say(27, "First check done.").status("shell", 27)
+    cc.tick(30)
+    assert cc.posted == []                                   # settling (< 12s)
+    w.task(33, "b2").say(35, "All checks complete.").status("shell", 35)
+    cc.tick(36)
+    assert cc.posted == [("daemon: update", "low", "hammer_and_wrench", "First check done.")]
+    cc.tick(40)
+    assert len(cc.posted) == 1                               # second wake still settling (< 12s)
+    cc.tick(48)                                              # 48 - 35.4 >= 12s -> settles to finished!
+    assert cc.posted[1:] == [("daemon finished — your turn", "default", "robot", "All checks complete.")]
+
+
+def test_structured_markers_milestone_needs_you_and_done_in_notifiers(cc):
+    # MILESTONE chimes at T3 default ("rocket") even when running == True on a wake turn!
+    s = cc.session("m1").status("busy", 1)
+    s.task(2).say(4, "Indexed shard 1.\nMILESTONE: Phase 1 indexing complete\nStarting Phase 2.", agents=2)
+    cc.tick(5)
+    assert cc.posted == [("m1: milestone", "default", "rocket", "Phase 1 indexing complete")]
+
+    # NEEDS-YOU chimes at T2 high ("question") even without a trailing '?'
+    cc.posted.clear()
+    s.task(10).say(12, "Prepared rollout.\nNEEDS-YOU: Approve prod cutover on slot a1", agents=1)
+    cc.tick(13)
+    assert cc.posted == [("m1: asks you", "high", "question", "Approve prod cutover on slot a1")]
+
+    # DONE uses the DONE summary when settled / not running
+    cc.posted.clear()
+    d = cc.session("d1").human(20).say(22, "Cleaned up temp dir.\nDONE: Notify v2 deployed\nExtra footer.").status("idle", 22)
+    cc.tick(23)
+    assert cc.posted == [("d1 finished — your turn", "default", "robot", "Notify v2 deployed")] and d
+
+
+def test_unconfirmed_turn_schedules_watcher_again_timers(cc):
+    s = cc.session("u1").status("idle", 1).human(1).say(3, "No turn_duration yet.", end=False)
+    s.line(3.2, type="system", subtype="stop_hook_summary", hookCount=1)
+    cc.tick(4)
+    w = cc.notifier.watcher
+    # Scheduled for end["stopped"] + STOPPED_SECS (3.2 + 4.0 = 7.2), well before UNCONFIRMED_SECS (23.0)
+    assert pytest.approx(w.again[s.sid], abs=0.2) == T0 + 7.2
+
+
+def test_pingledger_v2_migration_due_v2_and_auto_clear_lifecycle(tmp_path):
+    import sqlite3
+    import ccpings
+
+    # 1. Legacy v1 database migration test (no seq_id/topic_kind columns, no active_seqs/clears)
+    db_path = str(tmp_path / "legacy.db")
+    raw = sqlite3.connect(db_path)
+    raw.executescript("""
+        CREATE TABLE turns (
+          key TEXT PRIMARY KEY, sid TEXT, name TEXT, t_end REAL, by TEXT, status TEXT, reason TEXT,
+          title TEXT, prio TEXT, tags TEXT, body TEXT, decided_at REAL, due_at REAL,
+          tries INTEGER DEFAULT 0, sent_at REAL);
+        CREATE TABLE readers (path TEXT PRIMARY KEY, sid TEXT, name TEXT, state TEXT, seen REAL);
+        CREATE TABLE meta (k TEXT PRIMARY KEY, v REAL);
+        INSERT INTO turns (key, sid, name, t_end, by, status, reason, title, prio, tags, body, decided_at, due_at)
+        VALUES ('old-1', 's-old', 'old', 10.0, 'human', 'due', 'ok', 'old finished — your turn', 'default', 'robot', 'hi', 10.0, 10.0);
+    """)
+    raw.close()
+
+    led = pingledger.Ledger(db_path, now=100.0)
+    cols = {r["name"] for r in led.db.execute("PRAGMA table_info(turns)")}
+    assert {"seq_id", "topic_kind"} <= cols
+    assert led.due(100.0) == [("old finished — your turn", "default", "robot", "hi", ["old-1"])]
+    assert led.due_v2(100.0) == [("old finished — your turn", "default", "robot", "hi", ["old-1"], None, "sessions")]
+    led.sent(["old-1"], 100.0)
+
+    # 2. URL-safe seq_slug (handles ':' and '/' in agy sids cleanly)
+    sid = "agy:conv/123:abc"
+    slug = ccpings.seq_slug(sid)
+    assert len(slug) == 16 and slug.isalnum() and ":" not in slug and "/" not in slug
+
+    # 3. update -> milestone / finished supersedes & deletes active upd-<slug>
+    r_upd = ccpings.ping_row("k-upd", sid, "p-agy", 110.0, "task", "update", "Step 1", "wake", 110.0)
+    assert r_upd["seq_id"] == f"upd-{slug}" and r_upd["prio"] == "low" and r_upd["topic_kind"] == "sessions"
+    led.commit(sid, "p-agy", None, [r_upd], 110.0)
+    assert led.due_v2(110.0) == [("p-agy: update", "low", "hammer_and_wrench", "Step 1", ["k-upd"], f"upd-{slug}", "sessions")]
+    led.sent(["k-upd"], 110.0)
+    assert led.clears_due(110.0) == []
+
+    r_mile = ccpings.ping_row("k-mile", sid, "p-agy", 120.0, "task", "milestone", "Phase 1", "milestone", 120.0)
+    assert r_mile["seq_id"] == f"mile-{slug}"
+    led.commit(sid, "p-agy", None, [r_mile], 120.0)
+    led.sent(["k-mile"], 120.0)
+    assert led.clears_due(120.0) == [(f"upd-{slug}", "sessions", "delete")]
+    led.clear_done(f"upd-{slug}")
+    assert led.clears_due(120.0) == []
+
+    # 4. question + limit + update cleared/deleted on answered(sid, since)
+    for k, what in (("k-ask", "question"), ("k-lim", "limit"), ("k-upd2", "update")):
+        row = ccpings.ping_row(k, sid, "p-agy", 130.0, "task", what, what, what, 130.0)
+        led.commit(sid, "p-agy", None, [row], 130.0)
+        led.sent([k], 130.0)
+    led.answered(sid, 140.0)
+    got_clears = sorted(led.clears_due(140.0))
+    assert got_clears == [
+        (f"ask-{slug}", "sessions", "clear"),
+        (f"lim-{slug}", "sessions", "clear"),
+        (f"upd-{slug}", "sessions", "delete"),
+    ]
+    for sq, _tk, _act in got_clears:
+        led.clear_done(sq)
+    assert led.clears_due(140.0) == []
+
+    # 5. decision gate-<slug> cleared on dialog_over(sid), plus clear_failed 5-try drop backoff
+    r_gate = ccpings.ping_row("k-gate", sid, "p-agy", 150.0, "dialog", "decision", "Allow?", "dialog", 150.0)
+    assert r_gate["seq_id"] == f"gate-{slug}"
+    led.commit(sid, "p-agy", None, [r_gate], 150.0)
+    led.sent(["k-gate"], 150.0)
+    led.dialog_over(sid)
+    assert led.clears_due(150.0) == [(f"gate-{slug}", "sessions", "clear")]
+
+    # Backoff on failures 1..4, dropped on 5th failure
+    t = 150.0
+    for attempt in range(1, 5):
+        led.clear_failed(f"gate-{slug}", t)
+        assert led.clears_due(t) == []                       # backed off
+        t += 35.0
+        assert led.clears_due(t) == [(f"gate-{slug}", "sessions", "clear")]
+    led.clear_failed(f"gate-{slug}", t)                      # 5th try -> dropped!
+    assert led.clears_due(t + 1000.0) == []
+    led.dialog_over(sid)                                     # also removed from active_seqs so never re-queued
+    assert led.clears_due(t + 1000.0) == []
+
+    # 6. ops topic_kind on note_row & aggregation
+    ops = [ccpings.note_row(f"ops-{i}", "ops", f"Alert {i}", "max", "warning", "break", 200.0, topic_kind="ops")
+           for i in range(5)]
+    led.commit(None, None, None, ops, 200.0)
+    agg = led.due_v2(200.0)
+    assert len(agg) == 1 and agg[0][5] is None and agg[0][6] == "ops"
+    led.close()

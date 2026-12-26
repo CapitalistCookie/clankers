@@ -48,7 +48,7 @@ def _build(_files):
     script = "\n;".join(read_web(f"{n}.js") for n in SCRIPTS)
     style = _read(os.path.join(VENDOR, "fonts.css")) + read_web("app.css")
     digest = hashlib.sha256()
-    page_only = [read_web(n) for n in ("first.css", "list.html", "list.js", "live.html", "foreign.js")] + [_read(os.path.join(HERE, "dashboard.py"))]
+    page_only = [read_web(n) for n in ("first.css", "list.html", "list.js", "live.html", "foreign.js", "sw.js")] + [_read(os.path.join(HERE, "dashboard.py"))]
     for text in (script, style, read_web("app.js"), read_web("highlight-worker.js"), read_web("rich.js"), *page_only):
         digest.update(text.encode())
     return digest.hexdigest()[:12], {"page.js": script.encode(), "page.css": style.encode()}

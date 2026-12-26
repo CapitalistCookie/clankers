@@ -70,7 +70,7 @@ DEFAULT_SETTINGS = {"toolPermission": "always-proceed", "artifactReviewPolicy": 
 # agent_state (docs: idle · working · tool_use · reviewing · authenticating ·
 # initializing · error) → clanker's state words (lib/fleet.py). A value outside the
 # map reads as working, never at rest (the serve.py rule for an unknown status).
-STATE = {"idle": "waiting", "working": "working", "tool_use": "working", "reviewing": "working",
+STATE = {"idle": "waiting", "working": "working", "tool_use": "working", "reviewing": "waiting",
          "initializing": "starting", "authenticating": "decision", "error": "error"}
 WAITING_SUBAGENT_STATES = ("waiting", "waiting_for_approval", "needs_approval", "blocked")
 RUNNING_SUBAGENT_STATES = ("running", "working", "in_progress")
@@ -125,7 +125,7 @@ def _source_of(fn):
 #    compacts `subagents` to concise summaries (up to 50 entries, prioritizing active
 #    waiting/running subagents, role[:80], plus running_count/waiting_count), and prints
 #    `<mtime>\t<compact_json>` in the _MARK section.
-# 2. Prints _TMARK, then for every pane where agent_state is idle/error/tool_use OR
+# 2. Prints _TMARK, then for every pane where agent_state is idle/error/tool_use/reviewing OR
 #    tool_confirmation_pending is true, reads the bounded 256 KiB tail of its
 #    transcript.jsonl and emits one rich JSON line per pane (tool_use: only for an
 #    open question form).
@@ -407,7 +407,7 @@ def once(ask):
             out.append(str(int(sig[2])) + "\t" + kept("line", f, sig + (repr(d["said_at"]),), lambda: json.dumps(d, separators=(",", ":"))))
             s = d.get("state") or {}
             if isinstance(s, dict) and d.get("pane"):
-                if s.get("agent_state") in ("idle", "error", "tool_use") or s.get("tool_confirmation_pending"):
+                if s.get("agent_state") in ("idle", "error", "tool_use", "reviewing") or s.get("tool_confirmation_pending"):
                     turns_todo.append((d.get("pane"), s))
         except Exception:
             pass
@@ -896,12 +896,17 @@ def rows(now=None, reads=None, outside=False):
                             substate = "question"
                         elif turn_dict and str(turn_dict.get("status") or "").upper() in ("CANCELED", "CANCELLED"):
                             substate = "canceled"
-                        elif detail.endswith("?"):
+                        elif detail.endswith("?") or (
+                            turns.structured_tag((turn_dict or {}).get("text") if turn_dict else (turn if isinstance(turn, str) else ""))
+                            or (None,)
+                        )[0] == "question":
                             substate = "question"
                     elif state in ("error", "limit"):
                         substate = state
                     if turn_dict and turn_dict.get("pending_user"):
                         pane_unwritten = True
+                if payload.get("agent_state") == "reviewing" and state in ("done", "waiting") and not substate:
+                    substate = "review"
             elif state == "decision":
                 if (payload.get("agent_state") == "authenticating"
                         and not payload.get("tool_confirmation_pending") and waiting_cnt == 0):

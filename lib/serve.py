@@ -7,6 +7,7 @@ import errno
 import hashlib
 import hmac
 import html as _html
+import inspect
 import itertools
 import json
 import logging
@@ -46,7 +47,27 @@ PORT = int(os.environ.get("CLANKER_SERVE_PORT", "8899"))
 BASE_URL = os.environ.get("CLANKER_BASE_URL", "")  # e.g. https://dashboard.eigenstate.app
 NTFY_TOPIC = os.environ.get("CLANKER_NTFY_TOPIC", "")
 NTFY_SERVER = os.environ.get("CLANKER_NTFY_SERVER", "https://ntfy.sh")
+_INIT_NTFY_TOPIC = NTFY_TOPIC
+_INIT_NTFY_SERVER = NTFY_SERVER
 # Access token for a self-hosted/authenticated ntfy server (Bearer). Empty = none.
+
+
+def _effective_ntfy_server():
+    """Resolve ntfy server URL dynamically at call time (Law 9), honoring monkeypatched NTFY_SERVER."""
+    srv = NTFY_SERVER if NTFY_SERVER != _INIT_NTFY_SERVER else (os.environ.get("CLANKER_NTFY_SERVER") or NTFY_SERVER)
+    return (srv or "https://ntfy.sh").rstrip("/")
+
+
+def _effective_ntfy_topic(topic_kind="sessions"):
+    """Resolve ntfy topic dynamically at call time (Law 9), supporting 'sessions' and 'ops' topics."""
+    if topic_kind == "ops":
+        ops = (os.environ.get("CLANKER_NTFY_OPS_TOPIC") or "").strip()
+        if ops:
+            return ops
+        return _effective_ntfy_topic("sessions")
+    if NTFY_TOPIC != _INIT_NTFY_TOPIC:
+        return NTFY_TOPIC
+    return os.environ.get("CLANKER_NTFY_TOPIC") or NTFY_TOPIC
 
 # Auto-detect best bind address
 def _detect_bind_address():
@@ -111,6 +132,7 @@ import claude_registry
 import fswatch
 import livelist
 import webpage
+import webpush
 import pingledger
 import promptbox
 import signin
@@ -279,7 +301,7 @@ async def auth_middleware(request, handler):
     """Only a valid signed session cookie grants access. The cookie is issued
     solely by handle_login_submit after a successful username + password + TOTP
     login. No token bypass, no OAuth, no trusted header."""
-    if (request.path in ("/healthz", "/favicon.ico", "/manifest.webmanifest")
+    if (request.path in ("/healthz", "/favicon.ico", "/manifest.webmanifest", "/sw.js")
             or request.path.startswith("/auth/")
             or request.path.startswith("/vendor/")):
         return await handler(request)
@@ -342,6 +364,31 @@ async def handle_app_icon(request):
     import webapp
     png = await asyncio.to_thread(webapp.icon, request.path.rsplit("/", 1)[1])
     return web.Response(body=png, content_type="image/png")
+
+
+async def handle_sw(request):
+    """GET /sw.js — root-scoped PWA Service Worker for 1-tap Web Push."""
+    return await webpush.handle_sw(request)
+
+
+async def handle_webpush_config(request):
+    """GET /api/webpush/config — VAPID public key + configured ntfy topics."""
+    return await webpush.handle_config(
+        request,
+        server=_effective_ntfy_server(),
+        get_topic=_effective_ntfy_topic,
+        get_token=_get_ntfy_token,
+    )
+
+
+async def handle_webpush_subscribe(request):
+    """POST /api/webpush/subscribe — register browser PushSubscription with ntfy."""
+    return await webpush.handle_subscribe(
+        request,
+        server=_effective_ntfy_server(),
+        get_topic=_effective_ntfy_topic,
+        get_token=_get_ntfy_token,
+    )
 
 
 # ── Login: username + password + TOTP (RFC 6238) ──
@@ -493,7 +540,8 @@ async def _tell_sign_in(request, user, foreign=False):
     title, now = "clanker: new sign-in", time.time()
     key = f"signin:{user}:{now:.3f}"
     row = {"key": key, "sid": key, "name": "sign-in", "t_end": now, "by": "sign-in", "reason": "each new sign-in is a ping",
-           "status": "dropped" if not NTFY_TOPIC or _ntfy_muted(title) else "due", "title": title, "prio": "high", "tags": "key", "decided_at": now,
+           "status": "dropped" if not _effective_ntfy_topic("ops") or _ntfy_muted(title) else "due",
+           "title": title, "prio": "high", "tags": "key", "decided_at": now, "topic_kind": "ops",
            "body": f"{user}: {who}{' (not my device: 1 hour at most)' if foreign else ''}\n"
                    f"Not you? Tap here and select \"Sign out all other devices\". Then: clanker serve-user passwd {user}"}
 
@@ -502,6 +550,7 @@ async def _tell_sign_in(request, user, foreign=False):
             ledger.commit(None, None, None, [row], now)
     try:
         await asyncio.to_thread(put)
+        _notify_wake()
     except Exception as e:                       # the sign-in goes on
         log.error("no ping for the sign-in: %s: %s", type(e).__name__, e)
 
@@ -774,7 +823,7 @@ def _security_headers(request, resp):
         resp.headers["Cache-Control"] = "private, max-age=31536000, immutable"
     elif request.path.startswith("/vendor/"):
         resp.headers["Cache-Control"] = "public, max-age=604800"
-    elif request.path.startswith("/app/"):
+    elif request.path.startswith("/app/") or request.path == "/sw.js":
         resp.headers["Cache-Control"] = "no-cache"
     else:
         resp.headers["Cache-Control"] = "no-store, must-revalidate"
@@ -2015,9 +2064,47 @@ def _asks_meanwhile(rec, state, asked):
     return {"state": "waiting", "substate": "question", "detail": q, "preview": q} if q else {}
 
 
-def _paneless_rest(rec):
+def _shell_rest_override(rec, now, preview=""):
+    """When `rec.get('status') == 'shell'` comes from a standing background shell (e.g. a dev
+    server) while the session's transcript has actually settled at rest for >=12s, surface its
+    true rest state ('done' | 'waiting') with substate='shells' instead of staying 'working'."""
+    if not rec or rec.get("status") != "shell":
+        return None
+    if preview:
+        wsub, _agents, _ = classify_working_state(preview)
+        if wsub in ("subagents", "compacting"):
+            return None
+    status_ms = rec.get("statusUpdatedAt") or 0
+    if (now - status_ms / 1000.0) < 12:
+        return None
+    import turns
+    tp = turns.transcript_path(rec)
+    tp_exists = bool(tp and os.path.isfile(tp))
+    try:
+        mtime_ms = int(os.path.getmtime(tp) * 1000) if tp_exists else 0
+    except OSError:
+        mtime_ms = 0
+        tp_exists = False
+    if status_ms > max(rec.get("promptedAt") or 0, mtime_ms) + 5000:
+        return None
+    why, detail = turns.claude_rest(rec)
+    if why not in ("done", "waiting", "limit", "error"):
+        return None
+    if not tp_exists and (why, detail) == ("waiting", ""):
+        return None
+    return ("done" if why == "done" else "waiting"), "shells", detail
+
+
+def _paneless_rest(rec, now=None):
     """Why a session without a pane is at rest, as rest_state tells it for one in a pane."""
-    if record_state(rec) != "waiting":
+    st = record_state(rec)
+    if st == "working":
+        shell_rest = _shell_rest_override(rec, time.time() if now is None else now)
+        if shell_rest is None:
+            return {}
+        state, substate, detail = shell_rest
+        return {"state": state, "substate": substate, "detail": detail, **({"preview": detail} if detail else {})}
+    if st != "waiting":
         return {}
     state, substate, detail = rest_state("", rec)
     return {"state": state, "substate": substate, "detail": detail, **({"preview": detail} if detail else {})}
@@ -2081,8 +2168,12 @@ def _collect_local_status():
         if state == "waiting":
             state, substate, detail = rest_state(preview, rec)
         elif state == "working":
-            wsub, agents, _ = classify_working_state(preview)
-            substate = "" if wsub == "working" else wsub
+            shell_rest = _shell_rest_override(rec, now_ts, preview)
+            if shell_rest is not None:
+                state, substate, detail = shell_rest
+            else:
+                wsub, agents, _ = classify_working_state(preview)
+                substate = "" if wsub == "working" else wsub
         preview_line, model, ctx, b5h, b7d = _tail_facts(preview)
         changed = ((rec or {}).get("statusUpdatedAt") or 0) / 1000
         sessions.append({
@@ -2109,10 +2200,12 @@ def _collect_local_status():
         })
 
     sessions.extend(paneless_sessions(registry, matched_pids,
-                                      annotate=lambda r: {"project": _project_name(r.get("cwd")),
-                                                          **account_fields(r, sl, ls, env_cache=env_cache),
-                                                          **_paneless_rest(r),
-                                                          **_asks_meanwhile(r, record_state(r), asked)}))
+                                      annotate=lambda r: (lambda pr=_paneless_rest(r, now_ts): {
+                                          "project": _project_name(r.get("cwd")),
+                                          **account_fields(r, sl, ls, env_cache=env_cache),
+                                          **pr,
+                                          **_asks_meanwhile(r, pr.get("state") or record_state(r), asked),
+                                      })()))
     _proc_envs.clear()
     _proc_envs.update({(r["pid"], r.get("procStart")): (True, {k: v for k, v in env_cache[r["pid"]][1].items() if k in _ENV_KEYS})
                        for r in registry if env_cache.get(r["pid"], (False,))[0]})
@@ -2149,7 +2242,7 @@ async def _status(max_age=4.0):
 
         usage_rows = account_usage(sl, sessions) + agy_usage
         sessions.extend(agy_sessions)
-        result = {"sessions": sessions, "ntfy_configured": bool(NTFY_TOPIC),
+        result = {"sessions": sessions, "ntfy_configured": bool(_effective_ntfy_topic()),
                   "accounts": acct_enabled, "account_usage": usage_rows,
                   "unreachable": agy_down}
         _status_cache.set(result)
@@ -4450,11 +4543,15 @@ def _session_link(name=None):
     return BASE_URL.rstrip("/") + (f"/#s={quote(name, safe='')}" if name else "/")
 
 
-async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, agent="cc", click=None, wake=True):
+async def _post_ntfy(
+    http, title, priority, tags, body, now, muted_until,
+    *, agent="cc", click=None, wake=True, seq_id=None, topic_kind="sessions",
+):
     """POST one ntfy message. Returns (delivered, muted_until) — 'delivered'
     only on a 200 (evidence, never assumption); a 429 arms the 30-min mute. Without a topic nothing
     leaves: the default server is the public one."""
-    if not NTFY_TOPIC:
+    topic = _effective_ntfy_topic(topic_kind)
+    if not topic:
         return False, muted_until
     if _ntfy_muted(title, agent=agent):
         log.info("Muted (%s): %s", agent, title)
@@ -4462,14 +4559,17 @@ async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, age
     headers = {"Title": title, "Priority": priority, "Tags": tags}
     if click:
         headers["Click"] = click
+    if seq_id:
+        headers["X-Sequence-ID"] = str(seq_id)
     if not wake:
-        headers["UnifiedPush"] = "1"     # ntfy does not ask ntfy.sh to wake the iPhone app; web push and Android get it
+        headers["Firebase"] = "no"       # 0 iOS APNs quota burn; Web Push and Android streams still get it (never UnifiedPush!)
     token = await _get_ntfy_token()      # env, or cached off-loop CLANKER_NTFY_TOKEN_CMD
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    server = _effective_ntfy_server()
     try:
         async with http.post(
-            f"{NTFY_SERVER}/{NTFY_TOPIC}", data=body, headers=headers, timeout=10,
+            f"{server}/{topic}", data=body, headers=headers, timeout=10,
         ) as resp:
             if resp.status == 200:
                 log.info("Notified: %s", title)
@@ -4484,18 +4584,94 @@ async def _post_ntfy(http, title, priority, tags, body, now, muted_until, *, age
     return False, muted_until
 
 
+async def _clear_ntfy_seq(http, seq_id, topic_kind="sessions", action="clear"):
+    """Clear or delete an active ntfy sequence notification (PUT .../{seq_id}/clear or DELETE .../{seq_id}).
+    Treats HTTP 200 and 404 (already gone) as success (True)."""
+    if not seq_id:
+        return True
+    topic = _effective_ntfy_topic(topic_kind)
+    if not topic:
+        return False
+    server = _effective_ntfy_server()
+    safe_seq = quote(str(seq_id), safe="")
+    if action == "delete":
+        method, url = "DELETE", f"{server}/{topic}/{safe_seq}"
+    else:
+        method, url = "PUT", f"{server}/{topic}/{safe_seq}/clear"
+    headers = {}
+    token = await _get_ntfy_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        async with http.request(method, url, headers=headers, timeout=10) as resp:
+            if resp.status in (200, 204, 404):
+                return True
+            log.warning("ntfy %s rejected (%s) for %s: %s",
+                        action, resp.status, seq_id, (await resp.text())[:200])
+    except Exception as e:
+        log.warning("ntfy %s failed for %s: %s", action, seq_id, e)
+    return False
+
+
+_REAL_POST_NTFY = _post_ntfy
 _DEFAULT_POST_NTFY = _post_ntfy
-UPDATE_WAKES = 150             # ntfy.sh wakes the iPhone app 250 times a day at most: the rest is for questions and answers
+UPDATE_WAKES = 150             # legacy constant retained for backwards compatibility
+WAKE_DAILY_CAP = 240           # emergency APNs daily guard for non-update pings
 
 
-async def _send_ntfy(http, title, priority, tags, body, now, muted_until, agent="cc", click=None, wake=True):
-    """Check agent-aware mute and dispatch to _post_ntfy (7-arg mock safe)."""
+async def _send_ntfy(
+    http, title, priority, tags, body, now, muted_until,
+    agent="cc", click=None, wake=True, seq_id=None, topic_kind="sessions",
+):
+    """Check agent-aware mute and dispatch to _post_ntfy (7-arg & 10-arg mock safe)."""
     if _ntfy_muted(title, agent=agent):
         log.info("Muted (%s): %s", agent, title)
         return False, muted_until
+    if _post_ntfy is _REAL_POST_NTFY:
+        return await _post_ntfy(
+            http, title, priority, tags, body, now, muted_until,
+            agent=agent, click=click, wake=wake, seq_id=seq_id, topic_kind=topic_kind,
+        )
     if _post_ntfy is _DEFAULT_POST_NTFY:
-        return await _post_ntfy(http, title, priority, tags, body, now, muted_until, agent=agent, click=click, wake=wake)
+        params = inspect.signature(_post_ntfy).parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kw = {}
+        for k, v in (("agent", agent), ("click", click), ("wake", wake),
+                     ("seq_id", seq_id), ("topic_kind", topic_kind)):
+            if has_varkw or k in params:
+                kw[k] = v
+        return await _post_ntfy(http, title, priority, tags, body, now, muted_until, **kw)
     return await _post_ntfy(http, title, priority, tags, body, now, muted_until)
+
+
+_DEFAULT_SEND_NTFY = _send_ntfy
+_NOTIFY_WAKE = asyncio.Event()
+
+
+def _current_notify_wake():
+    """Return _NOTIFY_WAKE bound-safe for the active event loop across multiple asyncio.run() test runs."""
+    global _NOTIFY_WAKE
+    loop = asyncio.get_running_loop()
+    ev_loop = getattr(_NOTIFY_WAKE, "_loop", None)
+    if ev_loop is not None and ev_loop is not loop:
+        _NOTIFY_WAKE = asyncio.Event()
+    return _NOTIFY_WAKE
+
+
+def _notify_wake():
+    """Pulse _NOTIFY_WAKE so CcNews.wait / _monitor_cc dispatches new ledger rows in <5 ms."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None:
+        _current_notify_wake().set()
+        return
+    ev_loop = getattr(_NOTIFY_WAKE, "_loop", None)
+    if ev_loop is not None and not ev_loop.is_closed():
+        ev_loop.call_soon_threadsafe(_NOTIFY_WAKE.set)
+    else:
+        _NOTIFY_WAKE.set()
 
 
 # tmux's own words for "no server": then there are no panes, and that is known. Any other
@@ -4719,7 +4895,17 @@ class CcNotifier:
 
     def _due(self, now):
         self.held = None
-        return [(*ping, *self._link(ping[-1])) for ping in self.ledger.due(now)] if now >= self.muted_until else []
+        if now < self.muted_until:
+            return []
+        if hasattr(self.ledger, "due_v2"):
+            pings = self.ledger.due_v2(now)
+        else:
+            pings = [(*p, None, "sessions") for p in self.ledger.due(now)]
+        out = []
+        for title, prio, tags, body, keys, seq_id, topic_kind in pings:
+            agent, link = self._link(keys)
+            out.append((title, prio, tags, body, keys, agent, link, seq_id, topic_kind))
+        return out
 
     def _link(self, keys):
         """(agent, what a tap opens). A session in tmux opens by its name, another by its open_id
@@ -4736,22 +4922,59 @@ class CcNotifier:
 
     @staticmethod
     def _muted(title):
-        return not NTFY_TOPIC or _ntfy_muted(title)      # no topic: decided and kept, never sent
+        return not (_effective_ntfy_topic("sessions") or _effective_ntfy_topic("ops")) or _ntfy_muted(title)
 
     async def tick(self, http, clock=time.time, touched=None):
-        """One look and what it found to send. True when a ping went out."""
+        """One look and what it found to send (plus pending sequence auto-clears). True when a ping went out."""
         run, sent = asyncio.get_running_loop().run_in_executor, False
-        for title, prio, tags, body, keys, agent, link in await run(self.thread, self.look, clock, touched):
-            wake = not title.endswith(": update") or await run(self.thread, self.ledger.sent_today, clock()) < UPDATE_WAKES
-            ok, self.muted_until = await _send_ntfy(http, title, prio, tags, body, clock(), self.muted_until,
-                                                    agent=agent, click=link,      # each agent has its own mute
-                                                    **({} if wake else {"wake": False}))
+        for item in await run(self.thread, self.look, clock, touched):
+            if len(item) == 9:
+                title, prio, tags, body, keys, agent, link, seq_id, topic_kind = item
+            else:
+                title, prio, tags, body, keys, agent, link = item
+                seq_id, topic_kind = None, "sessions"
+            if title.endswith(": update"):
+                wake = False
+            elif hasattr(self.ledger, "sent_today"):
+                wake = await run(self.thread, self.ledger.sent_today, clock()) < WAKE_DAILY_CAP
+            else:
+                wake = True
+            if _send_ntfy is _DEFAULT_SEND_NTFY:
+                ok, self.muted_until = await _send_ntfy(
+                    http, title, prio, tags, body, clock(), self.muted_until,
+                    agent=agent, click=link, wake=wake, seq_id=seq_id, topic_kind=topic_kind,
+                )
+            else:
+                extra = {} if wake else {"wake": False}
+                if seq_id is not None:
+                    extra["seq_id"] = seq_id
+                if topic_kind and topic_kind != "sessions":
+                    extra["topic_kind"] = topic_kind
+                try:
+                    ok, self.muted_until = await _send_ntfy(
+                        http, title, prio, tags, body, clock(), self.muted_until,
+                        agent=agent, click=link, **extra,
+                    )
+                except TypeError:
+                    ok, self.muted_until = await _send_ntfy(
+                        http, title, prio, tags, body, clock(), self.muted_until,
+                        agent=agent, click=link, **({} if wake else {"wake": False}),
+                    )
             now = clock()
             if ok:
                 self.sent_at, sent = now, True
                 await run(self.thread, self.ledger.sent, keys, now)
             else:
                 await run(self.thread, self.ledger.failed, keys, now, self.muted_until)
+        if (self.ledger is not None and hasattr(self.ledger, "clears_due")
+                and clock() >= self.muted_until):
+            for seq_id, c_topic_kind, action in await run(self.thread, self.ledger.clears_due, clock()):
+                ok = await _clear_ntfy_seq(http, seq_id, topic_kind=c_topic_kind or "sessions", action=action or "clear")
+                now = clock()
+                if ok:
+                    await run(self.thread, self.ledger.clear_done, seq_id)
+                else:
+                    await run(self.thread, self.ledger.clear_failed, seq_id, now, self.muted_until)
         return sent
 
 
@@ -4794,7 +5017,9 @@ class CcNews:
         except OSError:
             return
         self.on[path] = (cb, at + raw.rfind(b"\n") + 1)
-        if b'"turn_duration"' in raw or sid in self.watcher.again or len(raw) == 1 << 20:
+        if (b'"turn_duration"' in raw or b'"stop_hook_summary"' in raw
+                or b'"isApiErrorMessage"' in raw or sid in self.watcher.again
+                or len(raw) == 1 << 20):
             self._look((rec["sessions_dir"], f"{rec['pid']}.json"))
 
     def _look(self, record):
@@ -4802,12 +5027,26 @@ class CcNews:
         self.event.set()
 
     async def wait(self, secs):
-        """The records with news as soon as there are some, None after `secs` without."""
-        try:
-            await asyncio.wait_for(self.event.wait(), max(0.0, secs))
-        except asyncio.TimeoutError:
-            return None
-        self.event.clear()
+        """The records with news as soon as there are some (or set() on _notify_wake), None after `secs` without."""
+        wake = _current_notify_wake()
+        if not (self.event.is_set() or wake.is_set()):
+            t1 = asyncio.create_task(self.event.wait())
+            t2 = asyncio.create_task(wake.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {t1, t2}, timeout=max(0.0, secs), return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                for t in (t1, t2):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(t1, t2, return_exceptions=True)
+            if not done:
+                return None
+        if wake.is_set():
+            wake.clear()
+        if self.event.is_set():
+            self.event.clear()
         touched, self.touched = self.touched, set()
         return touched
 
@@ -4823,7 +5062,7 @@ class AgyNotifier:
 
     @staticmethod
     def _muted(title):
-        return not NTFY_TOPIC or _ntfy_muted(title, agent="agy")
+        return not _effective_ntfy_topic("sessions") or _ntfy_muted(title, agent="agy")
 
     def _start(self):
         if self.watcher is None:
@@ -4844,7 +5083,9 @@ class AgyNotifier:
         rows, _usage, _down = await _agy_snapshot()
         news = await run(self.thread, watcher.read, rows, clock())
         rows, _usage, down = await _agy_snapshot(max_age=0 if news else 4.0)     # the state after the news
-        await run(self.thread, watcher.judge, rows, down, clock())
+        judged = await run(self.thread, watcher.judge, rows, down, clock())
+        if judged and (not isinstance(judged, (int, float)) or judged > 0):
+            _notify_wake()
         if news:
             _list_touch()                                        # a card may show a question now
         return True
@@ -5102,6 +5343,9 @@ def create_app():
     app.router.add_get("/healthz", handle_healthz)   # unauthenticated (see auth_middleware)
     app.router.add_get("/favicon.ico", handle_favicon)  # unauthenticated SVG icon
     app.router.add_get("/manifest.webmanifest", handle_manifest)
+    app.router.add_get("/sw.js", handle_sw)
+    app.router.add_get("/api/webpush/config", handle_webpush_config)
+    app.router.add_post("/api/webpush/subscribe", handle_webpush_subscribe)
     import webapp
     for icon in webapp.ICONS:                        # before the static /vendor/ below
         app.router.add_get("/vendor/" + icon, handle_app_icon)
@@ -5191,8 +5435,8 @@ def run_server(host=None, port=None, ntfy_topic=None):
     print(f"  Net:   {_NET_TYPE} ({HOST})")
     if HOST not in ("127.0.0.1", "::1", "localhost"):
         print(f"         WARNING — bound to {HOST}, reachable beyond loopback. Prefer 127.0.0.1.")
-    if NTFY_TOPIC:
-        print(f"  Ntfy:  {NTFY_SERVER}/{NTFY_TOPIC}")
+    if _effective_ntfy_topic():
+        print(f"  Ntfy:  {_effective_ntfy_server()}/{_effective_ntfy_topic()}")
     print(f"  {'─' * 50}\n")
     web.run_app(app, host=HOST, port=PORT, print=None, shutdown_timeout=STOP_SECS)
 

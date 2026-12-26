@@ -1689,11 +1689,90 @@ def test_one_notification_for_each_time_a_session_starts_to_need_you():
     N([row('a', 'working'), ask('b')]); N([ask('a', 'decision'), ask('b')]);
     check('and so is the next question', notes.length === 4);
     check('kept over a reload', JSON.parse(store.clanker_notified).b === 'waiting');
+    let focused = 0;
+    sandbox.focus = () => { focused++; };
+    lastNotif.onclick();
+    check('clicking fallback tab notification focuses and opens waiting session', focused === 1 && S.getLiveName() === 'a');
+    S.closeTerminal();
     """, _WALL + """
     const notes = [];
-    sandbox.Notification = function (t, o) { notes.push(o.body); };
+    let lastNotif = null;
+    sandbox.Notification = function (t, o) { notes.push(o.body); lastNotif = this; };
     sandbox.Notification.permission = 'granted';
     store.clanker_browser_notifs = '1';
+    """)
+    assert out["total"] == 6
+
+
+def test_webpush_subscription_deduplicates_tab_notifs_and_opens_session_from_sw():
+    out = _run_full_js("""
+    const N = sandbox.updateNotifications, ask = (n, why) => row(n, 'waiting', { substate: why || '' });
+    S.toggleBrowserNotifications();
+    await new Promise(r => setTimeout(r, 20));
+    check('registered /sw.js', swRegistered === '/sw.js');
+    check('subscribed with decoded 65-byte VAPID key',
+          subOpts && subOpts.userVisibleOnly === true && subOpts.applicationServerKey.length === 65 && subOpts.applicationServerKey[0] === 4);
+    check('posted subscription to /api/webpush/subscribe',
+          postedSub && postedSub.endpoint === 'https://push.example.invalid/sub/1' && postedSub.keys.auth === 'auth123' && postedSub.keys.p256dh === 'p256dh456');
+
+    // When Web Push is active, in-tab new Notification() is suppressed to prevent desktop double-pings
+    N([ask('e3n-agy', 'question')]);
+    check('no duplicate in-tab notification while Web Push active', notes.length === 0);
+
+    // Service Worker postMessage opens the tapped session in-place with zero reload
+    swHandlers.message.forEach(fn => fn({ data: { type: 'clanker-open-session', url: '/#s=e3n-agy' } }));
+    check('SW clanker-open-session opens session in-place', S.getLiveName() === 'e3n-agy');
+    S.closeTerminal();
+    """, _WALL + """
+    const notes = [], swHandlers = {};
+    let swRegistered = null, subOpts = null, postedSub = null;
+    sandbox.Notification = function (t, o) { notes.push(o.body); };
+    sandbox.Notification.permission = 'default';
+    sandbox.Notification.requestPermission = () => {
+      sandbox.Notification.permission = 'granted';
+      return Promise.resolve('granted');
+    };
+    sandbox.PushManager = function () {};
+    const fakeReg = {
+      pushManager: {
+        getSubscription: () => Promise.resolve(null),
+        subscribe: (opts) => {
+          subOpts = opts;
+          return Promise.resolve({
+            toJSON: () => ({
+              endpoint: 'https://push.example.invalid/sub/1',
+              keys: { auth: 'auth123', p256dh: 'p256dh456' },
+            }),
+          });
+        },
+      },
+    };
+    sandbox.navigator.serviceWorker = {
+      register: (url) => { swRegistered = url; return Promise.resolve(fakeReg); },
+      getRegistration: () => Promise.resolve(fakeReg),
+      ready: Promise.resolve(fakeReg),
+      addEventListener: (ev, fn) => { (swHandlers[ev] = swHandlers[ev] || []).push(fn); },
+    };
+    sandbox.fetch = (url, opts) => {
+      if (url === '/api/webpush/config') {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({
+            enabled: true,
+            public_key: Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 7)]).toString('base64url'),
+            topics: ['sess-t', 'ops-t'],
+          }),
+        });
+      }
+      if (url === '/api/webpush/subscribe') {
+        postedSub = JSON.parse(opts.body);
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ ok: true, topics: ['sess-t', 'ops-t'] }),
+        });
+      }
+      return new Promise(() => {});
+    };
     """)
     assert out["total"] == 5
 

@@ -167,8 +167,11 @@ def cmd_memory_doctor(args):
     return doctor(project=args.project)
 
 def cmd_doctor(args):
+    if getattr(args, 'compat', False):
+        from compat_watch import main as compat_main
+        sys.exit(compat_main(json_out=getattr(args, 'json', False)))
     if getattr(args, 'json', False) and not getattr(args, 'harness', False):
-        print("doctor: --json applies to --harness only", file=sys.stderr)
+        print("doctor: --json applies to --harness or --compat only", file=sys.stderr)
         sys.exit(2)
     if getattr(args, 'harness', False):
         from harness_lint import main as harness_main
@@ -2654,7 +2657,10 @@ def build_parser(verb=None):
                    help='harness lint: project refs in global files, skill descriptions > 300 chars, CLAUDE.md > 6 KB, '
                         'STATUS.md NOW, hook timeouts > 60 s, missing hook scripts, rules scope, alerts dir, '
                         'global env keys, hook errors (24 h); exit 1 on any finding')
-    p.add_argument('--json', action='store_true', help='with --harness: JSON instead of the table')
+    p.add_argument('--compat', action='store_true',
+                   help='5-surface live CLI & notification contract check (cc registry, agy state, transcripts, '
+                        'ntfy transport, hook sync, binary version/flag canary); exit 1 on any break')
+    p.add_argument('--json', action='store_true', help='with --harness or --compat: JSON instead of the table')
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser('agy-tunnel')             # no help: a unit runs it, not a person

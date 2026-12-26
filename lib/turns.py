@@ -37,6 +37,38 @@ _URL = re.compile(r"https?://\S+")
 _MD_LINK = re.compile(r"\[([^\]\n]+)\]\([^)\s]*\)")
 _TRAIL = re.compile(r"[\s*_~)\]\"'”’»]+$")
 QUESTION_LINES = 4               # a question to the person sits in the closing lines
+_STRUCTURED_TAG = re.compile(
+    r"^\s*(?:[-*>]\s+)?(?:\*\*|__)?(NEEDS-YOU|MILESTONE|DONE|NEXT)(?:\*\*|__)?:\s*(?:\*\*|__)?\s*(.+?)\s*$"
+)
+_TAG_KIND = {"NEEDS-YOU": "question", "MILESTONE": "milestone", "DONE": "done", "NEXT": "next"}
+_TAG_RANK = {"question": 4, "milestone": 3, "done": 2, "next": 1}
+_HANDOFF = (
+    r"\blet me know (?:which|what|if|whether|how|when|where)\b"
+    r"|\btell me (?:which|what|if|whether|how)\b"
+    r"|\breply with (?:your\b|which\b|what\b|the\b|\d|a\b|option)"
+)
+
+
+def structured_tag(text):
+    """Explicit `(kind, summary)` line marker in `text` outside code fences, or None.
+    Recognizes `NEEDS-YOU:`, `MILESTONE:`, `DONE:`, `NEXT:`."""
+    if not text:
+        return None
+    t = _CODE_FENCE.sub("\n", text)
+    best = None
+    for ln in t.splitlines():
+        m = _STRUCTURED_TAG.match(ln)
+        if not m:
+            continue
+        raw_tag, val = m.group(1), m.group(2).strip()
+        if re.match(r"^\s*(?:[-*>]\s+)?(?:\*\*|__)" + raw_tag + r":", ln):
+            val = re.sub(r"\s*(?:\*\*|__)$", "", val).strip()
+        if not val:
+            continue
+        kind = _TAG_KIND[raw_tag]
+        if best is None or _TAG_RANK[kind] >= _TAG_RANK[best[0]]:
+            best = (kind, val[:200])
+    return best
 
 
 def _prose(text):
@@ -93,19 +125,30 @@ _QUOTED_ASK = r"[\"\u201c][^\"\u201d\n]*\?[\"\u201d]"      # a report that quote
 def needs_you(text):
     """The sentence of `text` that asks the person for something, anywhere in it, or
     None: a question put to them ("Shall I move it?" in the middle of a report), or a
-    statement that the work waits for them ("Waiting on you: approve GC-003"). "Nothing
-    is waiting on you" is none, and so is a heading that asks itself ("Was it us?")."""
+    statement that the work waits for them ("Waiting on you: approve GC-003"), or a
+    closing-paragraph imperative handoff ("Let me know which option you prefer.").
+    "Nothing is waiting on you" is none, and so is a heading that asks itself ("Was it us?")."""
+    if not text:
+        return None
     t = _prose(text)
     t = re.sub(_QUOTED_ASK, " ", re.sub(r"\*\*|__", "", t))
+    ts = t.rstrip()
+    paras = list(re.finditer(r"\n[ \t]*\n+", ts))
+    last_para = paras[-1].end() if paras else 0
+    ne_lines = [m.start() for m in re.finditer(r"(?m)^[ \t]*\S.*$", ts)]
+    last_lines = ne_lines[-QUESTION_LINES] if len(ne_lines) >= QUESTION_LINES else 0
+    closing_at = min(last_para, last_lines)
     found = None
     for m in re.finditer(_SENTENCE, t):
         s = m.group(0).strip(" \t\n-*>#|")
         if not s:
             continue
+        in_closing = m.start() >= closing_at
         if s.endswith("?"):
-            if re.search(_TO_YOU, s, re.I) or re.search(_NEEDS, s, re.I):
+            if (re.search(_TO_YOU, s, re.I) or re.search(_NEEDS, s, re.I)
+                    or (in_closing and re.search(_HANDOFF, s, re.I) and not re.search(_NOT_NEEDED, s, re.I))):
                 found = s
-        elif re.search(_NEEDS, s, re.I) and not re.search(_NOT_NEEDED, s, re.I):
+        elif (re.search(_NEEDS, s, re.I) or (in_closing and re.search(_HANDOFF, s, re.I))) and not re.search(_NOT_NEEDED, s, re.I):
             found = s
     return found[-200:] if found else None
 
@@ -131,6 +174,9 @@ def classify_text(text, interrupted=False):
         return "waiting", "interrupted: the turn was stopped before it finished"
     if text is None:
         return "waiting", "no turn yet"
+    tag = structured_tag(text)
+    if tag and tag[0] == "question":
+        return "waiting", tag[1]
     q = asks(text)
     if q:
         return "waiting", q

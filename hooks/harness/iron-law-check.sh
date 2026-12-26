@@ -113,13 +113,24 @@ if [ "${1:-}" = "--selftest" ]; then
   gain_rc=$?
   printf '{"session_id":"selftest6","last_assistant_message":"3x faster, the same output, memory not measured."}' | bash "$0" >/dev/null 2>&1
   axes_rc=$?
+  # TURN-STRUCTURE: buried question -> 2 then 0 (dedup); ghost wait -> 2; NEEDS-YOU at end -> 0
+  buried_msg=$(printf 'Should I deploy this now?\n\nLine 1\nLine 2\nLine 3\nLine 4.')
+  jq -cn --arg m "$buried_msg" '{session_id:"selftest7",last_assistant_message:$m}' | bash "$0" >/dev/null 2>&1
+  buried1_rc=$?
+  jq -cn --arg m "$buried_msg" '{session_id:"selftest7",last_assistant_message:$m}' | bash "$0" >/dev/null 2>&1
+  buried2_rc=$?
+  jq -cn --arg m "$buried_msg"$'\nNEEDS-YOU: Should I deploy this now?' '{session_id:"selftest8",last_assistant_message:$m}' | bash "$0" >/dev/null 2>&1
+  tagged_rc=$?
+  jq -cn '{session_id:"selftest9",last_assistant_message:"Started the run.\nNEXT: wait for completion"}' | bash "$0" >/dev/null 2>&1
+  ghost_rc=$?
   rm -f /tmp/.ironlaw-selftest* 2>/dev/null
   if [ "$gain_rc" -eq 2 ] && [ "$axes_rc" -eq 0 ] && [ "$red_rc" -eq 2 ] && [ "$green_rc" -eq 0 ] && [ "$native_rc" -eq 2 ] \
-     && [ "$cite_rc" -eq 0 ] && [ "$first_rc" -eq 2 ] && [ "$second_rc" -eq 0 ]; then
-    echo "iron-law selftest: RED->2, GREEN->0, NATIVE-RED->2, CITATION->0, ONCE-PER-SESSION 2then0, PARETO 2/0 — PASS"
+     && [ "$cite_rc" -eq 0 ] && [ "$first_rc" -eq 2 ] && [ "$second_rc" -eq 0 ] \
+     && [ "$buried1_rc" -eq 2 ] && [ "$buried2_rc" -eq 0 ] && [ "$tagged_rc" -eq 0 ] && [ "$ghost_rc" -eq 2 ]; then
+    echo "iron-law selftest: RED->2, GREEN->0, NATIVE-RED->2, CITATION->0, ONCE-PER-SESSION 2then0, PARETO 2/0, TURN-GATE 2then0/0/2 — PASS"
     exit 0
   fi
-  echo "iron-law selftest FAIL (red=$red_rc/2 green=$green_rc/0 native=$native_rc/2 cite=$cite_rc/0 once=$first_rc/2,$second_rc/0 pareto=$gain_rc/2,$axes_rc/0)"
+  echo "iron-law selftest FAIL (red=$red_rc/2 green=$green_rc/0 native=$native_rc/2 cite=$cite_rc/0 once=$first_rc/2,$second_rc/0 pareto=$gain_rc/2,$axes_rc/0 turn=$buried1_rc/2,$buried2_rc/0,$tagged_rc/0,$ghost_rc/2)"
   exit 1
 fi
 
@@ -138,6 +149,7 @@ fi
 
 # Nothing to check if no assistant message could be extracted.
 [ -z "$msg" ] && exit 0
+raw_msg="$msg"
 
 # Strip backtick/quote-enclosed segments BEFORE claim matching (3rd live fire,
 # 2026-07-05): citing an evidence token in prose (`all green`) is a CITATION,
@@ -247,17 +259,25 @@ Find the program that leaves them and make it clean up after itself (a test: tmp
   fi
 fi
 
+# --- Pattern 7: buried operator question or ghost wait (turn-structure-gate.py) ---
+turn_gate=""
+if [ -f "$HOOKS_DIR/turn-structure-gate.py" ]; then
+  turn_gate=$(printf '%s' "$input" | CLANKER_TURN_MSG="$raw_msg" python3 -S "$HOOKS_DIR/turn-structure-gate.py" --from-stop 2>&1) \
+    || { hook_err $? "turn-structure-gate.py" "$turn_gate"; turn_gate=""; }
+fi
+
 # Telemetry: log every fire (silent or violating) to JSONL for efficacy tracking.
 LOG="${CLANKER_HOOK_LOG:-$HOME/.claude/.self-improving-log.jsonl}"
 session_id=$(printf '%s' "$input" | jq -r '.session_id // "unknown"' 2>/dev/null || echo unknown)
 ts=$(date -u +%FT%TZ)
 n="${#violations[@]}"
-printf '{"ts":"%s","hook":"iron-law-check","session_id":"%s","violations":%d,"pareto":%d,"left":%d}\n' "$ts" "$session_id" "$n" "$([ -n "$pareto" ] && echo 1 || echo 0)" "${#left[@]}" >> "$LOG" 2>/dev/null \
+printf '{"ts":"%s","hook":"iron-law-check","session_id":"%s","violations":%d,"pareto":%d,"turn_gate":%d,"left":%d}\n' "$ts" "$session_id" "$n" "$([ -n "$pareto" ] && echo 1 || echo 0)" "$([ -n "$turn_gate" ] && echo 1 || echo 0)" "${#left[@]}" >> "$LOG" 2>/dev/null \
   || hook_err $? "append $LOG"
 
 # No violations → silent success.
-[ "$n" -eq 0 ] && [ -z "$pareto$leftovers" ] && exit 0
+[ "$n" -eq 0 ] && [ -z "$pareto$turn_gate$leftovers" ] && exit 0
 [ -n "$pareto" ] && printf '%s\n' "$pareto" >&2
+[ -n "$turn_gate" ] && printf '%s\n' "$turn_gate" >&2
 [ -n "$leftovers" ] && printf '%s\n' "$leftovers" >&2
 [ "$n" -eq 0 ] && exit 2
 

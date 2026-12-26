@@ -696,12 +696,16 @@ state_line = ("state: " + (f"STATUS.md ({status_size} B)" if status_size is not 
               + (f" · {left} worktrees of merged branches: remove yours (`git worktree list`)" if left > 2 else ""))
 
 
+turns_line = "turns: NEEDS-YOU: <q> · MILESTONE: <ship> · NEXT: <bg job>; dev servers via systemd-run --user"
+
+
 def render(now, git_lines):
     out = [clanker_line]
     if now:
         out.append("NOW: " + "\n".join(now))
     out.append(state_line)
     if git_lines:
+        out.append(turns_line)
         out.append("git: " + "\n".join(git_lines))
     return "\n".join(out)
 

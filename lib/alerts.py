@@ -5,16 +5,41 @@ import os
 import subprocess
 from datetime import datetime, timezone
 
-DATA_DIR = os.environ.get("CLANKER_DATA", "/data/clanker")
-ALERTS_DIR = os.path.join(DATA_DIR, "alerts")
-REGISTRY_PATH = os.environ.get("CLANKER_REGISTRY", os.path.expanduser("~/projects/.clanker.yaml"))
+_DEFAULT_DATA_DIR = os.environ.get("CLANKER_DATA", "/data/clanker")
+DATA_DIR = _DEFAULT_DATA_DIR
+_DEFAULT_ALERTS_DIR = os.path.join(_DEFAULT_DATA_DIR, "alerts")
+ALERTS_DIR = _DEFAULT_ALERTS_DIR
+_DEFAULT_REGISTRY_PATH = os.environ.get("CLANKER_REGISTRY", os.path.expanduser("~/projects/.clanker.yaml"))
+REGISTRY_PATH = _DEFAULT_REGISTRY_PATH
+
+_NTFY_PRIORITIES = {
+    "min": 1,
+    "low": 2,
+    "default": 3,
+    "high": 4,
+    "urgent": 5,
+    "max": 5,
+}
+
+
+def _data_dir():
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return DATA_DIR
+    return os.environ.get("CLANKER_DATA") or "/data/clanker"
+
+
+def _alerts_dir():
+    if ALERTS_DIR != _DEFAULT_ALERTS_DIR:
+        return ALERTS_DIR
+    return os.path.join(_data_dir(), "alerts")
 
 
 def count_alerts():
     """Count active alerts."""
-    if not os.path.isdir(ALERTS_DIR):
+    adir = _alerts_dir()
+    if not os.path.isdir(adir):
         return 0
-    return len([f for f in os.listdir(ALERTS_DIR) if f.endswith(".json")])
+    return len([f for f in os.listdir(adir) if f.endswith(".json")])
 
 
 # An alert's age comes from its OWN fields, in this order; the file mtime is
@@ -118,9 +143,10 @@ def _create_alert(alert_id, severity, source, message, details=None, project=Non
     project (P12): the project this alert belongs to, or None for a global/
     system alert. Briefings scope on it — a project-tagged alert appears only
     in that project's briefing."""
-    os.makedirs(ALERTS_DIR, exist_ok=True)
-    now = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
-    path = os.path.join(ALERTS_DIR, f"{alert_id}.json")
+    adir = _alerts_dir()
+    os.makedirs(adir, exist_ok=True)
+    now = _utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    path = os.path.join(adir, f"{alert_id}.json")
     first_seen, carried = now, {}
     try:
         with open(path) as f:
@@ -176,19 +202,46 @@ def ntfy_token():
     return tok
 
 
-def _ntfy(title, message, priority="high", tags="warning"):
-    """Best-effort ntfy publish (same env config as the dashboard:
-    CLANKER_NTFY_TOPIC/SERVER/TOKEN). Returns delivered?"""
-    topic = os.environ.get("CLANKER_NTFY_TOPIC", "")
+def _ntfy(title, message, priority="high", tags="warning", topic_kind="ops", click=None, seq_id=None):
+    """Best-effort UTF-8 JSON ntfy publish (routes `ops` to CLANKER_NTFY_OPS_TOPIC
+    with fallback to CLANKER_NTFY_TOPIC; `sessions` to CLANKER_NTFY_TOPIC).
+    JSON body avoids http.client latin-1 header UnicodeEncodeError on em-dash/emoji titles."""
+    if topic_kind == "ops":
+        topic = (os.environ.get("CLANKER_NTFY_OPS_TOPIC") or os.environ.get("CLANKER_NTFY_TOPIC") or "").strip()
+    else:
+        topic = (os.environ.get("CLANKER_NTFY_TOPIC") or "").strip()
     if not topic:
         return False
-    server = os.environ.get("CLANKER_NTFY_SERVER", "https://ntfy.sh")
+    server = (os.environ.get("CLANKER_NTFY_SERVER") or "https://ntfy.sh").rstrip("/")
     token = ntfy_token()
+    if isinstance(priority, int):
+        prio_num = max(1, min(5, priority))
+    else:
+        prio_num = _NTFY_PRIORITIES.get(str(priority or "default").strip().lower(), 3)
+    if isinstance(tags, str):
+        tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+    else:
+        tag_list = [str(t).strip() for t in (tags or ()) if str(t).strip()]
+    payload = {
+        "topic": topic,
+        "title": str(title or ""),
+        "message": str(message or ""),
+        "priority": prio_num,
+    }
+    if tag_list:
+        payload["tags"] = tag_list
+    if click:
+        payload["click"] = str(click)
+    if seq_id:
+        payload["sequence_id"] = str(seq_id)
     try:
         import urllib.request
         req = urllib.request.Request(
-            f"{server.rstrip('/')}/{topic}", data=(message or "").encode(),
-            headers={"Title": title, "Priority": priority, "Tags": tags})
+            server,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
         if token:
             req.add_header("Authorization", f"Bearer {token}")
         urllib.request.urlopen(req, timeout=10)
@@ -215,10 +268,11 @@ def check_pings(now=None, agy_rows=None):
     elif agy_rows is None:
         agy_rows = agy.rows()[0]
     ledger = pingledger.Ledger()
+    adir = _alerts_dir()
     try:
         return pingledger.watch(ledger, claude_registry.read_all(), now or time.time(), turns.transcript_path,
                                 _ntfy, _create_alert,
-                                lambda i: os.path.exists(os.path.join(ALERTS_DIR, f"{i}.json")) and _dismiss_alert(i),
+                                lambda i: os.path.exists(os.path.join(adir, f"{i}.json")) and _dismiss_alert(i),
                                 agy_rows=agy_rows)
     finally:
         ledger.close()
@@ -230,8 +284,23 @@ def check_usage(now=None):
     alerts that stand."""
     import time
     import usage_watch
+    adir = _alerts_dir()
     return usage_watch.check(now or time.time(), _create_alert,
-                             lambda i: os.path.exists(os.path.join(ALERTS_DIR, f"{i}.json")) and _dismiss_alert(i))
+                             lambda i: os.path.exists(os.path.join(adir, f"{i}.json")) and _dismiss_alert(i))
+
+
+def check_compat(now=None, active=False):
+    """Passive 5-surface CLI & notification contract validator (lib/compat_watch.py)."""
+    import time
+    import compat_watch
+    adir = _alerts_dir()
+    return compat_watch.check(
+        now=now or time.time(),
+        active=active,
+        create_alert=_create_alert,
+        dismiss_alert=lambda i: os.path.exists(os.path.join(adir, f"{i}.json")) and _dismiss_alert(i),
+        notify=_ntfy,
+    )
 
 
 def _escalate_ignored(days=3):
@@ -250,13 +319,14 @@ def _escalate_ignored(days=3):
     its own created/ts, else the file's mtime; an unparseable first_seen is
     left exactly as it is."""
     escalated = []
-    if not os.path.isdir(ALERTS_DIR):
+    adir = _alerts_dir()
+    if not os.path.isdir(adir):
         return escalated
     now = _utcnow()
-    for fn in sorted(os.listdir(ALERTS_DIR)):
+    for fn in sorted(os.listdir(adir)):
         if not fn.endswith(".json"):
             continue
-        path = os.path.join(ALERTS_DIR, fn)
+        path = os.path.join(adir, fn)
         try:
             with open(path) as f:
                 a = json.load(f)
@@ -291,14 +361,17 @@ def _escalate_ignored(days=3):
 
 def _dismiss_alert(alert_id):
     """Dismiss an alert by deleting its file."""
-    path = os.path.join(ALERTS_DIR, f"{alert_id}.json")
+    adir = _alerts_dir()
+    path = os.path.join(adir, f"{alert_id}.json")
     if os.path.exists(path):
         os.remove(path)
         return True
+    if not os.path.isdir(adir):
+        return False
     # Try partial match
-    for f in os.listdir(ALERTS_DIR):
+    for f in os.listdir(adir):
         if f.startswith(alert_id) and f.endswith(".json"):
-            os.remove(os.path.join(ALERTS_DIR, f))
+            os.remove(os.path.join(adir, f))
             return True
     return False
 
@@ -474,13 +547,21 @@ def handle_alert(action, alert_id=None, message=None, cron=False, json_output=Fa
                                 else {"status": "ok"})
         except Exception as e:
             results["usage"] = {"status": "error", "details": f"the usage watchdog failed: {e}"}
+        try:
+            compat = check_compat()
+            results["compat"] = (
+                {"status": "ok"} if compat.get("ok")
+                else {"status": "critical", "details": [f["reason"] for f in compat.get("failures", ())]}
+            )
+        except Exception as e:
+            results["compat"] = {"status": "error", "details": f"the compat watchdog failed: {e}"}
         esc = _escalate_ignored()
         if esc:
             results["escalations"] = {"status": "warning", "details": esc}
         if cron:
             # Output as JSONL for cron logging
             record = {
-                "timestamp": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "timestamp": _utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "checks": results,
             }
             print(json.dumps(record))
@@ -496,15 +577,16 @@ def handle_alert(action, alert_id=None, message=None, cron=False, json_output=Fa
                     print(f"    value: {result['value']}")
 
     elif action == "list":
-        if not os.path.isdir(ALERTS_DIR):
+        adir = _alerts_dir()
+        if not os.path.isdir(adir):
             print("No alerts.")
             return
-        files = sorted(f for f in os.listdir(ALERTS_DIR) if f.endswith(".json"))
+        files = sorted(f for f in os.listdir(adir) if f.endswith(".json"))
         if not files:
             print("No active alerts.")
             return
         for f in files:
-            with open(os.path.join(ALERTS_DIR, f)) as fh:
+            with open(os.path.join(adir, f)) as fh:
                 alert = json.load(fh)
             if json_output:
                 print(json.dumps(alert))
@@ -530,6 +612,6 @@ def handle_alert(action, alert_id=None, message=None, cron=False, json_output=Fa
         if not message:
             print("Usage: clanker alert create --message 'description'")
             return
-        alert_id = f"manual-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+        alert_id = f"manual-{_utcnow().strftime('%Y%m%d-%H%M%S')}"
         _create_alert(alert_id, "info", "manual", message)
         print(f"Created: {alert_id}")

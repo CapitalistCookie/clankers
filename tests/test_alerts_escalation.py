@@ -27,7 +27,7 @@ def _age(adir, alert_id, days):
     """Backdate an alert's first_seen."""
     p = adir / f"{alert_id}.json"
     a = json.loads(p.read_text())
-    a["first_seen"] = (datetime.utcnow() - timedelta(days=days, hours=1)) \
+    a["first_seen"] = (datetime.now(timezone.utc) - timedelta(days=days, hours=1)) \
         .strftime("%Y-%m-%dT%H:%M:%SZ")
     p.write_text(json.dumps(a))
 
@@ -173,3 +173,82 @@ def test_alert_birth_order_and_formats(tmp_path):
     assert abs((datetime.now(timezone.utc).replace(tzinfo=None) - b({}, str(p)))
                - timedelta(days=3)) < timedelta(minutes=5)          # mtime fallback
     assert b({}) is None
+
+
+def test_ntfy_utf8_json_publish_and_2topic_ops_routing(monkeypatch):
+    """Non-ASCII titles (em-dash —, ellipsis …, emoji 🚀) never crash with latin-1
+    UnicodeEncodeError, and ops vs sessions topic_kind routes cleanly."""
+    import urllib.request
+
+    captured = []
+
+    class _Resp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_urlopen(req, timeout=10):
+        captured.append(req)
+        return _Resp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("CLANKER_NTFY_SERVER", "http://127.0.0.1:2586/")
+    monkeypatch.setenv("CLANKER_NTFY_TOPIC", "fleet-sessions")
+    monkeypatch.setenv("CLANKER_NTFY_OPS_TOPIC", "fleet-ops")
+    monkeypatch.setenv("CLANKER_NTFY_TOKEN", "sec-tok")
+
+    # 1. Default topic_kind="ops" routes to CLANKER_NTFY_OPS_TOPIC with UTF-8 JSON body
+    title = "clanker-cc finished — your turn … 🚀"
+    assert alerts._ntfy(title, "body — utf8", priority="max", tags="warning,rocket",
+                        click="https://dash.example/#s=clanker-cc") is True
+    req = captured[-1]
+    assert req.full_url == "http://127.0.0.1:2586"
+    assert req.get_header("Authorization") == "Bearer sec-tok"
+    body = json.loads(req.data.decode("utf-8"))
+    assert body == {
+        "topic": "fleet-ops",
+        "title": title,
+        "message": "body — utf8",
+        "priority": 5,
+        "tags": ["warning", "rocket"],
+        "click": "https://dash.example/#s=clanker-cc",
+    }
+
+    # 2. topic_kind="sessions" routes to CLANKER_NTFY_TOPIC
+    assert alerts._ntfy("session ping — ok", "hi", priority="default", tags="", topic_kind="sessions") is True
+    body2 = json.loads(captured[-1].data.decode("utf-8"))
+    assert body2["topic"] == "fleet-sessions" and body2["priority"] == 3 and "tags" not in body2
+
+    # 3. Fallback: when CLANKER_NTFY_OPS_TOPIC is unset, ops falls back to CLANKER_NTFY_TOPIC
+    monkeypatch.delenv("CLANKER_NTFY_OPS_TOPIC", raising=False)
+    assert alerts._ntfy("fallback — ops", "msg", priority="high", topic_kind="ops") is True
+    body3 = json.loads(captured[-1].data.decode("utf-8"))
+    assert body3["topic"] == "fleet-sessions" and body3["priority"] == 4
+
+
+def test_dynamic_clanker_data_and_compat_wired_into_alert_check(tmp_path, monkeypatch, capsys):
+    """Law 9: changing CLANKER_DATA after import redirects alert storage dynamically,
+    and `handle_alert('check', cron=True)` runs check_compat()."""
+    monkeypatch.setattr(alerts, "DATA_DIR", alerts._DEFAULT_DATA_DIR)
+    monkeypatch.setattr(alerts, "ALERTS_DIR", alerts._DEFAULT_ALERTS_DIR)
+    d = tmp_path / "dyn_data"
+    monkeypatch.setenv("CLANKER_DATA", str(d))
+    monkeypatch.setenv("CLANKER_CLAUDE_DIR", str(tmp_path / "unmanaged_claude"))
+    monkeypatch.delenv("CLANKER_NTFY_TOPIC", raising=False)
+    monkeypatch.delenv("CLANKER_NTFY_OPS_TOPIC", raising=False)
+
+    alerts._create_alert("dyn-1", "info", "test", "dynamic path works")
+    assert (d / "alerts" / "dyn-1.json").is_file()
+
+    monkeypatch.setattr(alerts, "_run_health_checks", lambda: {"disk": {"status": "ok"}})
+    monkeypatch.setattr(alerts, "check_pings", lambda: [])
+    monkeypatch.setattr(alerts, "_check_agy", lambda r: None)
+    monkeypatch.setattr(alerts, "check_usage", lambda: [])
+    called = []
+    monkeypatch.setattr(alerts, "check_compat", lambda: (called.append(True) or {"ok": True, "failures": []}))
+
+    capsys.readouterr()
+    alerts.handle_alert("check", cron=True)
+    record = json.loads(capsys.readouterr().out.strip())
+    assert called == [True]
+    assert record["checks"]["compat"] == {"status": "ok"}

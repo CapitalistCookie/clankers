@@ -35,10 +35,12 @@ by hand. It stops and tells you to use `--force`.
 | `pre-commit-verification.sh` | dispatcher gate 3 | Advice before a commit, only in a repo that the clanker registry lists with the archetype `research`. |
 | `ssh-tunnel-port-guard.py` | dispatcher gate 4 | Deny for a local forward to a port that is in use. |
 | `tmux-server-guard.py` | dispatcher gate 5 | Deny for a command that would kill the box's tmux server or all its sessions: `tmux kill-server` / `kill-session -a` without a private `-S`/`-L` socket (TMUX_TMPDIR does not count: $TMUX wins), `pkill`/`killall`/`kill $(pgrep …)` of tmux, `systemctl stop` of a tmux unit. Incident 2026-11-20. `--check '<command>'` prints the verdict. Tests: `tests/test_tmux_server_guard.py` in the repo root. |
+| `daemon-shell-guard.py` | dispatcher gate 7 | Deny for launching a standing dev server or port forwarder (`vite`, `next dev`, `uvicorn`, `gunicorn`, `python3 -m http.server`, `socat`, `tailscale serve/funnel`, `ssh -N/-L/-R`) as a raw background shell instead of `systemd-run --user`. Ephemeral test commands with `trap ... EXIT` or `kill` pass. `--selftest` runs built-in checks. Tests: `tests/test_daemon_shell_guard.py`. |
 | `context-gauge.sh` | PostToolUse `*`, timeout 10 s | The fast wrapper of the context gauge. It needs `context-gauge.py` in the same directory. It also gives a session its notices: see `session-notice.py`. |
 | `session-notice.py` | none (dependency) | `context-gauge.sh` runs it when the notices in `$CLANKER_DATA/notices` changed. It gives each session, and each of its subagents, the text of a notice one time. Tests: `tests/test_session_notice.py` in the repo root. |
-| `iron-law-check.sh` | Stop, `asyncRewake`, timeout 30 s | Blocks a success claim that has no evidence token. It has a `--selftest`. |
+| `iron-law-check.sh` | Stop, `asyncRewake`, timeout 30 s | Blocks a success claim that has no evidence token, a single-axis Pareto claim, or a buried operator question / ghost wait. It has a `--selftest`. |
 | `pareto-gate.py` | none (dependency) | Global rule 35. `iron-law-check.sh` runs it on the final answer, and `subagent-delivery-gate.py` loads it for briefs: a gain or an order to tune must name speed, quality and space. The Antigravity CLI runs the same file, see "Antigravity hosts". Tests: `tests/test_pareto_gate.py`. |
+| `turn-structure-gate.py` | none (dependency) | `iron-law-check.sh` runs it on Stop (both Claude Code and Antigravity): nudges once per turn when an earlier direct operator question is buried outside the closing 4 lines without `NEEDS-YOU:`, or when closing lines promise an autonomous callback/`NEXT:` with 0 background launches. `--selftest` runs built-in checks. Tests: `tests/test_turn_structure_gate.py`. |
 | `last-assistant-msg.py` | none (dependency) | `iron-law-check.sh` uses it to read the last assistant message. |
 | `closure-claim-verifier.sh` | PostToolUse `Bash`, `if: Bash(git commit *)` | Warns when a commit claims a closure but shows no integration-test evidence. |
 | `post-build-review-reminder.sh` | PostToolUse `Bash`, `if: Bash(git *)` | Asks for comments and concerns after `git commit` or `git push`. |
@@ -71,8 +73,9 @@ must not import the repo's `lib` modules. A test in `tests/test_synccmd.py` enfo
 | 4 | `ssh-tunnel-port-guard.py` | 10 | Yes |
 | 5 | `tmux-server-guard.py` | 10 | Yes |
 | 6 | the script that `COPY_GUARD` in `harness.env` names | 5 | No. It is a script of the operator. |
+| 7 | `daemon-shell-guard.py` | 5 | Yes |
 
-CAUTION: Install the dispatcher together with its three Python gates. The dispatcher starts a
+CAUTION: Install the dispatcher together with its four Python gates. The dispatcher starts a
 Python gate with `python3 <path>`. If the file is missing, `python3` exits with code 2, and the
 dispatcher blocks the command. If a Bash gate is missing, `bash` exits with code 127, and the
 dispatcher skips that gate. If the file of gate 6 is missing, the dispatcher skips gate 6.

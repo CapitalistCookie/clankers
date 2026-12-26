@@ -14,6 +14,7 @@ the server's 200 and the next statement can send one twice.
 status of a turn: due -> sent | dropped (the operator wrote first, or the mute matches);
 skip = decided silent. `missed` rows are the watchdog's own.
 """
+import hashlib
 import json
 import os
 import sqlite3
@@ -21,21 +22,48 @@ import time
 
 KEEP_SECS = 14 * 86400
 BACKOFF = (15, 30)                   # s after a failed send; the last one repeats
+CLEAR_MAX_TRIES = 5                  # dead sequence clears drop after 5 tries so they never wedge
 AGGREGATE_FROM = 5                   # so many due at once (an outage, a limit for all) are one ping
 UNDELIVERED_SECS = 180
 TICK_STALE_SECS = 180
 MISSED_SECS = 120
 PRIORITY = ["min", "low", "default", "high", "urgent", "max"]
+SEQ_PREFIX = {
+    "decision": "gate",
+    "error": "err",
+    "question": "ask",
+    "limit": "lim",
+    "finished": "done",
+    "answered": None,
+    "milestone": "mile",
+    "update": "upd",
+}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS turns (
   key TEXT PRIMARY KEY, sid TEXT, name TEXT, t_end REAL, by TEXT, status TEXT, reason TEXT,
   title TEXT, prio TEXT, tags TEXT, body TEXT, decided_at REAL, due_at REAL,
-  tries INTEGER DEFAULT 0, sent_at REAL);
+  tries INTEGER DEFAULT 0, sent_at REAL, seq_id TEXT, topic_kind TEXT DEFAULT 'sessions');
 CREATE INDEX IF NOT EXISTS turns_sid ON turns (sid, t_end);
 CREATE INDEX IF NOT EXISTS turns_due ON turns (status) WHERE status = 'due';
 CREATE TABLE IF NOT EXISTS readers (path TEXT PRIMARY KEY, sid TEXT, name TEXT, state TEXT, seen REAL);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v REAL);
+CREATE TABLE IF NOT EXISTS active_seqs (
+  seq_id TEXT PRIMARY KEY, sid TEXT, topic_kind TEXT, kind TEXT, updated_at REAL);
+CREATE INDEX IF NOT EXISTS active_seqs_sid ON active_seqs (sid);
+CREATE TABLE IF NOT EXISTS clears (
+  seq_id TEXT PRIMARY KEY, topic_kind TEXT DEFAULT 'sessions', action TEXT DEFAULT 'clear',
+  due_at REAL, tries INTEGER DEFAULT 0);
 """
+
+
+def seq_slug(sid):
+    """Deterministic 16-char URL-safe [a-z0-9] digest for X-Sequence-ID paths."""
+    return hashlib.sha1(str(sid).encode()).hexdigest()[:16]
+
+
+def seq_id_for(what, sid):
+    pref = SEQ_PREFIX.get(what)
+    return f"{pref}-{seq_slug(sid)}" if pref and sid else None
 
 
 def path():
@@ -51,6 +79,11 @@ class Ledger:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(_SCHEMA)
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(turns)")}
+        if "seq_id" not in cols:
+            self.db.execute("ALTER TABLE turns ADD COLUMN seq_id TEXT")
+        if "topic_kind" not in cols:
+            self.db.execute("ALTER TABLE turns ADD COLUMN topic_kind TEXT DEFAULT 'sessions'")
         self.db.execute("INSERT OR IGNORE INTO meta VALUES ('installed_at', ?)", (now or time.time(),))
 
     def close(self):
@@ -85,20 +118,24 @@ class Ledger:
 
     def _insert(self, rows):
         for r in rows:
+            row = {"title": None, "prio": None, "tags": None, "body": None,
+                   "seq_id": None, "topic_kind": "sessions", **r}
+            if not row.get("topic_kind"):
+                row["topic_kind"] = "sessions"
             self.db.execute(
                 "INSERT OR IGNORE INTO turns (key, sid, name, t_end, by, status, reason, title, prio, tags, body,"
-                " decided_at, due_at) VALUES (:key,:sid,:name,:t_end,:by,:status,:reason,:title,:prio,:tags,:body,"
-                ":decided_at,:decided_at)",
-                {"title": None, "prio": None, "tags": None, "body": None, **r})
+                " decided_at, due_at, seq_id, topic_kind) VALUES (:key,:sid,:name,:t_end,:by,:status,:reason,"
+                ":title,:prio,:tags,:body,:decided_at,:decided_at,:seq_id,:topic_kind)",
+                row)
 
     def known(self, key):
         return self.db.execute("SELECT 1 FROM turns WHERE key = ?", (key,)).fetchone() is not None
 
     # ── delivery ──
-    def due(self, now):
-        """The pings to send now, as [(title, prio, tags, body, [keys])]. Several of one
-        session are one ping (the most urgent title, each body); AGGREGATE_FROM sessions
-        or more are one ping for all."""
+    def due_v2(self, now):
+        """The pings to send now, as [(title, prio, tags, body, [keys], seq_id, topic_kind)].
+        Several of one session are one ping (the most urgent title, each body); AGGREGATE_FROM
+        sessions or more are one ping for all (with seq_id=None)."""
         rows = self.db.execute("SELECT * FROM turns WHERE status = 'due' AND due_at <= ? ORDER BY t_end", (now,)).fetchall()
         per = {}
         for r in rows:
@@ -108,14 +145,21 @@ class Ledger:
         for rs in per.values():
             top = max(rs, key=lambda r: (rank(r["prio"]), r["t_end"]))
             bodies = list(dict.fromkeys(r["body"] or "" for r in rs))
-            out.append((top["title"], top["prio"], top["tags"], "\n".join(bodies[-4:]), [r["key"] for r in rs]))
+            out.append((top["title"], top["prio"], top["tags"], "\n".join(bodies[-4:]),
+                        [r["key"] for r in rs], top["seq_id"], top["topic_kind"] or "sessions"))
         if len(out) < AGGREGATE_FROM:
             return out
-        body = "\n".join(f"{t}: {b}".replace("\n", " ")[:160] for t, _p, _g, b, _k in out[:12])
+        body = "\n".join(f"{t}: {b}".replace("\n", " ")[:160] for t, _p, _g, b, _k, _sq, _tk in out[:12])
         more = f"\n(+{len(out) - 12} more)" if len(out) > 12 else ""
         news = all(o[0].endswith(": update") for o in out)
-        return [(f"{len(out)} sessions {'have news' if news else 'need you'}", max((o[1] for o in out), key=rank), "bell", body + more,
-                 [k for o in out for k in o[4]])]
+        agg_topic = "ops" if all(o[6] == "ops" for o in out) else "sessions"
+        return [(f"{len(out)} sessions {'have news' if news else 'need you'}",
+                 max((o[1] for o in out), key=rank), "bell", body + more,
+                 [k for o in out for k in o[4]], None, agg_topic)]
+
+    def due(self, now):
+        """The pings to send now, as [(title, prio, tags, body, [keys])]."""
+        return [o[:5] for o in self.due_v2(now)]
 
     def whose(self, keys):
         """(sid, name) of the one session these pings are about, or None for several."""
@@ -126,8 +170,44 @@ class Ledger:
         self.db.execute(f"UPDATE turns SET {sql} WHERE status = 'due' AND key IN ({','.join('?' * len(keys))})",
                         (*args, *keys))
 
+    def _enqueue_clear(self, seq_id, topic_kind, action, due_at=0.0):
+        if not seq_id:
+            return
+        self.db.execute(
+            "INSERT INTO clears (seq_id, topic_kind, action, due_at, tries) VALUES (?, ?, ?, ?, 0)"
+            " ON CONFLICT(seq_id) DO UPDATE SET action = CASE WHEN excluded.action = 'delete' THEN 'delete' ELSE clears.action END",
+            (seq_id, topic_kind or "sessions", action, due_at),
+        )
+
     def sent(self, keys, now):
+        if not keys:
+            return
+        rows = self.db.execute(
+            f"SELECT sid, prio, t_end, seq_id, topic_kind FROM turns WHERE status = 'due' AND key IN ({','.join('?' * len(keys))})",
+            keys,
+        ).fetchall()
         self._set(keys, "status = 'sent', sent_at = ?, tries = tries + 1", now)
+        per = {}
+        for r in rows:
+            per.setdefault(r["sid"], []).append(r)
+        rank = lambda p: PRIORITY.index(p) if p in PRIORITY else 2
+        aggregated = len(per) >= AGGREGATE_FROM
+        for sid, rs in per.items():
+            top = max(rs, key=lambda r: (rank(r["prio"]), r["t_end"]))
+            kinds_in_rs = {r["seq_id"].split("-", 1)[0] for r in rs if r["seq_id"] and "-" in r["seq_id"]}
+            if sid and kinds_in_rs & {"ask", "done", "mile"}:
+                for u in self.db.execute(
+                    "SELECT seq_id, topic_kind FROM active_seqs WHERE sid = ? AND kind = 'upd'", (sid,)
+                ).fetchall():
+                    self._enqueue_clear(u["seq_id"], u["topic_kind"], "delete", now)
+            if not aggregated and top["seq_id"]:
+                sq = top["seq_id"]
+                kind = sq.split("-", 1)[0] if "-" in sq else sq
+                self.db.execute("DELETE FROM clears WHERE seq_id = ?", (sq,))
+                self.db.execute(
+                    "INSERT OR REPLACE INTO active_seqs (seq_id, sid, topic_kind, kind, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (sq, sid, top["topic_kind"] or "sessions", kind, now),
+                )
 
     def sent_today(self, now):
         """How many pings went out since midnight UTC, when ntfy.sh counts anew."""
@@ -139,20 +219,57 @@ class Ledger:
 
     def answered(self, sid, since):
         """The operator wrote to the session at `since`: a ping for an earlier turn that is
-        still on its way is over."""
+        still on its way is over, and active ask/err/lim/upd sequences auto-clear."""
         self.db.execute("UPDATE turns SET status = 'dropped', reason = 'the operator has written since'"
                         " WHERE sid = ? AND status = 'due' AND t_end < ?", (sid, since))
+        for r in self.db.execute(
+            "SELECT seq_id, topic_kind, kind FROM active_seqs WHERE sid = ? AND kind IN ('ask', 'err', 'lim', 'upd')",
+            (sid,),
+        ).fetchall():
+            self._enqueue_clear(r["seq_id"], r["topic_kind"], "delete" if r["kind"] == "upd" else "clear", 0.0)
 
     def pending(self):
         return self.db.execute("SELECT 1 FROM turns WHERE status = 'due' LIMIT 1").fetchone() is not None
 
     def dialog_over(self, sid):
-        self.db.execute("UPDATE turns SET status = 'dropped', reason = 'the dialog was answered'"
-                        " WHERE status = 'due' AND by = 'dialog' AND sid = ?", (sid,))
+        has_due = self.db.execute(
+            "SELECT 1 FROM turns WHERE status = 'due' AND by = 'dialog' AND sid = ? LIMIT 1", (sid,)
+        ).fetchone()
+        gates = self.db.execute(
+            "SELECT seq_id, topic_kind FROM active_seqs WHERE sid = ? AND kind = 'gate'", (sid,)
+        ).fetchall()
+        if not has_due and not gates:
+            return
+        if has_due:
+            self.db.execute("UPDATE turns SET status = 'dropped', reason = 'the dialog was answered'"
+                            " WHERE status = 'due' AND by = 'dialog' AND sid = ?", (sid,))
+        for r in gates:
+            self._enqueue_clear(r["seq_id"], r["topic_kind"], "clear", 0.0)
+
+    def clears_due(self, now):
+        return [(r["seq_id"], r["topic_kind"] or "sessions", r["action"] or "clear")
+                for r in self.db.execute("SELECT seq_id, topic_kind, action FROM clears WHERE due_at <= ? ORDER BY due_at", (now,))]
+
+    def clear_done(self, seq_id):
+        self.db.execute("DELETE FROM clears WHERE seq_id = ?", (seq_id,))
+        self.db.execute("DELETE FROM active_seqs WHERE seq_id = ?", (seq_id,))
+
+    def clear_failed(self, seq_id, now, not_before=0.0):
+        r = self.db.execute("SELECT tries FROM clears WHERE seq_id = ?", (seq_id,)).fetchone()
+        if not r:
+            return
+        n = (r["tries"] or 0)
+        if n + 1 >= CLEAR_MAX_TRIES:
+            self.clear_done(seq_id)
+            return
+        due = max(now + BACKOFF[min(n, len(BACKOFF) - 1)], not_before)
+        self.db.execute("UPDATE clears SET tries = ?, due_at = ? WHERE seq_id = ?", (n + 1, due, seq_id))
 
     def prune(self, now):
         self.db.execute("DELETE FROM turns WHERE t_end < ? AND status != 'due'", (now - KEEP_SECS,))
         self.db.execute("DELETE FROM readers WHERE seen < ?", (now - KEEP_SECS,))
+        self.db.execute("DELETE FROM active_seqs WHERE updated_at < ?", (now - KEEP_SECS,))
+        self.db.execute("DELETE FROM clears WHERE due_at > 0 AND due_at < ?", (now - KEEP_SECS,))
 
 
 def open_questions():

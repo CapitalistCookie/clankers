@@ -164,3 +164,50 @@ def test_a_local_command_after_the_last_answer_is_no_message_without_a_reply():
     no_reply = ("waiting", "your message has no reply yet")
     assert turns.claude_turn([said, user("go on"), *model]) == no_reply
     assert turns.claude_turn([said, user("<command-name>/review</command-name>")]) == no_reply     # a prompt command
+
+
+@pytest.mark.parametrize("text,want", [
+    ("NEEDS-YOU: Should I deploy to production?", ("question", "Should I deploy to production?")),
+    ("- **NEEDS-YOU:** Pick slot a1 or a2", ("question", "Pick slot a1 or a2")),
+    ("**MILESTONE: Phase 1 indexing complete**", ("milestone", "Phase 1 indexing complete")),
+    ("MILESTONE: 10k rows migrated\nStarting verification.", ("milestone", "10k rows migrated")),
+    ("DONE: Shipped notify-v2 Track A.", ("done", "Shipped notify-v2 Track A.")),
+    ("NEXT: Running full integration suite.", ("next", "Running full integration suite.")),
+    # Priority ordering: NEEDS-YOU > MILESTONE > DONE > NEXT
+    ("MILESTONE: Built binary\nNEEDS-YOU: Approve rollout", ("question", "Approve rollout")),
+    ("NEXT: Step 2\nMILESTONE: Step 1 green", ("milestone", "Step 1 green")),
+    ("NEXT: Step 2\nDONE: Step 1 green", ("done", "Step 1 green")),
+    # Code fences and non-uppercase prose labels must NOT match
+    ("```\nNEEDS-YOU: inside code fence\n```\nAll green.", None),
+    ("`NEEDS-YOU: inline code`", None),
+    ("- Next: the headset pictures, at 07:00.", None),
+    ("Done: 3 files updated.", None),
+    ("", None),
+    (None, None),
+])
+def test_structured_tag_parses_non_fenced_explicit_markers(text, want):
+    assert turns.structured_tag(text) == want
+
+
+def test_classify_text_and_agy_turn_recognize_needs_you_marker():
+    msg = "Built both configs.\nNEEDS-YOU: Choose config A or config B"
+    assert turns.classify_text(msg) == ("waiting", "Choose config A or config B")
+    assert turns.agy_turn(msg) == ("waiting", "Choose config A or config B")
+    assert turns.agy_turn({"status": "DONE", "text": msg}) == ("waiting", "Choose config A or config B")
+    assert turns.claude_turn([user("go"), say(msg)]) == ("waiting", "Choose config A or config B")
+
+
+@pytest.mark.parametrize("text,want", [
+    ("Prepared two plans.\n\nLet me know which option you prefer.", "Let me know which option you prefer."),
+    ("Staging is ready. Let me know whether I should promote to prod.", "Let me know whether I should promote to prod."),
+    ("Diff is clean.\nTell me if you want me to push this branch.", "Tell me if you want me to push this branch."),
+    ("Three candidates:\n1. Fast\n2. Balanced\nReply with option 1 or 2.", "Reply with option 1 or 2."),
+    ("Pick a slot:\nReply with 1 or 2.", "Reply with 1 or 2."),
+    ("Ready to proceed. Reply with your choice.", "Reply with your choice."),
+    # Negated or buried in an early paragraph (above closing paragraph and last 4 lines) -> None
+    ("No need to let me know if it passes.", None),
+    ("Don't tell me which one yet.", None),
+    ("Earlier notes said let me know if latency spikes.\n\nResults:\n- p50: 1ms\n- p99: 3ms\n- errors: 0\n- status: green", None),
+])
+def test_needs_you_closing_imperative_handoffs(text, want):
+    assert turns.needs_you(text) == want

@@ -26,20 +26,70 @@ WAIT_SECS = 8                      # one call waits this long for news: a new se
 SETTLE_WAIT_SECS = 2               # the same while a turn waits for its verdict
 AT_REST = ("done", "waiting", "limit", "error")
 
-# Runs on the host. argv: {"items": {conversation: byte offset or null}, "wait": s, "first": bytes}.
+# Runs on the host. argv: {"items": {conversation: byte offset | [offset, kind] | null}, "wait": s, "first": bytes,
+# optional "open_turn": bool, optional "states": {pane_or_cid: mtime_ns}}.
 _FOLLOW_PY = r"""
-import json, os, sys, time
+import json, os, select, sys, time
 H = os.path.expanduser("~")
 req = json.loads(sys.argv[1])
 CUT = {"USER_INPUT": 400, "GENERIC": 200, "SYSTEM_MESSAGE": 900, "ERROR_MESSAGE": 600}
+IN_MASK = 0xFCB
 
 
 def find(cid):
     rel = H + "/.gemini/antigravity-cli/brain/" + cid + "/.system_generated/logs/transcript"
     for base in (rel, H + "/.clanker-agy/ct" + rel):
-        for p in (base + "_full.jsonl", base + ".jsonl"):
+        for suffix, kind in ((".jsonl", "compact"), ("_full.jsonl", "full")):
+            p = base + suffix
             if os.path.isfile(p):
-                return p
+                return p, kind
+    return None, None
+
+
+def watch_dirs(cids):
+    dirs = []
+    for sd in (H + "/.cache/agy-state", H + "/.clanker-agy/ct" + H + "/.cache/agy-state", H + "/.cache"):
+        if os.path.isdir(sd):
+            dirs.append(sd)
+    for cid in cids:
+        rel = H + "/.gemini/antigravity-cli/brain/" + cid + "/.system_generated/logs"
+        for d in (rel, H + "/.clanker-agy/ct" + rel):
+            cur = d
+            while cur and cur != "/" and not os.path.isdir(cur):
+                cur = os.path.dirname(cur)
+            if cur and os.path.isdir(cur):
+                dirs.append(cur)
+    return dirs
+
+
+def state_sigs():
+    sigs = {}
+    for sd in (H + "/.cache/agy-state", H + "/.clanker-agy/ct" + H + "/.cache/agy-state"):
+        try:
+            names = os.listdir(sd)
+        except OSError:
+            continue
+        for n in names:
+            if n.endswith(".json") and not n.startswith("."):
+                try:
+                    sigs[n[:-5]] = os.stat(sd + "/" + n).st_mtime_ns
+                except OSError:
+                    pass
+    return sigs
+
+
+def init_inotify():
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        init1 = libc.inotify_init1
+        init1.argtypes, init1.restype = [ctypes.c_int], ctypes.c_int
+        add_w = libc.inotify_add_watch
+        add_w.argtypes, add_w.restype = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_int
+        fd = init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        return (fd, add_w) if fd >= 0 else (None, None)
+    except Exception:
+        return None, None
 
 
 def short(d):
@@ -56,7 +106,10 @@ def short(d):
     return r
 
 
-def news(p, pos):
+def news(p, pkind, val):
+    pos, kind = (val[0], val[1] if len(val) > 1 else None) if isinstance(val, list) else (val, None)
+    if kind is not None and kind != pkind:
+        pos = None
     size = os.path.getsize(p)
     if pos is None or pos > size:
         pos = max(0, size - req["first"])
@@ -80,29 +133,65 @@ def news(p, pos):
             r = None
         if r:
             rows.append(r)
-    return {"pos": pos + n, "rows": rows} if n else None
+    return {"pos": pos + n, "kind": pkind, "rows": rows} if n else None
 
 
+want_meta = "open_turn" in req or "states" in req
+wake_state = bool(req.get("open_turn") or ("states" in req and req["states"] is not None))
+base_states = req["states"] if isinstance(req.get("states"), dict) else state_sigs()
+cur_states, state_changed = base_states, False
+ifd, add_w = init_inotify() if req.get("wait", 0) > 0 else (None, None)
+watched = set()
 end, out = time.time() + req["wait"], {}
-while True:
-    for cid, pos in req["items"].items():
+try:
+    while True:
+        for cid, val in req["items"].items():
+            try:
+                p, pkind = find(cid)
+                got = news(p, pkind, val) if p else None
+            except OSError:
+                got = None
+            if got:
+                out[cid] = got
+        if want_meta:
+            cur_states = state_sigs()
+            state_changed = wake_state and (cur_states != base_states)
+        if out or state_changed or time.time() >= end:
+            break
+        if ifd is not None:
+            for d in watch_dirs(req["items"]):
+                if d not in watched:
+                    if add_w(ifd, d.encode("utf-8", "surrogateescape"), IN_MASK) >= 0:
+                        watched.add(d)
+            rem = max(0.0, end - time.time())
+            if rem <= 0:
+                break
+            if select.select([ifd], [], [], min(rem, 1.0))[0]:
+                while True:
+                    try:
+                        if not os.read(ifd, 65536):
+                            break
+                    except OSError:
+                        break
+        else:
+            time.sleep(min(0.25, max(0.0, end - time.time())))
+finally:
+    if ifd is not None:
         try:
-            p = find(cid)
-            got = news(p, pos) if p else None
+            os.close(ifd)
         except OSError:
-            got = None
-        if got:
-            out[cid] = got
-    if out or time.time() >= end:
-        break
-    time.sleep(0.5)
+            pass
+if want_meta:
+    out["_states"] = cur_states
+    if state_changed:
+        out["_state_changed"] = True
 print(json.dumps(out))
 """
 _SENDER = re.compile(r"sender=(\S+) priority=MESSAGE_PRIORITY_(\w+)")
 
 
 def new_state(path):
-    return dict(turnwatch.new_state(path, None), step=0, ends=[])
+    return dict(turnwatch.new_state(path, None), step=0, ends=[], kind=None)
 
 
 def feed(st, r, cid):
@@ -171,6 +260,7 @@ class Watcher:
         self.saved, self.fresh, self.ticked = {}, set(), 0.0
         self.since = max(ledger.meta("installed_at"), (ledger.meta("agy_tick_at") or ledger.meta("tick_at") or 0) - 60)
         self.notices = {}                        # host -> the version of the notices that it has
+        self.host_states = {}                    # host -> last seen ~/.cache/agy-state mtime map
         self.prev, self.fanned = {}, set()       # name -> the last state seen; names told of a fan-out
 
     def _mine(self, rows, now):
@@ -189,15 +279,19 @@ class Watcher:
 
     def read(self, rows, now, wait=None):
         """Take what the transcripts got since the last call, or wait for it. True: there was news."""
-        mine, by_host = self._mine(rows, now), {}
+        mine, by_host, open_by_host = self._mine(rows, now), {}, {}
         open_turn = False
         for p, (host, cid, name, _row) in mine.items():
             known = self.readers.get(p)
             if not known:
                 known = self.readers[p] = (f"agy:{cid}", name, new_state(p), now)
                 self.fresh.add(p)
-            open_turn = open_turn or bool(known[2]["end"] or known[2]["ends"])
-            by_host.setdefault(host, {})[cid] = known[2]["pos"]
+            st = known[2]
+            is_open = bool(st["end"] or st["ends"])
+            open_turn = open_turn or is_open
+            open_by_host[host] = open_by_host.get(host, False) or is_open
+            kind = st.get("kind") or ("full" if st["pos"] is not None and "kind" not in st else None)
+            by_host.setdefault(host, {})[cid] = [st["pos"], kind]
         for host in by_host:
             try:
                 self.notices[host] = agyhost.push_notices(remote.hosts()[host], self.notices.get(host))
@@ -208,27 +302,49 @@ class Watcher:
         if len(by_host) > 1:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(len(by_host)) as ex:
-                got = list(ex.map(lambda h: (h, self._ask(h, by_host[h], wait)), by_host))
+                got = list(ex.map(lambda h: (h, self._ask(
+                    h, by_host[h], wait, open_turn=open_by_host.get(h, False),
+                    states=self.host_states.get(h) if open_by_host.get(h, False) else None,
+                )), by_host))
         else:
-            got = [(h, self._ask(h, items, wait)) for h, items in by_host.items()]
+            got = [(h, self._ask(
+                h, items, wait, open_turn=open_by_host.get(h, False),
+                states=self.host_states.get(h) if open_by_host.get(h, False) else None,
+            )) for h, items in by_host.items()]
         news = False
         for host, answer in got:
-            for cid, a in answer.items():
+            if not isinstance(answer, dict):
+                continue
+            ans = dict(answer)
+            st_map = ans.pop("_states", None)
+            if isinstance(st_map, dict):
+                self.host_states[host] = st_map
+            if ans.pop("_state_changed", False) and open_by_host.get(host, False):
+                news = True
+            for cid, a in ans.items():
+                if not isinstance(a, dict) or "rows" not in a:
+                    continue
                 st = self.readers[f"{PREFIX}{host}/{cid}"][2]
                 for r in a["rows"]:
                     try:
                         st["ends"] += feed(st, r, cid)
                     except Exception as e:       # one odd record never holds up the rest
                         self.on_fault(cid, e)
-                st["pos"], news = a["pos"], True
+                st["pos"] = a["pos"]
+                if "kind" in a:
+                    st["kind"] = a["kind"]
+                news = True
         return news
 
     @staticmethod
-    def _ask(host_name, items, wait):
+    def _ask(host_name, items, wait, open_turn=False, states=None):
         h = remote.hosts().get(host_name)
         if not h:
             return {}
-        req = json.dumps({"items": items, "wait": wait, "first": turnwatch.FIRST_READ_BYTES})
+        payload = {"items": items, "wait": wait, "first": turnwatch.FIRST_READ_BYTES, "open_turn": bool(open_turn)}
+        if states is not None:
+            payload["states"] = states
+        req = json.dumps(payload)
         try:
             p = remote.run(h, f"python3 -c {remote.q(_FOLLOW_PY)} {remote.q(req)}", timeout=wait + 12)
             return json.loads(p.stdout) if p.returncode == 0 else {}
@@ -260,8 +376,9 @@ class Watcher:
     def _session(self, p, name, row, now):
         sid, _old, st, seen = self.readers[p]
         status, found, st["ends"] = status_of(row), st["ends"], []
-        if st["end"] and settled(row) or st["end"] and not st["end"]["err"] and now - st["end"]["t"] >= turnwatch.UNCONFIRMED_BUSY_SECS:
-            st["end"].update(done=now, agents=int((row or {}).get("agents") or 0) + int((row or {}).get("tasks") or 0))
+        if st["end"] and (settled(row) or now - st["end"]["t"] >= turnwatch.UNCONFIRMED_BUSY_SECS):
+            done = min(now, st["end"]["t"]) if st["end"].get("t") else now
+            st["end"].update(done=done, agents=int((row or {}).get("agents") or 0) + int((row or {}).get("tasks") or 0))
             found.append(turnwatch._finish(st, None))
         first = p in self.fresh
         if first:
@@ -276,7 +393,7 @@ class Watcher:
         if st["human_t"] > st.get("told", 0):
             st["told"] = st["human_t"]
             self.ledger.answered(sid, st["human_t"])
-        if self.pending and row and row.get("state") != "decision":
+        if row and row.get("state") != "decision":
             self.ledger.dialog_over(sid)
         return len(rows)
 

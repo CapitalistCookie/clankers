@@ -178,12 +178,12 @@ def test_dispatcher_gate_error_is_logged_and_fails_open(tmp_path):
 
 
 def test_python_gate_malformed_payload_is_logged(tmp_path):
-    r = _run([sys.executable, os.path.join(HARNESS, "task-payload-gate.py")], _env(tmp_path),
-             "{not json")
-    assert r.returncode == 0 and r.stdout == ""
-    row = _rows(tmp_path)[-1]
-    assert row["hook"] == "task-payload-gate.py" and row["rc"] == 1
-    assert row["stderr_tail"].startswith("parse hook input: ") and "JSONDecodeError" in row["stderr_tail"]
+    for name in ("task-payload-gate.py", "daemon-shell-guard.py", "turn-structure-gate.py"):
+        r = _run([sys.executable, os.path.join(HARNESS, name)], _env(tmp_path), "{not json")
+        assert r.returncode == 0 and r.stdout == ""
+        row = _rows(tmp_path)[-1]
+        assert row["hook"] == name and row["rc"] == 1
+        assert row["stderr_tail"].startswith("parse hook input: ") and "JSONDecodeError" in row["stderr_tail"]
 
 
 def test_registry_lookup_failure_is_logged_not_silent(tmp_path):
@@ -235,6 +235,8 @@ def test_normal_payloads_log_nothing(tmp_path):
         ("harness/pre-commit-verification.sh", base),
         ("harness/gpu-vm-guard.py", base),
         ("harness/ssh-tunnel-port-guard.py", base),
+        ("harness/daemon-shell-guard.py", base),
+        ("harness/turn-structure-gate.py", dict(base, last_assistant_message="looked at it")),
         ("harness/task-payload-gate.py", dict(base, tool_name="TaskCreate",
                                                tool_input={"subject": "s", "description": "d"})),
         ("harness/watch-gate.py", dict(base, tool_name="CronCreate",

@@ -1,10 +1,13 @@
 """The pings of agy sessions: the real reader (its script runs in a python of its own, on files
 of a fake home), the real rule, ledger and sender. Only ssh, the fleet read and the phone are fakes."""
 import asyncio
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import types
 from datetime import datetime, timezone
 
@@ -12,7 +15,9 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 _OLD_DATA = os.environ.get("CLANKER_DATA")
-os.environ.setdefault("CLANKER_DATA", "/tmp/clanker-test-import")
+_IMPORT_TMP = tempfile.mkdtemp(prefix="clk-agyntfy-test-")
+atexit.register(shutil.rmtree, _IMPORT_TMP, True)
+os.environ.setdefault("CLANKER_DATA", _IMPORT_TMP)
 import agypings  # noqa: E402
 import pingledger  # noqa: E402
 import remote  # noqa: E402
@@ -77,7 +82,7 @@ def box(monkeypatch, tmp_path):
     async def snapshot(max_age=4.0):
         return ([] if ns.down else json.loads(json.dumps(ns.rows))), [], ns.down
 
-    async def post(http, title, prio, tags, body, now, muted_until, agent="cc", click=None):
+    async def post(http, title, prio, tags, body, now, muted_until, agent="cc", click=None, **kw):
         ns.posted.append((title, body))
         ns.links.append(click)
         return ns.deliver, muted_until
@@ -171,11 +176,116 @@ def test_limit_error_and_your_own_stop(box):
 def test_an_error_that_agy_tries_again_is_silent(box):
     s = Session(box, "p-agy", "c1").human(1).line(2, "SYSTEM", "ERROR_MESSAGE", error="API error (attempt 1): reset by peer")
     box.tick(3)
-    box.tick(200)                                           # still "working": it tries again
+    box.tick(60)                                            # still "working" (< 90s): it tries again
     assert box.posted == []
-    s.say(210, "Done.")
-    box.tick(211)
+    s.say(70, "Done.")
+    box.tick(71)
     assert box.titles() == ["p-agy finished — your turn"]
+
+
+def test_unconfirmed_error_and_limit_flush_even_when_not_settled(box):
+    # If agy hits a fatal error or quota limit and never writes an idle/error state file,
+    # st["end"] must STILL flush after UNCONFIRMED_BUSY_SECS (90s) instead of being lost!
+    e = Session(box, "err-agy", "ce").human(1)
+    e.line(2, "MODEL", "PLANNER_RESPONSE", "ERROR", error="fatal stream failure")
+    e.row["state"] = "working"                              # settled(row) is False!
+    lim = Session(box, "lim-agy", "cl").human(1)
+    lim.line(2, "SYSTEM", "ERROR_MESSAGE", error="429 resource_exhausted: quota reached")
+    lim.row["state"] = "working"                            # settled(row) is False!
+    box.tick(30)
+    assert box.posted == []
+    box.tick(95)                                            # >= 90s UNCONFIRMED_BUSY_SECS -> flushes!
+    assert sorted(box.titles()) == ["err-agy: erroring", "lim-agy: usage limit hit"]
+
+
+def test_wake_turn_does_not_double_wait_settle_secs_when_state_lags(box):
+    # PLANNER_RESPONSE finished at t=10, while statusline only updated to "done" at t=23 (13s later).
+    # Because done = st["end"]["t"] (10), age at t=23 is 13s >= SETTLE_SECS (12s) -> chimes immediately!
+    s = Session(box, "p-agy", "c1").wake(8)
+    s.say(10, "Background work complete.", state="working")  # state has not caught up yet at t=11
+    box.tick(11)
+    assert box.posted == []
+    s.row["state"] = "done"                                  # catches up at t=23
+    box.tick(23)
+    assert box.posted == [("p-agy finished — your turn", "Background work complete.")]
+
+
+def test_follow_py_prefers_compact_transcript_and_inotify_wakes_fast(tmp_path):
+    import threading
+    import time
+
+    home = tmp_path / "home"
+    logs = home / ".gemini/antigravity-cli/brain/c-fast/.system_generated/logs"
+    st_dir = home / ".cache/agy-state"
+    logs.mkdir(parents=True)
+    st_dir.mkdir(parents=True)
+
+    # Write DIFFERENT content to transcript.jsonl vs transcript_full.jsonl to prove compact preference
+    (logs / "transcript.jsonl").write_text(
+        json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "created_at": "2026-12-26T00:00:01Z", "content": "from-compact"}) + "\n"
+    )
+    (logs / "transcript_full.jsonl").write_text(
+        json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "created_at": "2026-12-26T00:00:01Z", "content": "from-full"}) + "\n"
+    )
+
+    def run_follow(req_dict):
+        p = subprocess.run(
+            [sys.executable, "-c", agypings._FOLLOW_PY, json.dumps(req_dict)],
+            capture_output=True, text=True, timeout=10,
+            env=dict(os.environ, HOME=str(home)),
+        )
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout)
+
+    got = run_follow({"items": {"c-fast": None}, "wait": 0, "first": 4096})
+    assert got["c-fast"]["kind"] == "compact"
+    assert got["c-fast"]["rows"][0]["c"] == "from-compact"
+    pos = got["c-fast"]["pos"]
+
+    # Switching from legacy "full" offset to "compact" re-anchors cleanly instead of mis-seeking
+    got_switch = run_follow({"items": {"c-fast": [999999, "full"]}, "wait": 0, "first": 4096})
+    assert got_switch["c-fast"]["kind"] == "compact"
+    assert got_switch["c-fast"]["rows"][0]["c"] == "from-compact"
+
+    # inotify wake test 1: transcript write wakes a 3.0s wait in < 0.6s
+    def append_later():
+        time.sleep(0.08)
+        with open(logs / "transcript.jsonl", "a") as f:
+            f.write(json.dumps({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                                "status": "DONE", "created_at": "2026-12-26T00:00:02Z", "content": "fast-wake"}) + "\n")
+
+    t = threading.Thread(target=append_later)
+    t0 = time.monotonic()
+    t.start()
+    got2 = run_follow({"items": {"c-fast": [pos, "compact"]}, "wait": 3.0, "first": 4096})
+    elapsed = time.monotonic() - t0
+    t.join()
+    assert got2["c-fast"]["rows"][0]["c"] == "fast-wake"
+    assert elapsed < 0.8, f"expected fast inotify wake, took {elapsed:.3f}s"
+    pos2 = got2["c-fast"]["pos"]
+
+    # inotify wake test 2: ~/.cache/agy-state update while open_turn=True wakes a 3.0s wait immediately
+    (st_dir / "7.json").write_text(json.dumps({"pane": "%7", "state": {"agent_state": "working"}}))
+    init_meta = run_follow({"items": {"c-fast": [pos2, "compact"]}, "wait": 0, "first": 4096, "open_turn": True})
+    prev_states = init_meta["_states"]
+
+    def touch_state_later():
+        time.sleep(0.08)
+        tmp = st_dir / ".7.json.tmp"
+        tmp.write_text(json.dumps({"pane": "%7", "state": {"agent_state": "reviewing"}}))
+        os.replace(tmp, st_dir / "7.json")
+
+    t2 = threading.Thread(target=touch_state_later)
+    t0 = time.monotonic()
+    t2.start()
+    got3 = run_follow({"items": {"c-fast": [pos2, "compact"]}, "wait": 3.0, "first": 4096,
+                       "open_turn": True, "states": prev_states})
+    elapsed2 = time.monotonic() - t0
+    t2.join()
+    assert got3.get("_state_changed") is True
+    assert elapsed2 < 0.8, f"expected fast agy-state inotify wake, took {elapsed2:.3f}s"
 
 
 def test_a_turn_that_ended_while_the_dashboard_was_off_and_a_failed_send(box):

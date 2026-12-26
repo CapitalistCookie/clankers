@@ -14,6 +14,7 @@ import copy
 import os
 import re
 
+from pingledger import seq_id_for, seq_slug
 import turns
 import turnwatch
 
@@ -24,13 +25,15 @@ DIALOG_TEXT_SECS = 4       # the dialog's tool call reaches the transcript a mom
 TITLES = {                 # what -> (title, priority, tags), for cc and agy
     "finished": ("{} finished — your turn", "default", "robot"),
     "answered": ("{} answered — work goes on", "default", "speech_balloon"),
-    "update": ("{}: update", "default", "hammer_and_wrench"),
+    "milestone": ("{}: milestone", "default", "rocket"),
+    "update": ("{}: update", "low", "hammer_and_wrench"),
     "question": ("{}: asks you", "high", "question"),
     "decision": ("{}: decision needed", "max", "warning"),
-    "limit": ("{}: usage limit hit", "default", "hourglass_flowing_sand"),
+    "limit": ("{}: usage limit hit", "high", "hourglass_flowing_sand"),
     "error": ("{}: erroring", "high", "rotating_light"),
 }
 _LABEL_RX = re.compile(r"[^\w .:@/#+-]+")
+_AUTO_SEQ = object()
 
 
 def label(rec, names=None):
@@ -39,25 +42,28 @@ def label(rec, names=None):
     return name or " ".join(_LABEL_RX.sub(" ", str(rec.get("name") or "")).split())[:60] or f"bg-{rec.get('pid')}"
 
 
-def ping_row(key, sid, name, t_end, by, what, body, reason, now):
+def ping_row(key, sid, name, t_end, by, what, body, reason, now, seq_id=_AUTO_SEQ, topic_kind="sessions"):
     title, prio, tags = TITLES[what]
     return {"key": key, "sid": sid, "name": name, "t_end": t_end, "by": by, "status": "due", "reason": reason,
-            "title": title.format(name), "prio": prio, "tags": tags, "body": (body or "")[:400], "decided_at": now}
+            "title": title.format(name), "prio": prio, "tags": tags, "body": (body or "")[:400], "decided_at": now,
+            "seq_id": seq_id_for(what, sid) if seq_id is _AUTO_SEQ else seq_id,
+            "topic_kind": topic_kind or "sessions"}
 
 
-def note_row(key, name, title, prio, tags, body, now):
-    """A ping that no turn stands for (a session vanished, panes parked at a dialog)."""
+def note_row(key, name, title, prio, tags, body, now, seq_id=None, topic_kind="sessions"):
+    """A ping that no turn stands for (a session vanished, panes parked at a dialog, ops alert)."""
     return {"key": key, "sid": key, "name": name, "t_end": now, "by": "notifier", "status": "due", "reason": "event",
-            "title": title, "prio": prio, "tags": tags, "body": body, "decided_at": now}
+            "title": title, "prio": prio, "tags": tags, "body": body, "decided_at": now,
+            "seq_id": seq_id, "topic_kind": topic_kind or "sessions"}
 
 
-def decide_all(st, found, status, now, sid, name, muted, nothing_said):
+def decide_all(st, found, status, now, sid, name, muted, nothing_said, status_at=None):
     """Judge the finished turns `found` and those that waited: (ledger rows, turns that wait on)."""
     rows, waiting, ends = [], [], st.pop("wait", []) + found
     for turn, later in zip(ends, ends[1:]):
         turn["next"] = turn["next"] or later["by"]       # a whole turn passed since
     for turn in ends:
-        verdict, reason, what, ask = turnwatch.decide(turn, st, status, now)
+        verdict, reason, what, ask = turnwatch.decide(turn, st, status, now, status_at=status_at)
         if verdict == "wait":
             waiting.append(turn)
         elif verdict == "ping":
@@ -111,7 +117,8 @@ class Watcher:
                 p = self._path(rec, sid)
                 if p:
                     live.add(p)
-                    n += self._session(p, sid, label(rec, names), rec.get("status"), now)
+                    status_at = ((rec.get("statusUpdatedAt") or 0) / 1000) or None
+                    n += self._session(p, sid, label(rec, names), rec.get("status"), now, status_at=status_at)
                 n += self._dialog(rec, sid, label(rec, names), now)
             except Exception as e:
                 self.on_fault(label(rec, names), e)
@@ -137,15 +144,22 @@ class Watcher:
                 self.paths[sid] = p = os.path.realpath(p)
         return p
 
-    def _session(self, p, sid, name, status, now, seen=None):
+    def _session(self, p, sid, name, status, now, seen=None, status_at=None):
         known = self.readers.get(p)
         st = copy.deepcopy(known[2]) if known else turnwatch.first_read(p)   # kept only when committed
         pos, human_t = st["pos"], st["human_t"]
         found = turnwatch.read(st, now, at_rest=status != "busy",
                                on_fault=lambda e: self.on_fault(name, e))
+        end = st.get("end")
+        if end:
+            due_times = [end["t"] + (turnwatch.UNCONFIRMED_SECS if status != "busy" else turnwatch.UNCONFIRMED_BUSY_SECS)]
+            if "stopped" in end and end["stopped"]:
+                due_times.append(end["stopped"] + turnwatch.STOPPED_SECS)
+            self._later(sid, now, *due_times)
         if not known:
             found = [t for t in found if t["t"] >= self.since]
-        rows, waiting = decide_all(st, found, status, now, sid, name, self.muted, "Claude Code is waiting for input")
+        rows, waiting = decide_all(st, found, status, now, sid, name, self.muted,
+                                   "Claude Code is waiting for input", status_at=status_at)
         for turn in waiting:
             self._later(sid, now, *(turn.get("done", turn["t"]) + s for s in (turnwatch.TAKEN_SECS, turnwatch.STATUS_LAG_SECS, turnwatch.SETTLE_SECS)))
         moved = st["pos"] != pos or bool(found)
@@ -166,8 +180,7 @@ class Watcher:
         undelivered ping along."""
         at = (rec.get("statusUpdatedAt") or 0) / 1000
         if rec.get("status") != "waiting":
-            if self.pending:
-                self.ledger.dialog_over(sid)
+            self.ledger.dialog_over(sid)
             return 0
         key = f"dialog:{sid}:{rec.get('statusUpdatedAt')}"
         if at < self.installed or self.ledger.known(key):

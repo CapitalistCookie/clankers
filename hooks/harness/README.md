@@ -35,7 +35,7 @@ The unit of `timeout` is seconds. A value of 5000 gives the hook 83 minutes, not
 | PostToolUse | `Skill` | none | `clanker-dist/skill-tracker.sh` | 5 | Records which skills run (telemetry only). |
 | PostToolUse | `Edit\|Write` | none | `governance-gates-autorun.sh` | 150 | Runs the gates of a research spec directory after an edit to one of its registry files. |
 | PostToolUse | `*` | none | `context-gauge.sh` | 10 | Gives the measured percentage of free context. In a nested run (`CLAUDE_CODE_ENTRYPOINT=sdk-cli`), it stops at once, unless `CLANKER_INJECT_NESTED=1`. It also gives the notices (see "Notices"). |
-| Stop | none | none | `iron-law-check.sh` (`asyncRewake`) | 30 | Blocks a success claim that has no evidence token in the recent tool output. Asks for the missing axes when an answer claims a gain (rule 35). |
+| Stop | none | none | `iron-law-check.sh` (`asyncRewake`) | 30 | Blocks a success claim that has no evidence token in the recent tool output. Asks for the missing axes when an answer claims a gain (rule 35), and nudges once on buried operator questions or ghost waits (`turn-structure-gate.py`). |
 | Stop | none | none | `idle-agent-gate.py` | 5 | Global rule 30: blocks the lead's stop once while a teammate is done or idle over 30 min (see the next section). |
 | TeammateIdle | none | none | `teammate-idle-record.py` | 10 | Records each idle teammate for `idle-agent-gate.py`. Always exits 0. |
 | SessionEnd | none | none | `clanker-dist/session-end.sh` | 20 | Records the session metrics for clanker. |
@@ -135,8 +135,9 @@ The dispatcher reads the payload one time. It starts a gate only when the prefil
 | 4 | `ssh-tunnel-port-guard.py` | 10 | `ssh` with `-L` or `-D` | Deny for a local forward to a port that is in use. |
 | 5 | `tmux-server-guard.py` | 10 | `tmux` | Deny for a command that stops the tmux server of the box or all its sessions. |
 | 6 | the script that `COPY_GUARD` names | 5 | `scp`, `sftp` or `rsync` | The answer of that script. Without `COPY_GUARD`, or without its file, there is no gate 6. |
+| 7 | `daemon-shell-guard.py` | 5 | `vite`, `next`, `uvicorn`, `gunicorn`, `http.server`, `socat`, `tailscale`, or `ssh -N/-L/-R` + `&` / background flag | Deny for launching a standing dev server or port forwarder as a raw background shell instead of `systemd-run --user`. |
 
-The budgets add up to 50 seconds, and the timeout of the dispatcher is 60 seconds. A gate that exits with code 2 blocks the command. The dispatcher also blocks a payload that is not valid JSON.
+The budgets add up to 55 seconds, and the timeout of the dispatcher is 60 seconds. A gate that exits with code 2 blocks the command. The dispatcher also blocks a payload that is not valid JSON.
 
 The dispatcher reads `GPU_HOST`, `GPU_USER` and `COPY_GUARD` from `~/.claude/harness.env`. `COPY_GUARD` is the full path of a Python script that uses standard modules only. The script gets the hook payload on stdin, and exit code 2 refuses the command. Use it when copies to some machines must go through another tool. Do not read `~/.claude/research.env` in a global hook. That file also holds API keys for third-party services.
 

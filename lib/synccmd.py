@@ -101,6 +101,11 @@ def _state_path(claude):
     return os.path.join(claude, "hooks", STATE_NAME)
 
 
+def is_managed(claude=None):
+    """True when <claude>/hooks has a clanker sync state file."""
+    return os.path.isfile(_state_path(claude or _claude_dir()))
+
+
 def _state_key(claude, dst):
     return os.path.relpath(dst, claude)
 
