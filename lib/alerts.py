@@ -230,6 +230,10 @@ def _ntfy(title, message, priority="high", tags="warning", topic_kind="ops", cli
     }
     if tag_list:
         payload["tags"] = tag_list
+    if not click:
+        base_url = (os.environ.get("CLANKER_BASE_URL") or "").strip().rstrip("/")
+        if base_url:
+            click = f"{base_url}/"
     if click:
         payload["click"] = str(click)
     if seq_id:

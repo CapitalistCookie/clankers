@@ -137,9 +137,12 @@ def test_the_installed_app_shows_the_session_of_the_link_without_a_reload():
       const app = tab({ hash: '#s=a', app: true });
       app.launch('https://example.invalid/#s=a');                 // the first launch: live.js opens it
       app.launch('https://example.invalid/#s=my%20one');
+      app.w.closeTerminal();                                      // closed while hash may remain
+      app.launch('https://example.invalid/#s=my%20one');          // subsequent launch checks liveName, not _urlSession
+      app.launch('https://example.invalid/?s=from-query');
       app.launch('https://example.invalid/');
       out.opened = app.opened;""")
-    assert o == {"opened": ["my one"]}
+    assert o == {"opened": ["my one", "my one", "from-query"]}
 
 
 def _get(*paths):

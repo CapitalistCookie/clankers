@@ -323,6 +323,11 @@ async def auth_middleware(request, handler):
     if cookie:
         s = signin.read(_cookie_secret(), cookie)
         if s:
+            if request.method in ("POST", "PUT", "DELETE", "PATCH") and not request.path.startswith("/auth/"):
+                origin = (request.headers.get("Origin") or "").strip()
+                sfs = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if (origin and urlsplit(origin).netloc.lower() != request.host.lower()) or sfs == "cross-site":
+                    raise web.HTTPForbidden(text="Cross-origin state-changing request denied")
             request["user"], request["signin"] = s.user, s
             if request.headers.get("Upgrade", "").lower() == "websocket":
                 with signin.socket(s):
@@ -400,6 +405,15 @@ async def handle_webpush_subscribe(request):
         request,
         server=_effective_ntfy_server(),
         get_topic=_effective_ntfy_topic,
+        get_token=_get_ntfy_token,
+    )
+
+
+async def handle_webpush_unsubscribe(request):
+    """POST /api/webpush/unsubscribe — remove browser PushSubscription from ntfy."""
+    return await webpush.handle_unsubscribe(
+        request,
+        server=_effective_ntfy_server(),
         get_token=_get_ntfy_token,
     )
 
@@ -1226,6 +1240,23 @@ def paneless_record(open_id):
         return None
     return next((r for r in read_session_registry()
                  if not r.get("pane_id") and _open_id(r) == open_id), None)
+
+
+def _bg_pane_session(open_id, panes):
+    """Resolve a bg-<uuid8> notification link to its tmux session when the session has a pane."""
+    if not _OPEN_ID_RE.match(open_id or ""):
+        return None
+    rec = next((r for r in read_session_registry()
+                if (r.get("pane_id") or r.get("tmux_session")) and _open_id(r) == open_id), None)
+    if not rec:
+        return None
+    pid = rec.get("pane_id")
+    if pid:
+        found = next((p["session"] for p in panes if p.get("pane_id") == pid and not p["session"].startswith("web-")), None)
+        if found:
+            return found
+    ts = rec.get("tmux_session")
+    return ts if ts and any(p["session"] == ts for p in panes) else None
 
 
 BG_ATTACH_WAIT = 8.0      # s: `claude attach` draws its screen within this, or it failed
@@ -2395,7 +2426,7 @@ def _reader_lookup(name):
     panes = list_panes()
     names = {p["session"] for p in panes}
     if name not in names:
-        name = _renamed_to(name, names)
+        name = _bg_pane_session(name, panes) or _renamed_to(name, names)
     mine = [p for p in panes if p["session"] == name]
     registry = read_session_registry() if mine else []
     recs = [r for r in (registry_record(p, registry) for p in mine) if r]
@@ -3936,7 +3967,8 @@ async def handle_view(request):
     panes = await asyncio.to_thread(list_panes)
     valid_sessions = {p["session"]: p["target"] for p in panes if not p["session"].startswith("web-")}
     if session_name not in valid_sessions:
-        session_name = _renamed_to(session_name, valid_sessions)
+        bg_sess = await asyncio.to_thread(_bg_pane_session, session_name, panes)
+        session_name = bg_sess or _renamed_to(session_name, valid_sessions)
 
     remote_row = bg_home = None
     if session_name not in valid_sessions:
@@ -4243,7 +4275,8 @@ async def handle_terminal(request):
     valid_sessions = {p["session"] for p in panes}
     remote_target = None
     if session_name not in valid_sessions and not session_name.startswith("web-"):
-        session_name = _renamed_to(session_name)      # renamed in place: the new name
+        bg_sess = await asyncio.to_thread(_bg_pane_session, session_name, panes)
+        session_name = bg_sess or _renamed_to(session_name)      # renamed in place: the new name
     if session_name not in valid_sessions and _SESSION_NAME_RE.match(session_name) \
             and not session_name.startswith("web-"):
         if agy_session_target is not _DEFAULT_AGY_SESSION_TARGET:
@@ -4895,7 +4928,7 @@ class CcNotifier:
                 self.ledger, muted=self._muted,
                 on_fault=lambda name, e: _monitor_fault(self.state["fault_at"], f"turns:{name}",
                                                         f"reading the turns of {name}", e, time.time()))
-        if touched is not None:
+        if touched:
             some = [claude_registry.read_record(*t) for t in touched]
             if all(some):                                    # one that is gone: look at all
                 now = clock()
@@ -4947,12 +4980,25 @@ class CcNotifier:
         """(agent, what a tap opens). A session in tmux opens by its name, another by its open_id
         (paneless_sessions)."""
         import session_flow
-        sid, name = self.ledger.whose(keys) or (None, None)
-        if str(sid).startswith("signin:"):
-            return "cc", BASE_URL.rstrip("/") + "/#signout" if BASE_URL else None
-        if str(sid).startswith("agy:") or session_flow.agent_of(name) == "agy":
+        base = _effective_base_url()
+        whose = self.ledger.whose(keys)
+        if whose is None:
+            return "cc", _session_link(None)
+        sid, name = whose
+        s_sid = str(sid or "")
+        if s_sid.startswith("signin:"):
+            return "cc", f"{base}/#signout" if base else None
+        if s_sid.startswith("agy:") or session_flow.agent_of(name) == "agy":
             return "agy", _session_link(name)
+        if s_sid.startswith(("parked:", "vanished:", "fanout:")):
+            return "cc", _session_link(name)
         if name not in self.names.values():
+            recs = getattr(self.watcher, "recs", None)
+            rec = recs.get(s_sid) if isinstance(recs, dict) else None
+            if rec and (rec.get("pane_id") or rec.get("tmux_session")):
+                pane_name = self.names.get(rec.get("pane_id")) or rec.get("tmux_session")
+                if pane_name:
+                    return "cc", _session_link(pane_name)
             name = _open_id({"sessionId": sid})
         return "cc", _session_link(name)
 
@@ -5382,6 +5428,7 @@ def create_app():
     app.router.add_get("/sw.js", handle_sw)
     app.router.add_get("/api/webpush/config", handle_webpush_config)
     app.router.add_post("/api/webpush/subscribe", handle_webpush_subscribe)
+    app.router.add_post("/api/webpush/unsubscribe", handle_webpush_unsubscribe)
     app.router.add_get("/api/ntfy/setup", handle_ntfy_setup)
     app.router.add_post("/api/ntfy/test", handle_ntfy_test)
     import webapp

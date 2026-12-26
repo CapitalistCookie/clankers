@@ -78,6 +78,13 @@ class Ledger:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
+        for sfx in ("", "-wal", "-shm"):
+            p = self.file + sfx
+            if os.path.exists(p):
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
         self.db.executescript(_SCHEMA)
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(turns)")}
         if "seq_id" not in cols:

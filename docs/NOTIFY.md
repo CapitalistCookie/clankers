@@ -133,8 +133,11 @@ zero separate `ntfy` password prompt and zero 250/day cap:
   window (`clanker-open-session`) or opens the target `#s=<session>` URL.
 - `GET /api/webpush/config` (authenticated) queries loopback `ntfy` `/v1/config` and returns
   `{"enabled": bool, "public_key": str, "topics": [sessions_topic, ops_topic]}`.
-- `POST /api/webpush/subscribe` (authenticated) validates `{endpoint, keys: {auth, p256dh}}` and registers
-  both `[sessions_topic, ops_topic]` at `ntfy` `POST /v1/webpush` using server-side bearer auth.
+- `POST /api/webpush/subscribe` (authenticated, same-origin, rejected with `403` on untrusted `foreign`
+  sessions) validates public `https://` `{endpoint, keys: {auth, p256dh}}` (rejecting `http://`, loopback,
+  and private/RFC1918 addresses) and registers both `[sessions_topic, ops_topic]` at `ntfy` `POST /v1/webpush`
+  using server-side bearer auth; `POST /api/webpush/unsubscribe` removes the endpoint from `ntfy` and
+  `$CLANKER_DATA/webpush-devices.json` (`0600`) on mute or **Sign out and erase**.
 
 | Device | Recommended setup | Limit |
 |---|---|---|

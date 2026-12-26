@@ -126,6 +126,7 @@ def _make_mock_ntfy():
     app.router.add_get("/v1/config", handle_config)
     app.router.add_get("/metrics", handle_metrics)
     app.router.add_post("/v1/webpush", handle_webpush)
+    app.router.add_delete("/v1/webpush", handle_webpush)
     app.router.add_put("/{topic}/{seq_id}/clear", handle_topic_ClearOrDelete)
     app.router.add_delete("/{topic}/{seq_id}", handle_topic_ClearOrDelete)
     app.router.add_post("/{topic}", handle_publish)
@@ -889,5 +890,44 @@ def test_ntfy_test_endpoint_sessions_ops_and_error_codes(tmp_path, monkeypatch):
                 assert r_fail.status == 502
                 d_fail = await r_fail.json()
                 assert d_fail["ok"] is False and d_fail["topic"] == "fleet-ops"
+
+                # 6. Security hardening: anti-SSRF endpoint validation, foreign session 403, CSRF 403, & unsubscribe
+                for bad_ep in (
+                    "http://fcm.googleapis.com/fcm/send/no-https",
+                    "https://127.0.0.1:2586/loopback",
+                    "https://10.0.0.1/lan",
+                    "https://169.254.169.254/latest/meta-data",
+                    "https://localhost/push",
+                    "https://box.example.ts.net/push",
+                ):
+                    r_ssrf = await client.post("/api/webpush/subscribe", json={
+                        "endpoint": bad_ep, "keys": {"auth": "a1", "p256dh": "p1"},
+                    })
+                    assert r_ssrf.status == 400, bad_ep
+
+                # Cross-origin POST blocked with 403
+                r_csrf = await client.post(
+                    "/api/ntfy/test",
+                    json={"kind": "ops"},
+                    headers={"Origin": "https://evil.example.org"},
+                )
+                assert r_csrf.status == 403
+
+                # Unsubscribe removes endpoint from webpush-devices.json & forwards DELETE /v1/webpush
+                r_unsub = await client.post("/api/webpush/unsubscribe", json={
+                    "endpoint": "https://fcm.googleapis.com/fcm/send/sub-ops-cover",
+                })
+                assert r_unsub.status == 200 and (await r_unsub.json())["ok"] is True
+                assert ntfy_state["requests"][-1]["method"] == "DELETE"
+                assert ntfy_state["requests"][-1]["path"] == "/v1/webpush"
+
+            # Foreign / untrusted-device session cannot enroll persistent Web Push (403)
+            foreign_cookies = {"clanker_session": serve._sign_cookie("operator", foreign=True)}
+            async with TestClient(TestServer(app), cookies=foreign_cookies) as fclient:
+                r_for = await fclient.post("/api/webpush/subscribe", json={
+                    "endpoint": "https://fcm.googleapis.com/fcm/send/foreign-attempt",
+                    "keys": {"auth": "a1", "p256dh": "p1"},
+                })
+                assert r_for.status == 403
 
     asyncio.run(run())

@@ -6,12 +6,14 @@ are passed dynamically at request time, never captured at import time).
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import re
 import sqlite3
 import time
+from urllib.parse import urlsplit
 from aiohttp import ClientSession, ClientTimeout, web
 
 import pingledger
@@ -56,8 +58,33 @@ def record_webpush_enrollment(endpoint, topics, data_dir=None, now=None):
         tmp = f"{path}.tmp-{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cleaned, f)
+        os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except OSError:
+        pass
+
+
+def remove_webpush_enrollment(endpoint, data_dir=None):
+    """Remove a hashed browser Web Push endpoint from $CLANKER_DATA/webpush-devices.json."""
+    ep = (endpoint or "").strip()
+    if not ep:
+        return
+    path = _webpush_devices_path(data_dir)
+    if not path or not os.path.exists(path):
+        return
+    digest = hashlib.sha256(ep.encode("utf-8")).hexdigest()[:16]
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict) or digest not in raw:
+            return
+        raw.pop(digest, None)
+        tmp = f"{path}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(raw, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except (OSError, ValueError):
         pass
 
 
@@ -234,6 +261,27 @@ async def handle_config(request, *, server, get_topic, get_token, http=None):
     return web.json_response(payload)
 
 
+_FORBIDDEN_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".ts.net", ".lan", ".home.arpa")
+
+
+def _is_public_https_endpoint(endpoint):
+    """Validate that a Web Push endpoint uses https:// and targets a global public host (anti-SSRF)."""
+    if not endpoint or not endpoint.startswith("https://"):
+        return False
+    try:
+        parts = urlsplit(endpoint)
+        host = (parts.hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host or host == "localhost" or host.endswith(_FORBIDDEN_HOST_SUFFIXES):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return bool(ip.is_global)
+    except ValueError:
+        return "." in host
+
+
 def validate_subscription(data):
     """Validate browser PushSubscription JSON {endpoint, keys: {auth, p256dh}}.
     Returns (endpoint, auth, p256dh, error_message)."""
@@ -241,8 +289,8 @@ def validate_subscription(data):
         return None, None, None, "subscription payload must be a JSON object"
     endpoint = data.get("endpoint")
     endpoint = endpoint.strip() if isinstance(endpoint, str) else ""
-    if not endpoint or not (endpoint.startswith("https://") or endpoint.startswith("http://")):
-        return None, None, None, "valid push endpoint URL required"
+    if not _is_public_https_endpoint(endpoint):
+        return None, None, None, "valid public https:// push endpoint URL required"
     keys = data.get("keys") if isinstance(data.get("keys"), dict) else {}
     auth = keys.get("auth")
     p256dh = keys.get("p256dh")
@@ -255,6 +303,12 @@ def validate_subscription(data):
 
 async def handle_subscribe(request, *, server, get_topic, get_token, http=None, timeout=8.0):
     """POST /api/webpush/subscribe — validate subscription and forward to ntfy /v1/webpush."""
+    signin_obj = request.get("signin") if hasattr(request, "get") else None
+    if getattr(signin_obj, "foreign", False):
+        return web.json_response(
+            {"ok": False, "error": "Web Push cannot be enabled on an untrusted device"},
+            status=403,
+        )
     try:
         data = await request.json()
     except Exception:
@@ -301,6 +355,40 @@ async def handle_subscribe(request, *, server, get_topic, get_token, http=None, 
             {"ok": False, "error": f"ntfy unreachable: {type(e).__name__}"},
             status=502,
         )
+    finally:
+        if owns_http:
+            await session.close()
+
+
+async def handle_unsubscribe(request, *, server, get_token, http=None, timeout=6.0):
+    """POST /api/webpush/unsubscribe — drop browser PushSubscription on sign-out / mute."""
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid JSON body"}, status=400)
+    endpoint = data.get("endpoint") if isinstance(data, dict) else ""
+    endpoint = endpoint.strip() if isinstance(endpoint, str) else ""
+    if not _is_public_https_endpoint(endpoint):
+        return web.json_response({"ok": False, "error": "valid public https:// push endpoint URL required"}, status=400)
+    await asyncio.to_thread(remove_webpush_enrollment, endpoint)
+    if not server:
+        return web.json_response({"ok": True})
+    token = await get_token() if get_token else ""
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"{server.rstrip('/')}/v1/webpush"
+    owns_http = http is None
+    session = ClientSession() if owns_http else http
+    try:
+        async with session.delete(
+            url, json={"endpoint": endpoint}, headers=headers, timeout=ClientTimeout(total=timeout)
+        ) as resp:
+            if resp.status in (200, 204, 404):
+                return web.json_response({"ok": True})
+            return web.json_response({"ok": False, "error": f"ntfy returned HTTP {resp.status}"}, status=502)
+    except Exception:
+        return web.json_response({"ok": True})
     finally:
         if owns_http:
             await session.close()
