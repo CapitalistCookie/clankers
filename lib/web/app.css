@@ -1457,6 +1457,286 @@ body.tiles-under #terminal-split-btn { display: none; }
 }
 .rl-key:hover { border-color: var(--accent-terracotta); }
 
+/* ─── ntfy Setup & Diagnostics Tab (#ntfy) ─── */
+.ntfy-section { min-width: 0; }
+.ntfy-panel { animation: none; }
+.ntfy-sec {
+  padding-top: 14px;
+  margin-top: 14px;
+  border-top: 1px solid rgba(87, 83, 78, 0.35);
+  min-width: 0;
+}
+#ntfy-sec-status { padding-top: 0; margin-top: 0; border-top: 0; }
+.ntfy-sec-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+.ntfy-sec-title {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--accent-cream);
+  margin: 0 0 10px;
+}
+.ntfy-sec-bar .ntfy-sec-title { margin-bottom: 0; }
+
+.ntfy-state-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+}
+.ntfy-state-pill.good { border-color: var(--accent-olive); color: var(--accent-olive); }
+.ntfy-state-pill.warn { border-color: var(--accent-amber); color: var(--accent-amber); }
+.ntfy-state-pill.bad { border-color: #F87171; color: #FCA5A5; }
+
+.ntfy-chips {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.ntfy-chip {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border);
+  padding: 8px 10px;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+.ntfy-chip .k {
+  display: block;
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  margin-bottom: 3px;
+}
+.ntfy-chip .v {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ntfy-chip.good { border-left-color: var(--accent-olive); }
+.ntfy-chip.good .v { color: var(--accent-olive); }
+.ntfy-chip.warn { border-left-color: var(--accent-amber); }
+.ntfy-chip.warn .v { color: var(--accent-amber); }
+.ntfy-chip.bad { border-left-color: var(--accent-red); }
+.ntfy-chip.bad .v { color: #FCA5A5; }
+
+.ntfy-copy-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.ntfy-copy-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  padding: 8px 10px;
+  min-width: 0;
+}
+.ntfy-copy-meta { min-width: 0; flex: 1 1 auto; }
+.ntfy-copy-lbl {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+.ntfy-copy-val {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--accent-cream);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ntfy-copy-pill.empty .ntfy-copy-val { color: var(--text-muted); }
+
+.ntfy-copy-btn {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 5px 9px;
+  min-height: 30px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s;
+}
+.ntfy-copy-btn:hover:not(:disabled) { border-color: var(--accent-terracotta); color: var(--accent-cream); }
+.ntfy-copy-btn.copied { border-color: var(--accent-olive); color: var(--accent-olive); }
+.ntfy-copy-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.ntfy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.ntfy-actions .hdr-action-btn.active {
+  border-color: var(--accent-olive);
+  color: var(--accent-olive);
+}
+
+.ntfy-toast {
+  display: none;
+  margin-top: 10px;
+  padding: 8px 11px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent-terracotta);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.ntfy-toast.show { display: block; }
+.ntfy-toast.good { border-left-color: var(--accent-olive); color: var(--accent-olive); }
+.ntfy-toast.warn { border-left-color: var(--accent-amber); color: var(--accent-amber); }
+.ntfy-toast.bad { border-left-color: var(--accent-red); color: #FCA5A5; }
+
+.ntfy-plat-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  padding: 2px;
+}
+.ntfy-plat-btn {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 5px 11px;
+  min-height: 30px;
+  background: transparent;
+  color: var(--text-secondary);
+  border: none;
+  cursor: pointer;
+}
+.ntfy-plat-btn:hover { color: var(--text-primary); }
+.ntfy-plat-btn.active {
+  background: var(--accent-terracotta);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.ntfy-plat-panel { display: none; background: var(--bg-panel); border: 1px solid var(--border); padding: 11px 14px; min-width: 0; }
+.ntfy-plat-panel.active { display: block; }
+.ntfy-steps-list {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.ntfy-steps-list li { margin: 4px 0; overflow-wrap: anywhere; }
+.ntfy-steps-list code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  background: var(--bg-void);
+  color: var(--accent-cream);
+  padding: 1px 5px;
+  border: 1px solid rgba(87, 83, 78, 0.5);
+  overflow-wrap: anywhere;
+}
+.ntfy-steps-list em { color: var(--text-primary); font-style: normal; font-weight: 500; }
+
+.ntfy-runbook-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.ntfy-step {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+.ntfy-step > summary {
+  cursor: pointer;
+  padding: 9px 11px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-cream);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ntfy-step > summary::-webkit-details-marker { display: none; }
+.ntfy-step > summary::before { content: "\25B8"; color: var(--accent-terracotta-text); flex-shrink: 0; }
+.ntfy-step[open] > summary::before { content: "\25BE"; }
+.ntfy-step > summary span { min-width: 0; overflow-wrap: anywhere; }
+.ntfy-step > summary code { font-size: 10.5px; color: var(--accent-terracotta-text); }
+.ntfy-step[open] > summary { border-bottom: 1px solid rgba(87, 83, 78, 0.45); }
+
+.ntfy-code-wrap { position: relative; min-width: 0; }
+.ntfy-copy-btn.code {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  padding: 3px 8px;
+  min-height: 26px;
+}
+.ntfy-pre {
+  margin: 0;
+  padding: 32px 11px 10px;
+  background: var(--bg-void);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 1080px) {
+  .ntfy-chips { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ntfy-copy-grid { grid-template-columns: 1fr; }
+  .ntfy-runbook-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .ntfy-chips { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ntfy-actions .hdr-action-btn { flex: 1 1 calc(50% - 4px); min-height: 38px; }
+  .ntfy-plat-tabs { width: 100%; display: flex; }
+  .ntfy-plat-btn { flex: 1 1 auto; text-align: center; }
+}
+@media (hover: none) and (pointer: coarse) {
+  .ntfy-copy-btn, .ntfy-plat-btn { min-height: 36px; }
+}
+
 /* ─── web-highlight: the open session in the colours of the palette (lib/palette.py) ─── */
 /* Chat, live panel, Terminal and tiles only. Here are no hex colours: --pal-* and --ansi-*. */
 .reader-wrap, .tile-body, .live-terminal-pre {

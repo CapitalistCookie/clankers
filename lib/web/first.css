@@ -56,7 +56,8 @@ body.overlay-open::before { display: none; }
 .ic-svg { display: inline-block; vertical-align: -2px; flex-shrink: 0; }
 .live-nav-slot:empty,
 .live-slot:empty,
-.header-notif-slot:empty { display: none; }
+.header-notif-slot:empty,
+.ntfy-section:empty { display: none; }
 
 /* ─── Header ─── */
 .header {
@@ -137,10 +138,12 @@ button.header-link { background: none; font-family: inherit; cursor: pointer; }
   line-height: 1.7;
 }
 
-/* ─── View Quick-Jump Bar (Live Fleet / Analytics / All) ─── */
+/* ─── View Quick-Jump Bar (Live Fleet / Analytics / ntfy Setup / All) ─── */
 .live-nav-slot { margin-bottom: 14px; }
 .view-tabs {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   gap: 2px;
   background: var(--bg-deep);
   border: 1px solid var(--border);
@@ -322,6 +325,8 @@ button.header-link { background: none; font-family: inherit; cursor: pointer; }
   .header-meta { text-align: left; }
   .panel h2 { font-size: 1.35rem; }
   .panel-head { padding-right: 0; }
+  .view-tabs { display: flex; width: 100%; }
+  .view-tab-btn { flex: 1 1 auto; justify-content: center; padding: 6px 8px; font-size: 10px; letter-spacing: 0.05em; white-space: nowrap; }
 }
 
 /* ─── Live Sessions Toolbar (Search + Filter Pills + Grouping) ─── */

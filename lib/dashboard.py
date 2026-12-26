@@ -212,6 +212,8 @@ def _build_html(data_json):
 </div>
 </section>
 
+<section id="ntfy-section" class="ntfy-section" aria-label="ntfy notification setup"></section>
+
 </div>
 
 <script>

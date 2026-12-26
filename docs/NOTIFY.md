@@ -145,6 +145,23 @@ zero separate `ntfy` password prompt and zero 250/day cap:
 
 When Web Push is unavailable on the server, the `🔔` bell falls back gracefully to in-tab Web `Notification`.
 
+## Interactive `ntfy Setup` tab (`/#ntfy`)
+
+Open **`ntfy Setup`** in the dashboard's top tab bar (or deep-link directly to `/#ntfy`) to inspect
+live delivery health, enroll a device, send end-to-end test pings, or copy self-hosted deployment
+snippets:
+
+- `GET /api/ntfy/setup` (authenticated) returns live non-secret diagnostics (`configured`,
+  `server_internal`, `server_public`, `base_url`, `sessions_topic`, `ops_topic`, `ops_split`,
+  `token_configured`, `mute_cc`, `mute_agy`, `ntfy_healthy`, `webpush_enabled`, `webpush_topics`,
+  and read-only `ledger` `{due_count, last_sent_at}`). Secret tokens are never exposed.
+- `POST /api/ntfy/test` (authenticated, `{"kind": "sessions" | "ops"}`) dispatches an immediate
+  end-to-end test notification to the configured `sessions` or `ops` topic and reports upstream
+  delivery inline.
+- Interactive `Android` / `iOS / iPad` / `Desktop` onboarding pills and a 3-step self-hosted
+  `ntfy` + systemd runbook interpolate the active topics and public server URL (or clean
+  placeholders when bootstrapping a fresh install).
+
 ## What a tap opens
 
 `lib/web/onetab.js` keeps a single dashboard tab when you tap a notification: the newly opened view

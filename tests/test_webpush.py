@@ -44,12 +44,23 @@ def _make_mock_ntfy():
     """Spin up an in-process mock ntfy HTTP server recording every request."""
     state = {
         "requests": [],
+        "healthy": True,
+        "health_status": 200,
         "enable_web_push": True,
         "public_key": VAPID_PUB,
         "webpush_status": 200,
         "publish_status": 200,
         "clear_status": 200,
     }
+
+    async def handle_health(request):
+        state["requests"].append({
+            "method": request.method,
+            "path": request.path,
+            "headers": dict(request.headers),
+            "body": None,
+        })
+        return web.json_response({"healthy": state["healthy"]}, status=state["health_status"])
 
     async def handle_config(request):
         state["requests"].append({
@@ -94,6 +105,7 @@ def _make_mock_ntfy():
         return web.json_response({"id": "msg-1"}, status=state["publish_status"])
 
     app = web.Application()
+    app.router.add_get("/v1/health", handle_health)
     app.router.add_get("/v1/config", handle_config)
     app.router.add_post("/v1/webpush", handle_webpush)
     app.router.add_put("/{topic}/{seq_id}/clear", handle_topic_ClearOrDelete)
@@ -612,3 +624,199 @@ def test_standing_background_shell_surfaces_true_rest_state_with_shells_substate
     rec["promptedAt"] = rec["statusUpdatedAt"]
     sessions_fresh, _, _ = serve._collect_local_status()
     assert sessions_fresh[0]["state"] == "working"
+
+
+def test_ntfy_setup_endpoint_diagnostics_law9_and_zero_token_leakage(tmp_path, monkeypatch):
+    import pingledger
+
+    cookies = _auth_cookies(tmp_path, monkeypatch)
+    for var in (
+        "CLANKER_NTFY_SERVER",
+        "CLANKER_NTFY_PUBLIC_URL",
+        "CLANKER_BASE_URL",
+        "CLANKER_NTFY_TOPIC",
+        "CLANKER_NTFY_OPS_TOPIC",
+        "CLANKER_NTFY_TOKEN",
+        "CLANKER_NTFY_TOKEN_CMD",
+        "CLANKER_NTFY_MUTE",
+        "CLANKER_AGY_NTFY_MUTE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    async def run():
+        app = serve.create_app()
+        app.on_startup.clear()
+        app.on_cleanup.clear()
+
+        # 1. Unauthenticated requests to /api/ntfy/setup and /api/ntfy/test are rejected with 401
+        async with TestClient(TestServer(app)) as anon:
+            assert (await anon.get("/api/ntfy/setup")).status == 401
+            assert (await anon.post("/api/ntfy/test", json={})).status == 401
+
+        # 2. Unconfigured install: returns clean empty state and does NOT create pings.db
+        async with TestClient(TestServer(app), cookies=cookies) as client:
+            r0 = await client.get("/api/ntfy/setup")
+            assert r0.status == 200
+            d0 = await r0.json()
+            assert d0["configured"] is False
+            assert d0["sessions_topic"] == ""
+            assert d0["ops_topic"] == ""
+            assert d0["ops_split"] is False
+            assert d0["token_configured"] is False
+            assert d0["ntfy_healthy"] is False
+            assert d0["webpush_enabled"] is False
+            assert d0["webpush_topics"] == []
+            assert d0["ledger"] == {"due_count": 0, "last_sent_at": None}
+            assert d0["base_url"].startswith("http://")
+            assert not os.path.exists(pingledger.path())
+
+            # 3. Configured 2-topic split + ledger rows + secret token (MUST NEVER LEAK!)
+            ntfy_app, ntfy_state = _make_mock_ntfy()
+            async with TestServer(ntfy_app) as ntfy_srv:
+                ntfy_url = f"http://{ntfy_srv.host}:{ntfy_srv.port}"
+                secret_tok = "ntfy_ultra_secret_bearer_value_do_not_leak"
+                monkeypatch.setenv("CLANKER_NTFY_SERVER", ntfy_url)
+                monkeypatch.setenv("CLANKER_NTFY_PUBLIC_URL", "https://ntfy.example.test")
+                monkeypatch.setenv("CLANKER_BASE_URL", "https://dash.example.test")
+                monkeypatch.setenv("CLANKER_NTFY_TOPIC", "fleet-sessions")
+                monkeypatch.setenv("CLANKER_NTFY_OPS_TOPIC", "fleet-ops")
+                monkeypatch.setenv("CLANKER_NTFY_TOKEN", secret_tok)
+                monkeypatch.setenv("CLANKER_NTFY_MUTE", "fanned out")
+                monkeypatch.setenv("CLANKER_AGY_NTFY_MUTE", "fanned out|: update")
+
+                ledger = pingledger.Ledger(now=1700000000.0)
+                try:
+                    ledger.commit("sid-a", "alpha-cc", None, [
+                        {
+                            "key": "k-sent", "sid": "sid-a", "name": "alpha-cc", "t_end": 1700000100.0,
+                            "by": "turn", "status": "due", "reason": "done", "title": "alpha-cc finished",
+                            "prio": "default", "tags": "check", "body": "ok", "decided_at": 1700000100.0,
+                        },
+                        {
+                            "key": "k-due", "sid": "sid-b", "name": "beta-cc", "t_end": 1700000200.0,
+                            "by": "turn", "status": "due", "reason": "ask", "title": "beta-cc: asks you",
+                            "prio": "high", "tags": "question", "body": "Ship?", "decided_at": 1700000200.0,
+                        },
+                    ], 1700000200.0)
+                    ledger.sent(["k-sent"], 1700000500.5)
+                finally:
+                    ledger.close()
+
+                r1 = await client.get("/api/ntfy/setup")
+                assert r1.status == 200
+                raw_text = await r1.text()
+                assert secret_tok not in raw_text
+                d1 = json.loads(raw_text)
+                assert d1 == {
+                    "configured": True,
+                    "server_internal": ntfy_url,
+                    "server_public": "https://ntfy.example.test",
+                    "base_url": "https://dash.example.test",
+                    "sessions_topic": "fleet-sessions",
+                    "ops_topic": "fleet-ops",
+                    "ops_split": True,
+                    "token_configured": True,
+                    "mute_cc": "fanned out",
+                    "mute_agy": "fanned out|: update",
+                    "ntfy_healthy": True,
+                    "webpush_enabled": True,
+                    "webpush_topics": ["fleet-sessions", "fleet-ops"],
+                    "ledger": {"due_count": 1, "last_sent_at": 1700000500.5},
+                }
+
+                # Single-topic fallback + unhealthy upstream + TOKEN_CMD check
+                ntfy_state["healthy"] = False
+                monkeypatch.delenv("CLANKER_NTFY_OPS_TOPIC", raising=False)
+                monkeypatch.delenv("CLANKER_NTFY_TOKEN", raising=False)
+                tok_script = tmp_path / "tok.sh"
+                cmd_secret = "cmd_secret_token_value_never_exposed"
+                tok_script.write_text(f"#!/bin/sh\nprintf '%s' '{cmd_secret}'\n")
+                tok_script.chmod(0o700)
+                monkeypatch.setenv("CLANKER_NTFY_TOKEN_CMD", str(tok_script))
+                serve._ntfy_token_cache.clear()
+
+                r2 = await client.get("/api/ntfy/setup")
+                raw2 = await r2.text()
+                assert cmd_secret not in raw2
+                assert str(tok_script) not in raw2
+                d2 = json.loads(raw2)
+                assert d2["ops_topic"] == "fleet-sessions"
+                assert d2["ops_split"] is False
+                assert d2["token_configured"] is True
+                assert d2["ntfy_healthy"] is False
+
+    asyncio.run(run())
+
+
+def test_ntfy_test_endpoint_sessions_ops_and_error_codes(tmp_path, monkeypatch):
+    cookies = _auth_cookies(tmp_path, monkeypatch)
+    monkeypatch.setenv("CLANKER_NTFY_TOKEN", "tk_test_endpoint")
+    monkeypatch.setenv("CLANKER_BASE_URL", "https://dash.example.test")
+    monkeypatch.delenv("CLANKER_NTFY_MUTE", raising=False)
+    monkeypatch.delenv("CLANKER_NTFY_TOPIC", raising=False)
+    monkeypatch.delenv("CLANKER_NTFY_OPS_TOPIC", raising=False)
+
+    async def run():
+        ntfy_app, ntfy_state = _make_mock_ntfy()
+        async with TestServer(ntfy_app) as ntfy_srv:
+            monkeypatch.setenv("CLANKER_NTFY_SERVER", f"http://{ntfy_srv.host}:{ntfy_srv.port}")
+            app = serve.create_app()
+            app.on_startup.clear()
+            app.on_cleanup.clear()
+            async with TestClient(TestServer(app), cookies=cookies) as client:
+                # 1. Unconfigured topic -> 400
+                r_unconf = await client.post("/api/ntfy/test", json={"kind": "sessions"})
+                assert r_unconf.status == 400
+                assert (await r_unconf.json())["ok"] is False
+
+                # 2. Invalid kind & invalid JSON -> 400
+                r_bad_kind = await client.post("/api/ntfy/test", json={"kind": "unknown"})
+                assert r_bad_kind.status == 400
+                r_bad_json = await client.post(
+                    "/api/ntfy/test", data="{not-json", headers={"Content-Type": "application/json"}
+                )
+                assert r_bad_json.status == 400
+
+                # 3. Valid sessions test ping (default kind when omitted)
+                monkeypatch.setenv("CLANKER_NTFY_TOPIC", "fleet-sessions")
+                monkeypatch.setenv("CLANKER_NTFY_OPS_TOPIC", "fleet-ops")
+                r_sess = await client.post("/api/ntfy/test", json={})
+                assert r_sess.status == 200
+                assert await r_sess.json() == {
+                    "ok": True,
+                    "topic": "fleet-sessions",
+                    "kind": "sessions",
+                    "error": None,
+                }
+                req_s = ntfy_state["requests"][-1]
+                assert (req_s["method"], req_s["path"]) == ("POST", "/fleet-sessions")
+                assert req_s["headers"].get("Title") == "Clanker: test ping (sessions)"
+                assert req_s["headers"].get("Priority") == "default"
+                assert req_s["headers"].get("Tags") == "white_check_mark"
+                assert req_s["headers"].get("Click") == "https://dash.example.test/"
+                assert "Firebase" not in req_s["headers"]
+                assert req_s["body"] == "End-to-end ntfy test from Clanker Setup tab."
+
+                # 4. Valid ops test ping
+                r_ops = await client.post("/api/ntfy/test", json={"kind": "ops"})
+                assert r_ops.status == 200
+                assert await r_ops.json() == {
+                    "ok": True,
+                    "topic": "fleet-ops",
+                    "kind": "ops",
+                    "error": None,
+                }
+                req_o = ntfy_state["requests"][-1]
+                assert (req_o["method"], req_o["path"]) == ("POST", "/fleet-ops")
+                assert req_o["headers"].get("Title") == "Clanker: test ping (ops)"
+                assert req_o["headers"].get("Priority") == "high"
+                assert req_o["headers"].get("Tags") == "white_check_mark"
+
+                # 5. Upstream rejection -> 502
+                ntfy_state["publish_status"] = 500
+                r_fail = await client.post("/api/ntfy/test", json={"kind": "ops"})
+                assert r_fail.status == 502
+                d_fail = await r_fail.json()
+                assert d_fail["ok"] is False and d_fail["topic"] == "fleet-ops"
+
+    asyncio.run(run())

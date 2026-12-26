@@ -1,12 +1,17 @@
-"""1-Tap PWA Web Push bridge to self-hosted / loopback ntfy (/v1/config & /v1/webpush).
+"""1-Tap PWA Web Push & ntfy Setup/Diagnostics bridge to self-hosted / loopback ntfy.
 
 Follows Law 5 (no hardcoded operator paths/hosts) and Law 9 (all server/topic/token values
 are passed dynamically at request time, never captured at import time).
 """
 
+import asyncio
 import logging
+import os
+import sqlite3
+import time
 from aiohttp import ClientSession, ClientTimeout, web
 
+import pingledger
 import webpage
 
 log = logging.getLogger("clanker.webpush")
@@ -150,3 +155,205 @@ async def handle_subscribe(request, *, server, get_topic, get_token, http=None, 
     finally:
         if owns_http:
             await session.close()
+
+
+async def fetch_ntfy_health(server, token="", http=None, timeout=2.0):
+    """Query {server}/v1/health with a short timeout and return bool."""
+    if not server:
+        return False
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"{server.rstrip('/')}/v1/health"
+    owns_http = http is None
+    session = ClientSession() if owns_http else http
+    try:
+        async with session.get(url, headers=headers, timeout=ClientTimeout(total=timeout)) as resp:
+            if resp.status != 200:
+                return False
+            try:
+                data = await resp.json(content_type=None)
+            except Exception:
+                return True
+            if isinstance(data, dict) and "healthy" in data:
+                return data.get("healthy") is True
+            return True
+    except Exception:
+        return False
+    finally:
+        if owns_http:
+            await session.close()
+
+
+def read_ledger_summary(db_path=None):
+    """Read-only pingledger summary {due_count, last_sent_at} without creating or mutating DB."""
+    p = db_path or pingledger.path()
+    if not p or not os.path.exists(p):
+        return {"due_count": 0, "last_sent_at": None}
+    try:
+        db = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2)
+        try:
+            due = db.execute("SELECT count(*) FROM turns WHERE status = 'due'").fetchone()[0]
+            last = db.execute("SELECT max(sent_at) FROM turns WHERE sent_at IS NOT NULL").fetchone()[0]
+            return {
+                "due_count": int(due or 0),
+                "last_sent_at": float(last) if last is not None else None,
+            }
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return {"due_count": 0, "last_sent_at": None}
+
+
+async def handle_ntfy_setup(
+    request, *, server, get_topic, get_token, base_url="", http=None, health_timeout=2.0
+):
+    """GET /api/ntfy/setup — authenticated live non-secret setup & diagnostic JSON."""
+    server_internal = (server or "https://ntfy.sh").strip().rstrip("/")
+    pub_env = (os.environ.get("CLANKER_NTFY_PUBLIC_URL") or "").strip().rstrip("/")
+    server_public = pub_env or server_internal
+
+    eff_base = (base_url or "").strip().rstrip("/")
+    if not eff_base and getattr(request, "host", None):
+        xfp = request.headers.get("X-Forwarded-Proto", "").lower()
+        scheme = "https" if xfp == "https" else getattr(request, "scheme", "http")
+        eff_base = f"{scheme}://{request.host}"
+
+    sessions_topic = (get_topic("sessions") or "").strip()
+    ops_topic = (get_topic("ops") or "").strip()
+    configured = bool(sessions_topic)
+    ops_split = bool(ops_topic and ops_topic != sessions_topic)
+
+    token = (await get_token() if get_token else "") or ""
+    token_configured = bool(token.strip())
+
+    mute_cc = os.environ.get("CLANKER_NTFY_MUTE", "")
+    mute_agy = os.environ.get("CLANKER_AGY_NTFY_MUTE", mute_cc)
+
+    topics = configured_topics(get_topic)
+    should_probe = bool(
+        topics
+        or (os.environ.get("CLANKER_NTFY_SERVER") or "").strip()
+        or server_internal != "https://ntfy.sh"
+    )
+
+    if should_probe:
+        owns_http = http is None
+        session = ClientSession() if owns_http else http
+        try:
+            ntfy_healthy, wp_cfg, ledger_info = await asyncio.gather(
+                fetch_ntfy_health(server_internal, token=token, http=session, timeout=health_timeout),
+                fetch_ntfy_webpush_config(
+                    server_internal, topics, token=token, http=session, timeout=health_timeout
+                ),
+                asyncio.to_thread(read_ledger_summary),
+            )
+        finally:
+            if owns_http:
+                await session.close()
+    else:
+        ntfy_healthy = False
+        wp_cfg = {"enabled": False, "topics": []}
+        ledger_info = await asyncio.to_thread(read_ledger_summary)
+
+    return web.json_response({
+        "configured": configured,
+        "server_internal": server_internal,
+        "server_public": server_public,
+        "base_url": eff_base,
+        "sessions_topic": sessions_topic,
+        "ops_topic": ops_topic,
+        "ops_split": ops_split,
+        "token_configured": token_configured,
+        "mute_cc": mute_cc,
+        "mute_agy": mute_agy,
+        "ntfy_healthy": bool(ntfy_healthy),
+        "webpush_enabled": bool(wp_cfg.get("enabled")),
+        "webpush_topics": list(wp_cfg.get("topics") or []),
+        "ledger": ledger_info,
+    })
+
+
+async def handle_ntfy_test(
+    request, *, get_topic, post_ntfy, click_url=None, is_muted=None, http=None
+):
+    """POST /api/ntfy/test — publish an immediate test ping to sessions or ops topic."""
+    raw = (await request.text()).strip()
+    if not raw:
+        data = {}
+    else:
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "topic": "", "kind": "sessions", "error": "invalid JSON body"},
+                status=400,
+            )
+    if not isinstance(data, dict):
+        return web.json_response(
+            {"ok": False, "topic": "", "kind": "sessions", "error": "JSON object required"},
+            status=400,
+        )
+
+    kind = data.get("kind")
+    if kind is None or kind == "":
+        kind = "sessions"
+    if kind not in ("sessions", "ops"):
+        return web.json_response(
+            {
+                "ok": False,
+                "topic": "",
+                "kind": str(kind),
+                "error": "kind must be 'sessions' or 'ops'",
+            },
+            status=400,
+        )
+
+    topic = (get_topic(kind) or "").strip()
+    if not topic:
+        return web.json_response(
+            {
+                "ok": False,
+                "topic": "",
+                "kind": kind,
+                "error": f"ntfy {kind} topic not configured",
+            },
+            status=400,
+        )
+
+    title = f"Clanker: test ping ({kind})"
+    priority = "high" if kind == "ops" else "default"
+    tags = "white_check_mark"
+    body = "End-to-end ntfy test from Clanker Setup tab."
+
+    owns_http = http is None
+    session = ClientSession() if owns_http else http
+    try:
+        delivered, _ = await post_ntfy(
+            session,
+            title,
+            priority,
+            tags,
+            body,
+            time.time(),
+            0.0,
+            click=click_url,
+            topic_kind=kind,
+            wake=True,
+        )
+    finally:
+        if owns_http:
+            await session.close()
+
+    if delivered:
+        return web.json_response({"ok": True, "topic": topic, "kind": kind, "error": None})
+
+    err_msg = (
+        "test ping muted by CLANKER_NTFY_MUTE"
+        if (is_muted and is_muted(title))
+        else "ntfy server rejected publish or is unreachable"
+    )
+    return web.json_response(
+        {"ok": False, "topic": topic, "kind": kind, "error": err_msg},
+        status=502,
+    )

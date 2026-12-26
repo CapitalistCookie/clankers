@@ -47,9 +47,22 @@ PORT = int(os.environ.get("CLANKER_SERVE_PORT", "8899"))
 BASE_URL = os.environ.get("CLANKER_BASE_URL", "")  # e.g. https://dashboard.eigenstate.app
 NTFY_TOPIC = os.environ.get("CLANKER_NTFY_TOPIC", "")
 NTFY_SERVER = os.environ.get("CLANKER_NTFY_SERVER", "https://ntfy.sh")
+_INIT_BASE_URL = BASE_URL
 _INIT_NTFY_TOPIC = NTFY_TOPIC
 _INIT_NTFY_SERVER = NTFY_SERVER
 # Access token for a self-hosted/authenticated ntfy server (Bearer). Empty = none.
+
+
+def _effective_base_url(request=None):
+    """Resolve CLANKER_BASE_URL dynamically at call time (Law 9), honoring monkeypatched BASE_URL."""
+    base = BASE_URL if BASE_URL != _INIT_BASE_URL else (os.environ.get("CLANKER_BASE_URL") or BASE_URL)
+    base = (base or "").strip().rstrip("/")
+    if base:
+        return base
+    if request is not None and getattr(request, "host", None):
+        scheme = "https" if _is_https(request) else getattr(request, "scheme", "http")
+        return f"{scheme}://{request.host}"
+    return ""
 
 
 def _effective_ntfy_server():
@@ -388,6 +401,28 @@ async def handle_webpush_subscribe(request):
         server=_effective_ntfy_server(),
         get_topic=_effective_ntfy_topic,
         get_token=_get_ntfy_token,
+    )
+
+
+async def handle_ntfy_setup(request):
+    """GET /api/ntfy/setup — live non-secret ntfy setup & diagnostics."""
+    return await webpush.handle_ntfy_setup(
+        request,
+        server=_effective_ntfy_server(),
+        get_topic=_effective_ntfy_topic,
+        get_token=_get_ntfy_token,
+        base_url=_effective_base_url(request),
+    )
+
+
+async def handle_ntfy_test(request):
+    """POST /api/ntfy/test — immediate end-to-end test ping on sessions or ops topic."""
+    return await webpush.handle_ntfy_test(
+        request,
+        get_topic=_effective_ntfy_topic,
+        post_ntfy=_post_ntfy,
+        click_url=_session_link(None),
+        is_muted=_ntfy_muted,
     )
 
 
@@ -4538,9 +4573,10 @@ async def _get_ntfy_token():
 def _session_link(name=None):
     """What a tap on a ping opens: the session on the dashboard (the page reads #s=), or
     the dashboard. None without a configured address."""
-    if not BASE_URL:
+    base = _effective_base_url()
+    if not base:
         return None
-    return BASE_URL.rstrip("/") + (f"/#s={quote(name, safe='')}" if name else "/")
+    return base + (f"/#s={quote(name, safe='')}" if name else "/")
 
 
 async def _post_ntfy(
@@ -5346,6 +5382,8 @@ def create_app():
     app.router.add_get("/sw.js", handle_sw)
     app.router.add_get("/api/webpush/config", handle_webpush_config)
     app.router.add_post("/api/webpush/subscribe", handle_webpush_subscribe)
+    app.router.add_get("/api/ntfy/setup", handle_ntfy_setup)
+    app.router.add_post("/api/ntfy/test", handle_ntfy_test)
     import webapp
     for icon in webapp.ICONS:                        # before the static /vendor/ below
         app.router.add_get("/vendor/" + icon, handle_app_icon)

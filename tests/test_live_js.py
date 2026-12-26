@@ -1812,3 +1812,106 @@ def test_what_you_wrote_in_claude_code_is_blue_and_nothing_else_is():
     const to = U.mineInBlue(), other = '\x1b[?25l\x1b[>4;1m\x1b[31mred\x1b[m \x1b]8;;u\x07l\x1b]8;;\x07 é\x1b[3;1H';
     check('a stream without your messages stays as it is', to(Buffer.from(other)) === other);
     """)
+
+
+def test_ntfy_setup_tab_deep_linking_platform_pills_copy_and_test_pings():
+    out = _run_full_js("""
+    // Switch to ntfy Setup tab: updates hash, hides live/analytics, fetches /api/ntfy/setup
+    sandbox.setViewTab('ntfy');
+    await new Promise(r => setTimeout(r, 20));
+    check('hash updated to #ntfy', sandbox.location.hash === '#ntfy');
+    check('live-slot and analytics hidden in ntfy view',
+          el('live-slot').style.display === 'none' && el('analytics-section').style.display === 'none' && el('ntfy-section').style.display === '');
+    check('fetched /api/ntfy/setup once', setupCalls === 1);
+
+    const html = el('ntfy-section').innerHTML;
+    check('all 3 setup sections rendered',
+          html.includes('id="ntfy-sec-status"') && html.includes('id="ntfy-sec-devices"') && html.includes('id="ntfy-sec-runbook"'));
+    check('status chips reflect live payload',
+          html.includes('>Healthy<') && html.includes('>Configured<') && html.includes('>Active<') && html.includes('>Ready<') && html.includes('>2 due<'));
+    check('interpolated server and topics in onboarding & runbook',
+          html.includes('https://ntfy.example.test') && html.includes('fleet-sessions') && html.includes('fleet-ops') && html.includes('clanker doctor --compat'));
+
+    // Switching to All shows live + analytics + ntfy together and clears #ntfy hash
+    sandbox.setViewTab('all');
+    check('All view shows live, analytics, and ntfy sections together',
+          el('live-slot').style.display === '' && el('analytics-section').style.display === '' && el('ntfy-section').style.display === '' && sandbox.location.hash === '');
+
+    // Deep-link hashchange #ntfy switches back to ntfy view
+    sandbox.location.hash = '#ntfy';
+    (winHandlers.hashchange || []).forEach(fn => fn());
+    check('#ntfy hashchange activates ntfy tab', el('live-slot').style.display === 'none' && el('ntfy-section').style.display === '');
+
+    // Interactive platform pills (Android / iOS / Desktop)
+    const platBtns = ['android', 'ios', 'desktop'].map(id => {
+      const b = makeEl('pb-' + id); b.dataset = { ntfyPlat: id }; return b;
+    });
+    const platPanels = ['android', 'ios', 'desktop'].map(id => {
+      const p = makeEl('pp-' + id); p.dataset = { ntfyPlatPanel: id }; return p;
+    });
+    const origQsa = sandbox.document.querySelectorAll;
+    sandbox.document.querySelectorAll = (sel) => {
+      if (sel === '.ntfy-plat-btn[data-ntfy-plat]') return platBtns;
+      if (sel === '.ntfy-plat-panel[data-ntfy-plat-panel]') return platPanels;
+      return origQsa(sel);
+    };
+    sandbox.setNtfyPlatform('ios');
+    check('iOS platform pill & panel active', platBtns[1].classList.contains('active') && platPanels[1].classList.contains('active') && !platPanels[0].classList.contains('active'));
+    sandbox.setNtfyPlatform('desktop');
+    check('Desktop platform pill & panel active', platBtns[2].classList.contains('active') && platPanels[2].classList.contains('active') && !platPanels[1].classList.contains('active'));
+
+    // 1-click Copy button writes exact topic & shows Copied feedback
+    const copyBtn = makeEl('copy-sess');
+    await sandbox.copyNtfyText('sessions_topic', copyBtn);
+    check('copied sessions_topic to clipboard with Copied feedback',
+          copiedText === 'fleet-sessions' && copyBtn.textContent.includes('Copied') && copyBtn.classList.contains('copied'));
+
+    // Test Sessions Ping & Test Ops Ping POST /api/ntfy/test and show inline receipt toast
+    await sandbox.sendNtfyTest('sessions');
+    check('Test Sessions Ping POSTs kind=sessions and shows toast',
+          testPosts.length === 1 && testPosts[0].kind === 'sessions' && el('ntfy-toast').classList.contains('show') && el('ntfy-toast').textContent.includes('fleet-sessions'));
+    await sandbox.sendNtfyTest('ops');
+    check('Test Ops Ping POSTs kind=ops and shows toast',
+          testPosts.length === 2 && testPosts[1].kind === 'ops' && el('ntfy-toast').textContent.includes('fleet-ops'));
+    """, """
+    let setupCalls = 0, copiedText = '';
+    const testPosts = [];
+    sandbox.navigator.clipboard = {
+      writeText: (txt) => { copiedText = txt; return Promise.resolve(); },
+    };
+    sandbox.fetch = (url, opts) => {
+      if (url === '/api/ntfy/setup') {
+        setupCalls++;
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            configured: true,
+            server_internal: 'http://127.0.0.1:2586',
+            server_public: 'https://ntfy.example.test',
+            base_url: 'https://dash.example.test',
+            sessions_topic: 'fleet-sessions',
+            ops_topic: 'fleet-ops',
+            ops_split: true,
+            token_configured: true,
+            mute_cc: 'fanned out',
+            mute_agy: 'fanned out',
+            ntfy_healthy: true,
+            webpush_enabled: true,
+            webpush_topics: ['fleet-sessions', 'fleet-ops'],
+            ledger: { due_count: 2, last_sent_at: Math.floor(Date.now() / 1000) - 30 },
+          }),
+        });
+      }
+      if (url === '/api/ntfy/test') {
+        const body = JSON.parse((opts && opts.body) || '{}');
+        testPosts.push(body);
+        const topic = body.kind === 'ops' ? 'fleet-ops' : 'fleet-sessions';
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({ ok: true, topic, kind: body.kind, error: null }),
+        });
+      }
+      return new Promise(() => {});
+    };
+    """)
+    assert out["total"] == 13
